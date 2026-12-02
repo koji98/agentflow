@@ -8,6 +8,8 @@ import type { AuthoredGraphDocument } from "../../src/graph/authored.js";
 import { compileAuthoredGraph } from "../../src/graph/compile.js";
 import { normalizeAuthoredGraphDocument } from "../../src/graph/normalize.js";
 import { resolveLaunchConfig } from "../../src/graph/profiles.js";
+import { captureWorkspaceChanges } from "../../src/runtime/workspace/changes.js";
+import { initializeWorktreeWorkspace } from "../../src/runtime/workspace/worktree.js";
 import { runCompiledGraph } from "../../src/runtime/core/engine.js";
 import { createPassingDeliveryHarness } from "../helpers/delivery-curation.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
@@ -89,6 +91,47 @@ function createWorkspaceDocument(workspaceBackend: "inplace" | "worktree", repos
     };
 }
 describe("workspace backends", () => {
+    it("records a capture error for nested Git repositories before worktree cleanup", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-nested-git-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const runRoot = join(root, "run");
+            const setup = await initializeWorktreeWorkspace({ repo_sources: { main: repo }, run_root: runRoot });
+            const binding = setup.repo_workspaces.main!;
+            const nested = join(binding.workspace_path, "nested");
+            await mkdir(nested);
+            await initGitRepo(nested);
+            const capture = async () => (await captureWorkspaceChanges(runRoot, [binding])).main!;
+            const untracked = await capture();
+            expect(await readFile(untracked.capture_error_file!, "utf8")).toContain("nested/");
+            await execFileAsync("git", ["add", "nested"], { cwd: binding.workspace_path });
+            const gitlink = await capture();
+            expect(await readFile(gitlink.capture_error_file!, "utf8")).toContain('submodule "nested"');
+            expect(await readFile(join(nested, "README.md"), "utf8")).toBe("seed\n");
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+    it("preserves a locked worktree when Git refuses cleanup", async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-worktree-lock-"));
+        const repoDir = join(tempRoot, "repo");
+        await mkdir(repoDir);
+        await initGitRepo(repoDir);
+        const setup = await initializeWorktreeWorkspace({ repo_sources: { main: repoDir }, run_root: join(tempRoot, "run") });
+        const workspace = setup.repo_workspaces.main!.workspace_path;
+        try {
+            await execFileAsync("git", ["worktree", "lock", workspace], { cwd: repoDir });
+            await writeFile(join(workspace, "review.txt"), "unfinished review");
+            await expect(setup.cleanup()).rejects.toThrow("Failed to clean worktree");
+            expect(await readFile(join(workspace, "review.txt"), "utf8")).toBe("unfinished review");
+            await execFileAsync("git", ["worktree", "unlock", workspace], { cwd: repoDir });
+            await setup.cleanup();
+        } finally {
+            await rm(tempRoot, { recursive: true, force: true });
+        }
+    });
     it("uses inplace workspaces directly and removes worktree registrations after a passed run", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-workspace-"));
         const repoDir = join(tempRoot, "repo");
@@ -127,7 +170,7 @@ describe("workspace backends", () => {
             await rm(tempRoot, { recursive: true, force: true });
         }
     });
-    it("removes worktree registrations after a failed run", async () => {
+    it("retains the failed run worktree for resume", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-workspace-failed-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run-failed");
@@ -156,13 +199,13 @@ describe("workspace backends", () => {
                 }
             });
             expect(run.outcome).toBe("failed");
-            await expectWorktreeCleaned(repoDir, run.state.repo_workspaces.main.workspace_path);
+            await expect(access(run.state.repo_workspaces.main.workspace_path)).resolves.toBeUndefined();
         }
         finally {
             await rm(tempRoot, { recursive: true, force: true });
         }
     });
-    it("removes worktree registrations after a canceled run", async () => {
+    it("retains the canceled run worktree for resume", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-workspace-canceled-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run-canceled");
@@ -200,13 +243,13 @@ describe("workspace backends", () => {
                 }
             });
             expect(run.outcome).toBe("canceled");
-            await expectWorktreeCleaned(repoDir, run.state.repo_workspaces.main.workspace_path);
+            await expect(access(run.state.repo_workspaces.main.workspace_path)).resolves.toBeUndefined();
         }
         finally {
             await rm(tempRoot, { recursive: true, force: true });
         }
     });
-    it("forces a failed terminal outcome when worktree cleanup fails after a passed run", async () => {
+    it("retains the worktree and reports failure when a passed run cannot capture its changes", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-workspace-cleanup-failed-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run-cleanup-failed");
@@ -250,107 +293,12 @@ describe("workspace backends", () => {
                 type: "run.completed",
                 payload: expect.objectContaining({
                     outcome: "failed",
-                    reason: expect.stringContaining("Workspace cleanup failed:")
+                    reason: expect.stringContaining("Workspace capture failed.")
                 })
             }));
             expect(run.events.at(-1)?.type).toBe("delivery.package.completed");
-            expect(summary).toContain("Workspace cleanup failed:");
-            expect(summary).toContain("not a git repository");
-            await expect(access(run.state.repo_workspaces.main.workspace_path)).rejects.toThrow();
-        }
-        finally {
-            await rm(tempRoot, { recursive: true, force: true });
-        }
-    });
-    it("forces a failed terminal outcome when canceled worktree cleanup fails", async () => {
-        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-workspace-cancel-cleanup-failed-"));
-        const repoDir = join(tempRoot, "repo");
-        const runRoot = join(tempRoot, "run-cancel-cleanup-failed");
-        await mkdir(repoDir, { recursive: true });
-        await initGitRepo(repoDir);
-        const document = createWorkspaceDocument("worktree");
-        document.graph.steps.push({
-            type: "exec",
-            id: "after_cancel",
-            runtime: { repo: "main" },
-            command: process.execPath,
-            args: [
-                "-e",
-                "require('node:fs').writeFileSync('should-not-exist.txt', 'unexpected\\n')"
-            ]
-        });
-        try {
-            const controller = new AbortController();
-            const run = await runCompiledGraph({
-                run_root: runRoot,
-                compiled_graph: compileGraph(document),
-                repo_sources: {
-                    main: repoDir
-                },
-                harnesses: {
-                    "codex-cli": createPassingDeliveryHarness()
-                },
-                signal: controller.signal,
-                executors: {
-                    exec: async ({ node, signal }) => {
-                        if (node.authored_id === "write_marker") {
-                            await rm(join(repoDir, ".git"), { recursive: true, force: true });
-                            setTimeout(() => controller.abort(), 10);
-                            if (!signal?.aborted) {
-                                await new Promise<void>((resolveAbort) => {
-                                    signal?.addEventListener("abort", () => resolveAbort(), { once: true });
-                                });
-                            }
-                            return {
-                                status: "canceled",
-                                result: {
-                                    canceled: true
-                                },
-                                stdout: "",
-                                stderr: ""
-                            };
-                        }
-                        return {
-                            status: "passed",
-                            outcome: "passed",
-                            result: {
-                                node: node.authored_id
-                            },
-                            stdout: "",
-                            stderr: ""
-                        };
-                    }
-                }
-            });
-            const runRecord = JSON.parse(await readFile(join(runRoot, "run.json"), "utf8")) as {
-                status: string;
-            };
-            const summary = await readFile(join(runRoot, "summary.md"), "utf8");
-            expect(run.outcome).toBe("failed");
-            expect(run.state.status).toBe("failed");
-            expect(run.state.node_statuses.root__write_marker).toBe("canceled");
-            expect(run.state.node_statuses.root__after_cancel).toBe("skipped");
-            expect(run.state.counts.canceled).toBe(1);
-            expect(run.state.counts.skipped).toBe(1);
-            expect(runRecord.status).toBe("failed");
-            expect(run.events.map((event) => event.type)).toEqual(expect.arrayContaining([
-                "node.canceled",
-                "node.skipped",
-                "run.completed"
-            ]));
-            expect(run.events.some((event) => event.type === "run.canceled")).toBe(false);
-            const completedEvent = run.events.find((event) => event.type === "run.completed");
-            expect(completedEvent).toEqual(expect.objectContaining({
-                type: "run.completed",
-                payload: expect.objectContaining({
-                    outcome: "failed",
-                    reason: expect.stringContaining("operator_cancel | Workspace cleanup failed:")
-                })
-            }));
-            expect(run.events.at(-1)?.type).toBe("delivery.package.completed");
-            expect(summary).toContain("operator_cancel | Workspace cleanup failed:");
-            expect(summary).toContain("not a git repository");
-            await expect(access(run.state.repo_workspaces.main.workspace_path)).rejects.toThrow();
+            expect(summary).toContain("Workspace capture failed.");
+            await expect(access(run.state.repo_workspaces.main.workspace_path)).resolves.toBeUndefined();
         }
         finally {
             await rm(tempRoot, { recursive: true, force: true });

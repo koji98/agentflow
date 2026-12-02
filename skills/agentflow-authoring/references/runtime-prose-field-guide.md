@@ -8,10 +8,7 @@ Rule: graph-construction semantics never belong in prompt-facing graph fields. D
 
 ## Authoring Flow
 
-1. Write an authoring plan outside the graph: topology, pattern choice, dependencies, assurance profile, and rationale.
-2. Write a runtime prose table: field path, runtime audience, exact field text, and evidence it should produce.
-3. Assemble JSON only after every prompt-facing field is free of graph-construction language.
-4. Run `agentflow validate --graph <path>` and inspect `authoring_review` findings.
+Draft each field from the perspective of its reader. Separate authoring rationale in review notes when a design decision needs explanation. Run `agentflow validate --graph <path> --strict` on the finished graph and inspect its findings.
 
 ## Graph-Semantics Leak Review
 

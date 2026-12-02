@@ -3,7 +3,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AuthoredGraphDocument } from "../../src/graph/authored.js";
 import { compileAuthoredGraph } from "../../src/graph/compile.js";
 import { getHarnessCapabilities } from "../../src/graph/harness_capabilities.js";
@@ -16,7 +16,10 @@ import {
     resolveInterventionDirectory,
     resolveNodeExecutionDirectory
 } from "../../src/artifacts/paths.js";
-import { readRunExecutionAttempts, readSupervisorInterventions } from "../../src/artifacts/reader.js";
+import { readRunExecutionAttempts, readRunRecord, readRunState, readSupervisorInterventions } from "../../src/artifacts/reader.js";
+import { ArtifactWriter } from "../../src/artifacts/writer.js";
+import { reconcileRunArtifacts } from "../../src/artifacts/reconcile.js";
+import * as classifier from "../../src/supervisor/classifier.js";
 import { buildExecutionId } from "../../src/runtime/attempts.js";
 import { createAuthorityRequest } from "../../src/runtime/authority.js";
 import { runCompiledGraph } from "../../src/runtime/core/engine.js";
@@ -3636,7 +3639,7 @@ describe("runtime engine", () => {
                 status: nodeInvocations === 1 ? "failed" : "passed",
                 exitCode: nodeInvocations === 1 ? 1 : 0,
                 stdout: "",
-                stderr: "",
+                stderr: nodeInvocations === 1 ? "Warning: startup notice\nERROR: Provider unavailable\nWarning: shutdown notice" : "",
                 transcript: {
                     last_message: nodeInvocations === 1
                         ? "failed before writing handoff"
@@ -3661,13 +3664,17 @@ describe("runtime engine", () => {
         expect(attempts.map((attempt) => attempt.status)).toEqual(["failed", "passed"]);
         expect(run.state.supervisor.budget_remaining.max_total_interventions).toBe(1);
         await expect(readFile(attempts[0]!.result_path!, "utf8")).resolves.toContain("exit_code");
-        await expect(readFile(attempts[0]!.stderr_log_path!, "utf8")).resolves.toBe("");
+        await expect(readFile(attempts[0]!.stderr_log_path!, "utf8")).resolves.toContain("ERROR: Provider unavailable");
+        expect(attempts[0]!.metadata).toMatchObject({
+            failure_code: "harness_execution_failed",
+            error: "codex-cli failed (exit 1). ERROR: Provider unavailable"
+        });
         expect(run.events).toEqual(expect.arrayContaining([
             expect.objectContaining({
                 type: "supervisor.decision",
                 compiled_id: "root__writer",
                 payload: expect.objectContaining({
-                    classification: "completion_contract_failure",
+                    classification: "harness_unavailable",
                     action: "run_diagnostic",
                     capability: "diagnosis",
                     target_execution_id: attempts[0]!.execution_id
@@ -3995,11 +4002,9 @@ describe("runtime engine", () => {
                 ]
             }
         });
-        const invocations: Parameters<HarnessAdapter["run"]>[0][] = [];
         const nodeInvocations: Parameters<HarnessAdapter["run"]>[0][] = [];
         const evidenceInvocations: Parameters<HarnessAdapter["run"]>[0][] = [];
-        const harness = createHarness("codex-cli", async (invocation) => {
-            invocations.push(invocation);
+        const readyHarness = createHarness("codex-cli", async (invocation) => {
             if (invocation.promptKind === "supervisor_evidence") {
                 evidenceInvocations.push(invocation);
                 return {
@@ -4013,21 +4018,25 @@ describe("runtime engine", () => {
                     }
                 };
             }
-            nodeInvocations.push(invocation);
-            if (nodeInvocations.length <= 2) {
-                return {
-                    status: "failed",
-                    exitCode: 1,
-                    stderr: "synthetic transient failure",
-                    transcript: { last_message: "failed with synthetic transient failure" }
-                };
-            }
             return {
                 status: "passed",
                 exitCode: 0,
                 transcript: { last_message: "recovered after reading retry guidance" }
             };
         });
+        const harness: HarnessAdapter = {
+            ...readyHarness,
+            async run(invocation) {
+                if (invocation.promptKind === "agent") {
+                    nodeInvocations.push(invocation);
+                    // The worker returned successfully but skipped its required orientation and evidence.
+                    if (nodeInvocations.length <= 2) {
+                        return { status: "passed", exitCode: 0, transcript: { last_message: "Done." } };
+                    }
+                }
+                return readyHarness.run(invocation);
+            }
+        };
         const run = await runCompiledGraph({
             run_root: runRoot,
             compiled_graph: graph,
@@ -4321,7 +4330,7 @@ describe("runtime engine", () => {
         ]));
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("advertises resume actions accepted by the resume command for typed authority pauses", async () => {
+    it.each(["complete", "decision", "recovery"])("preserves a typed authority pause at the %s boundary", async (boundary) => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-engine-pause-options-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run");
@@ -4367,7 +4376,20 @@ describe("runtime engine", () => {
             summary: "Codex CLI is not authenticated.",
             request_id: "missing-codex-auth"
         });
-        const run = await runCompiledGraph({
+        // Exercise the recovery-plan application path with the same typed authority
+        // evidence as the direct supervisor decision.
+        const classify = classifier.classifyNodeFailure;
+        using diagnostic = boundary === "recovery" ? vi.spyOn(classifier, "classifyNodeFailure").mockImplementation(input => ({
+            ...classify(input), retryable: true, recommended_action: "run_diagnostic"
+        })) : undefined;
+        const stop = () => { throw new Error("simulated interruption after ledger write"); };
+        const appendDecision = ArtifactWriter.prototype.appendSupervisorDecision;
+        const appendIntervention = ArtifactWriter.prototype.appendSupervisorIntervention;
+        using decision = boundary === "decision" ? vi.spyOn(ArtifactWriter.prototype, "appendSupervisorDecision")
+            .mockImplementation(async function(record) { await appendDecision.call(this, record); stop(); }) : undefined;
+        using intervention = boundary === "recovery" ? vi.spyOn(ArtifactWriter.prototype, "appendSupervisorIntervention")
+            .mockImplementation(async function(record) { await appendIntervention.call(this, record); stop(); }) : undefined;
+        const execution = runCompiledGraph({
             run_root: runRoot,
             compiled_graph: graph,
             repo_sources: {
@@ -4384,6 +4406,21 @@ describe("runtime engine", () => {
                 }))
             }
         });
+        if (boundary !== "complete") {
+            await expect(execution).rejects.toThrow("simulated interruption");
+            const record = await readRunRecord(runRoot);
+            await writeFile(join(runRoot, "run.json"), JSON.stringify({ ...record, owner_pid: 999999999 }));
+            await reconcileRunArtifacts(runRoot);
+            const state = await readRunState(runRoot);
+            expect(state.status).toBe("paused");
+            expect(state.supervisor.pause).toMatchObject({
+                target_compiled_id: "root__needs_auth", resume_options: ["retry_with_guidance", "fail", "add_context"]
+            });
+            expect(state.supervisor.budget_remaining.max_total_interventions).toBe(0);
+            await rm(tempRoot, { recursive: true, force: true });
+            return;
+        }
+        const run = await execution;
         expect(run.outcome).toBe("paused");
         expect(run.state.supervisor.pause?.reason).toContain("Codex CLI is not authenticated.");
         expect(run.state.supervisor.pause?.resume_options).toEqual([

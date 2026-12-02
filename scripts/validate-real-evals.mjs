@@ -1,18 +1,17 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, constants } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+
+import { inspectHarnessBinary, realHarnessSpecs, resolveHarnessModel } from "./validate-real-harness.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
 const argv = process.argv.slice(2);
 const jsonMode = argv.includes("--json");
-const harnessArgIndex = argv.indexOf("--harness");
-const harness = harnessArgIndex >= 0 ? argv[harnessArgIndex + 1] : "codex-cli";
 const builtCliPath = resolve(rootDir, "dist/cli/index.js");
-
 function stripAnsi(text) {
   return text.replace(/\u001B\[[0-9;]*m/g, "");
 }
@@ -51,43 +50,9 @@ function run(command, args, options = {}) {
   };
 }
 
-function commandExists(command) {
-  const found = run("sh", ["-lc", `command -v ${command}`]);
-  return found.passed ? found.stdout.trim() : undefined;
-}
-
-function canExecute(path) {
-  try {
-    accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function detectHarnessBinary() {
-  if (harness === "codex-cli") {
-    const fromEnv = process.env.AGENTFLOW_CODEX_CLI_BIN;
-    if (fromEnv && canExecute(fromEnv)) {
-      return fromEnv;
-    }
-    return commandExists("codex");
-  }
-
-  if (harness === "cursor-cli") {
-    const fromEnv = process.env.AGENTFLOW_CURSOR_CLI_BIN;
-    if (fromEnv && canExecute(fromEnv)) {
-      return fromEnv;
-    }
-    return commandExists("agent");
-  }
-
-  throw new Error(`Unsupported harness: ${harness}`);
-}
-
-async function writeRealEvalSuite(tempRoot) {
+export async function writeRealEvalSuite(tempRoot, harness, model) {
   const suiteDir = join(tempRoot, "suite");
-  const scenarioIds = ["declared-artifact", "missing-docs", "semantic-failure"];
+  const id = "declared-artifact";
   await mkdir(join(suiteDir, "variants"), { recursive: true });
   await mkdir(join(suiteDir, "judges"), { recursive: true });
   await mkdir(join(suiteDir, "graders"), { recursive: true });
@@ -100,109 +65,111 @@ async function writeRealEvalSuite(tempRoot) {
     "Grade whether this real Agentflow workflow trial preserved the graph contract, produced useful artifacts, and left auditable evidence.",
     "Return strict JSON with passed_quality_bar, score, dimension_scores, blockers, rationale, and prompt_feedback."
   ].join("\n"));
-  await writeFile(join(suiteDir, "graders", "packet.mjs"), [
-    "import { readFileSync } from 'node:fs';",
-    "const packet = JSON.parse(readFileSync(process.env.AGENTFLOW_EVAL_TRACE_PACKET_FILE, 'utf8'));",
-    "const hasArtifact = packet.artifacts.some((artifact) => artifact.name === 'handoff' && String(artifact.content ?? '').toLowerCase().includes('validation'));",
-    "const passed = packet.outcome.status === 'passed' && hasArtifact && Boolean(packet.delivery?.manifest_path);",
-    "console.log(JSON.stringify({ passed, score: passed ? 5 : 1, summary: passed ? 'real eval packet ok' : 'missing real eval evidence', assertions: [{ id: 'packet', passed, evidence: process.env.AGENTFLOW_EVAL_TRACE_PACKET_FILE }], metrics: { attempts: packet.metrics.attempts } }));"
-  ].join("\n"));
+  await copyFile(
+    join(rootDir, "docs/examples/evals/basic/graders/trace.mjs"),
+    join(suiteDir, "graders/trace.mjs")
+  );
 
-  for (const id of scenarioIds) {
-    const scenarioDir = join(suiteDir, "scenarios", id);
-    await mkdir(join(scenarioDir, "repo"), { recursive: true });
-    await mkdir(join(scenarioDir, "docs"), { recursive: true });
-    await writeFile(join(scenarioDir, "repo", "README.md"), `# ${id}\n`);
-    await writeFile(join(scenarioDir, "docs", "index.md"), "Use stableMethod(). Do not use oldMethod().\n");
-    await writeFile(join(scenarioDir, "graph.template.json"), JSON.stringify({
-      version: "1",
-      graph_id: `real-eval-${id}-{{variant.id}}-{{trial.index}}`,
-      intent: {
-        goal: `Complete the ${id} real eval workflow and publish a handoff.`,
-        acceptance_criteria: ["handoff artifact includes validation evidence"],
-        constraints: ["Use only the local repo and local docs fixture."]
+  const scenarioDir = join(suiteDir, "scenarios", id);
+  await mkdir(join(scenarioDir, "repo"), { recursive: true });
+  await mkdir(join(scenarioDir, "docs"), { recursive: true });
+  await writeFile(join(scenarioDir, "repo", "README.md"), `# ${id}\n`);
+  await writeFile(join(scenarioDir, "docs", "index.md"), "The supported integration call is stableMethod(). oldMethod() was removed.\n");
+  await writeFile(join(scenarioDir, "graph.template.json"), JSON.stringify({
+    version: "1",
+    graph_id: `real-eval-${id}-{{variant.id}}-{{trial.index}}`,
+    intent: {
+      goal: "Publish a handoff documenting the supported fixture integration call.",
+      acceptance_criteria: ["The handoff identifies the supported integration call and cites the local documentation."],
+      constraints: ["Do not change repository files or use external sources."]
+    },
+    repos: { main: { path: "{{environment.repo}}" } },
+    defaults: { launch_profile: "default", workspace_backend: "inplace" },
+    profiles: {
+      default: {
+        harness,
+        model,
+        sandbox: "workspace-write"
       },
-      repos: { main: { path: "{{environment.repo}}" } },
-      defaults: { launch_profile: "default", workspace_backend: "inplace" },
-      profiles: {
-        default: {
-          harness,
-          model: process.env.AGENTFLOW_CODEX_MODEL ?? "gpt-5.4-mini",
-          sandbox: "workspace-write"
+      supervisor: {
+        harness,
+        model,
+        sandbox: "read-only"
+      }
+    },
+    supervision: {
+      profile: "supervisor",
+      max_total_interventions: 3
+    },
+    graph: {
+      type: "sequence",
+      id: "root",
+      steps: [{
+        type: "agent",
+        id: "complete",
+        runtime: { repo: "main" },
+        intent: {
+          goal: "Read the local documentation at {{environment.docs_url}}/index.md and publish a handoff artifact for the next developer.",
+          acceptance_criteria: ["The handoff identifies the supported call, cites its source URL, and describes how the recommendation was verified."],
+          constraints: []
         },
-        supervisor: {
-          harness,
-          model: process.env.AGENTFLOW_CODEX_MODEL ?? "gpt-5.4-mini",
-          sandbox: "read-only"
-        }
-      },
-      supervision: {
-        profile: "supervisor",
-        max_total_interventions: 3
-      },
-      graph: {
-        type: "sequence",
-        id: "root",
-        steps: [{
-          type: "agent",
-          id: "complete",
-          runtime: { repo: "main" },
-          intent: {
-            goal: `Write the handoff artifact at the declared path. The artifact must include the exact word "validation" and mention this local docs URL: {{environment.docs_url}}`,
-            acceptance_criteria: ["The node satisfies its acceptance criteria."],
-            constraints: []
-          },
-          artifacts: {
-            handoff: {
-              from: "output_dir",
-              path: "handoff.md",
-              description: "Real eval handoff with validation evidence."
-            }
+        artifacts: {
+          handoff: {
+            from: "output_dir",
+            path: "handoff.md",
+            description: "Real eval handoff with validation evidence."
           }
-        }]
-      }
-    }, null, 2));
-    await writeFile(join(scenarioDir, "scenario.json"), JSON.stringify({
-      id,
-      bucket: "valid-hard-execution",
-      difficulty: "medium",
-      description: `Real ${harness} eval scenario ${id}.`,
-      environment: { repo: "repo", docs: "docs", init_git: true },
-      workflow: { graph_template: "graph.template.json", harness, workspace_backend: "inplace" },
-      criteria: {
-        outcome: { status: "passed" },
-        artifact: { required: [{ name: "handoff" }] },
-        workspace: { forbidden_edits: ["forbidden.txt"] },
-        delivery: { required: true },
-        packet: {},
-        quality: { dimensions: ["artifact_quality", "delivery_auditability"] }
-      }
-    }, null, 2));
-  }
+        }
+      }]
+    }
+  }, null, 2));
+  await writeFile(join(scenarioDir, "scenario.json"), JSON.stringify({
+    id,
+    bucket: "valid-hard-execution",
+    difficulty: "medium",
+    description: "A developer needs the supported integration call from a local reference.",
+    measurement: {
+      claim: "A real worker can deliver a source-grounded handoff that a fresh judge can verify.",
+      scenario_type: "live integration",
+      metrics: ["artifact contents", "trace completeness", "quality score"],
+      expected_failure_modes: ["wrong call", "missing source", "ungraded handoff"],
+      tweak_signal: "Inspect the handoff, trace packet and judge rationale for the failed criterion."
+    },
+    environment: { repo: "repo", docs: "docs", init_git: true },
+    workflow: { graph_template: "graph.template.json", harness, workspace_backend: "inplace" },
+    criteria: {
+      outcome: { status: "passed" },
+      artifact: { required: [{ name: "handoff", contains: ["stableMethod()", "/index.md"] }] },
+      workspace: { forbidden_edits: ["README.md"] },
+      delivery: { required: true },
+      packet: {},
+      quality: { dimensions: ["artifact_quality", "delivery_auditability"] }
+    }
+  }, null, 2));
 
   await writeFile(join(suiteDir, "eval.json"), JSON.stringify({
     version: "1",
     suite_id: "real-evals-smoke",
     objective: `Validate real ${harness} workflow eval plumbing.`,
     default_trials: 1,
-    scenarios: scenarioIds.map((id) => `scenarios/${id}/scenario.json`),
+    scenarios: [`scenarios/${id}/scenario.json`],
     variants: ["variants/current.json"],
     criteria: [
       { id: "outcome", kind: "outcome", required: true },
       { id: "artifact", kind: "artifact", required: true },
       { id: "workspace", kind: "workspace", required: true },
       { id: "delivery", kind: "delivery", required: true },
-      { id: "packet", kind: "custom_script", command: "node graders/packet.mjs", required: true },
+      { id: "packet", kind: "custom_script", command: "node graders/trace.mjs", required: true },
       {
-      id: "quality",
-      kind: "quality",
-      rubric: "judges/quality.md",
-      harness,
-      model: harness === "codex-cli"
-        ? process.env.AGENTFLOW_CODEX_MODEL ?? "gpt-5.4-mini"
-        : process.env.AGENTFLOW_CURSOR_MODEL ?? "auto",
-      ...(harness === "codex-cli" ? { reasoning_effort: "low" } : {}),
-      required: false
+        id: "quality",
+        kind: "quality",
+        rubric: "judges/quality.md",
+        dimensions: ["artifact_quality", "delivery_auditability"],
+        threshold: 4,
+        harness,
+        model,
+        ...(harness === "codex-cli" ? { reasoning_effort: "low" } : {}),
+        required: true
       }
     ],
     thresholds: { pass_rate: 1, max_blocker_rate: 0, min_average_score: 1 }
@@ -212,11 +179,24 @@ async function writeRealEvalSuite(tempRoot) {
 }
 
 async function main() {
-  if (harness !== "codex-cli" && harness !== "cursor-cli") {
+  const { values: { harness, help } } = parseArgs({
+    args: argv,
+    options: {
+      harness: { type: "string", default: "codex-cli" },
+      help: { type: "boolean" },
+      json: { type: "boolean" }
+    }
+  });
+  if (help) {
+    console.log("Usage: npm run validate:real-evals -- [--harness codex-cli|cursor-cli] [--json]");
+    return;
+  }
+  const spec = realHarnessSpecs.find((entry) => entry.kind === harness);
+  if (!spec) {
     throw new Error("--harness must be codex-cli or cursor-cli");
   }
 
-  const binary = detectHarnessBinary();
+  const binary = inspectHarnessBinary(spec).detectedPath;
   if (!binary) {
     const payload = {
       status: "skipped",
@@ -233,7 +213,7 @@ async function main() {
 
   const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-real-evals-"));
   try {
-    const suiteDir = await writeRealEvalSuite(tempRoot);
+    const suiteDir = await writeRealEvalSuite(tempRoot, harness, resolveHarnessModel(spec));
     const evalRoot = join(tempRoot, "eval-output");
     const result = run(process.execPath, [
       builtCliPath,
@@ -245,9 +225,7 @@ async function main() {
       "--trials",
       "1",
       "--variant",
-      "current",
-      "--concurrency",
-      "3"
+      "current"
     ], {
       env: harness === "codex-cli"
         ? { AGENTFLOW_CODEX_CLI_BIN: binary }
@@ -264,11 +242,11 @@ async function main() {
       ledger.results.map((entry) => readFile(entry.scorecard_file, "utf8").then((text) => JSON.parse(text)))
     );
     const passed =
-      ledger.benchmark.total_trials === 3 &&
+      ledger.benchmark.total_trials === 1 && ledger.benchmark.threshold_passed &&
       ledger.results.every((entry) => entry.trace_packet_file && entry.scorecard_file) &&
       scorecards.every((scorecard) => Array.isArray(scorecard.criteria_results)) &&
       scorecards.every((scorecard) => scorecard.criteria_results.some((criterion) => criterion.id === "packet" && criterion.status === "passed")) &&
-      scorecards.every((scorecard) => scorecard.criteria_results.some((criterion) => criterion.id === "quality" && criterion.status !== "errored"));
+      scorecards.every((scorecard) => scorecard.criteria_results.some((criterion) => criterion.id === "quality" && criterion.status === "passed"));
 
     const payload = {
       status: passed ? "passed" : "failed",
@@ -287,23 +265,25 @@ async function main() {
     } else {
       console.log(`Real eval validation PASS for ${harness}: ${evalRoot}`);
     }
-  } finally {
-    if (!process.env.AGENTFLOW_KEEP_REAL_EVALS) {
-      await rm(tempRoot, { recursive: true, force: true });
-    }
+  } catch (error) {
+    throw new Error(`${error.message}\nEval evidence: ${tempRoot}`);
+  }
+  if (!process.env.AGENTFLOW_KEEP_REAL_EVALS) {
+    await rm(tempRoot, { recursive: true, force: true });
   }
 }
 
-main().catch((error) => {
-  const payload = {
-    status: "failed",
-    harness,
-    message: error instanceof Error ? error.message : String(error)
-  };
-  if (jsonMode) {
-    console.log(JSON.stringify(payload, null, 2));
-  } else {
-    console.error(`Real eval validation FAIL: ${payload.message}`);
-  }
-  process.exitCode = 1;
-});
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((error) => {
+    const payload = {
+      status: "failed",
+      message: error instanceof Error ? error.message : String(error)
+    };
+    if (jsonMode) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.error(`Real eval validation FAIL: ${payload.message}`);
+    }
+    process.exitCode = 1;
+  });
+}

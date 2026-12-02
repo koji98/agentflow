@@ -13,7 +13,7 @@ import type {
   CompiledGraph
 } from "../../graph/compiled.js";
 import { collectReferencedRepoAliases } from "../../graph/repo_aliases.js";
-import { createRunOwnerRecord, type RunOwnerRecord } from "../../artifacts/owner.js";
+import { createRunOwnerRecord, RunWriteLock, type RunOwnerRecord } from "../../artifacts/owner.js";
 import type { GraphDiagnostic, GraphOutcome, HarnessName } from "../../graph/schema.js";
 import type { EffectiveSupervisorPolicy } from "../../graph/profiles.js";
 import { ArtifactWriter } from "../../artifacts/writer.js";
@@ -78,11 +78,10 @@ import {
   registerActiveExecution,
   setNodeStatus,
   type RuntimeRunStatus,
-  type RuntimeSession,
-  type WorkspaceBinding
+  type RuntimeSession
 } from "../session.js";
 import { initializeInplaceWorkspace } from "../workspace/inplace.js";
-import type { NodeWorkspaceChangeArtifacts, WorkspaceSetup } from "../workspace/types.js";
+import type { NodeWorkspaceChangeArtifacts, WorkspaceBackendBinding, WorkspaceSetup } from "../workspace/types.js";
 import { captureWorkspaceChanges } from "../workspace/changes.js";
 import {
   createEphemeralInvestigationWorkspace,
@@ -121,6 +120,7 @@ import {
   spendSupervisorAction,
   type SupervisorBudgetState
 } from "../../supervisor/policy.js";
+import { supervisorResumeActions } from "../../supervisor/types.js";
 import type {
   SupervisorDecision,
   SupervisorInterventionRecord,
@@ -474,7 +474,7 @@ function predictWorkspaceBindings(
   backend: CompiledGraph["launch"]["workspace_backend"],
   runRoot: string,
   repoSources: Record<string, string>
-): Record<string, WorkspaceBinding> {
+): Record<string, WorkspaceBackendBinding> {
   return Object.fromEntries(
     Object.entries(repoSources).map(([repo_alias, source_path]) => [
       repo_alias,
@@ -707,19 +707,6 @@ function buildRunRecord(session: RuntimeSession, runOwner: RunOwnerRecord) {
   };
 }
 
-async function syncRunArtifacts(
-  session: RuntimeSession,
-  writer: ArtifactWriter,
-  runOwner: RunOwnerRecord
-): Promise<ReturnType<typeof buildRuntimeStateSnapshot>> {
-  const state = buildRuntimeStateSnapshot(session);
-  await Promise.all([
-    writer.writeState(state),
-    writer.writeRunRecord(buildRunRecord(session, runOwner))
-  ]);
-  return state;
-}
-
 async function writeTerminalRunSummary(
   session: RuntimeSession,
   writer: ArtifactWriter,
@@ -758,8 +745,7 @@ async function emitEvent(
   );
   session.next_event_seq += 1;
   events.push(event);
-  await writer.appendEvent(event);
-  await syncRunArtifacts(session, writer, runOwner);
+  await writer.persistEvent(event, buildRuntimeStateSnapshot(session), buildRunRecord(session, runOwner));
   if (onEvent) {
     try {
       await onEvent(event);
@@ -1570,6 +1556,20 @@ async function handleFailedNodeWithSupervisor(options: {
     events: options.events,
     onEvent: options.runOptions.on_event
   });
+  async function persistAuthorityPause(decisionId: string, reason: string, briefPath?: string): Promise<void> {
+    options.session.status = "paused";
+    options.session.supervisor.status = "paused";
+    options.session.supervisor.pause = {
+      decision_id: decisionId,
+      reason,
+      target_compiled_id: recoveryTargetNode.compiled_id,
+      target_execution_id: causalContext.selected_target.target_prior_execution_id ?? options.attempt.execution_id,
+      ...(briefPath ? { brief_path: briefPath } : {}),
+      resume_options: [...supervisorResumeActions]
+    };
+    await options.writer.persistAuthorityPause(buildRuntimeStateSnapshot(options.session));
+  }
+
   const action = retryActionForClassification(classification);
 
   if (!action) {
@@ -1612,15 +1612,7 @@ async function handleFailedNodeWithSupervisor(options: {
         spendRuntimeSupervisorAction(options.session, "pause_for_authority");
         options.session.supervisor.intervention_count += 1;
         decision.budget_cost = { total: 1, pause_for_authority: 1 };
-        options.session.supervisor.status = "paused";
-        options.session.supervisor.pause = {
-          decision_id: decisionId,
-          reason: classification.summary,
-          target_compiled_id: recoveryTargetNode.compiled_id,
-          target_execution_id: causalContext.selected_target.target_prior_execution_id ?? options.attempt.execution_id,
-          resume_options: ["retry_with_guidance", "fail", "add_context"]
-        };
-        options.session.status = "paused";
+        await persistAuthorityPause(decisionId, classification.summary);
       }
     }
     await options.writer.appendSupervisorDecision(decision);
@@ -1747,17 +1739,11 @@ async function handleFailedNodeWithSupervisor(options: {
         return false;
       }
       const recovery = recoveryAttempt.value;
-      options.session.supervisor.pause = {
-        ...(options.session.supervisor.pause ?? {
-          decision_id: decisionId,
-          reason: classification.summary,
-          resume_options: ["retry_with_guidance", "fail", "add_context"]
-        }),
-        reason: recovery.recovery_plan.pause_request?.reason ?? classification.summary,
-        ...(typeof recovery.intervention.artifact_paths.recovery_plan_markdown === "string"
-          ? { brief_path: recovery.intervention.artifact_paths.recovery_plan_markdown }
-          : {})
-      };
+      await persistAuthorityPause(
+        decisionId,
+        recovery.recovery_plan.pause_request?.reason ?? classification.summary,
+        recovery.intervention.artifact_paths.recovery_plan_markdown
+      );
       await options.writer.appendSupervisorIntervention(recovery.intervention);
       await emitEvent(
         options.session,
@@ -2001,6 +1987,13 @@ async function handleFailedNodeWithSupervisor(options: {
   }
   const recovery = recoveryAttempt.value;
 
+  if (recovery.recovery_plan.apply_action === "pause_for_authority") {
+    await persistAuthorityPause(
+      decisionId,
+      recovery.recovery_plan.pause_request?.reason ?? classification.summary,
+      recovery.intervention.artifact_paths.recovery_plan_markdown
+    );
+  }
   await options.writer.appendSupervisorIntervention(recovery.intervention);
   await emitEvent(
     options.session,
@@ -2030,21 +2023,7 @@ async function handleFailedNodeWithSupervisor(options: {
     }
   );
 
-  if (recovery.recovery_plan.apply_action === "pause_for_authority") {
-    options.session.supervisor.status = "paused";
-    options.session.status = "paused";
-    options.session.supervisor.pause = {
-      decision_id: decisionId,
-      reason: recovery.recovery_plan.pause_request?.reason ?? classification.summary,
-      target_compiled_id: recoveryTargetNode.compiled_id,
-      target_execution_id: causalContext.selected_target.target_prior_execution_id ?? options.attempt.execution_id,
-      ...(recovery.intervention.artifact_paths.recovery_plan_markdown
-        ? { brief_path: recovery.intervention.artifact_paths.recovery_plan_markdown }
-        : {}),
-      resume_options: ["retry_with_guidance", "fail", "add_context"]
-    };
-    return false;
-  }
+  if (recovery.recovery_plan.apply_action === "pause_for_authority") return false;
 
   if (recovery.recovery_plan.apply_action === "fail_terminal" || recovery.recovery_plan.apply_action === "fail_contract_gap") {
     options.session.supervisor.status = "exhausted";
@@ -2883,6 +2862,7 @@ function withSilentAgentHarnessFailureDiagnostic(
   if (
     node.kind !== "agent" ||
     result.status !== "failed" ||
+    isRuntimeFailureCode(result.metadata?.failure_code) ||
     hasText(result.stdout) ||
     hasText(result.stderr) ||
     hasText(result.agent_response)
@@ -3066,18 +3046,32 @@ async function defaultAgentExecutor(
   context.attempt.prompt_sha256 = createHash("sha256").update(`${renderedPrompt}\n`).digest("hex");
 
   const harnessResult = await harness.run(agentInvocation);
+  const metadata = { ...harnessResult.metadata };
+  if (harnessResult.status === "failed" && !isRuntimeFailureCode(metadata.failure_code)) {
+    const diagnostic = (typeof metadata.error === "string" ? metadata.error.trim() : undefined)
+      || harnessResult.stderr?.trim() || harnessResult.stdout?.trim() || harnessResult.transcript?.last_message?.trim();
+    if (metadata.timed_out === true) {
+      metadata.failure_code = "timeout";
+      metadata.error ??= `${harnessName} timed out after ${agentInvocation.timeoutSec} seconds.`;
+    } else if (diagnostic) {
+      const lines = diagnostic.split(/\r?\n/u).filter(line => line.trim()).reverse();
+      const detail = lines.find(line => /^error\b/iu.test(line.trim())) ?? lines[0];
+      metadata.failure_code = "harness_execution_failed";
+      metadata.error ??= `${harnessName} failed (exit ${harnessResult.exitCode}). ${detail?.slice(0, 1000) ?? ""}`.trim();
+    }
+  }
 
   return {
     status: harnessResult.status,
     ...(harnessResult.status !== "canceled" ? { outcome: harnessResult.status } : {}),
     result: {
       exit_code: harnessResult.exitCode,
-      metadata: harnessResult.metadata ?? {}
+      metadata
     },
     stdout: harnessResult.stdout,
     stderr: harnessResult.stderr,
     agent_response: harnessResult.transcript?.last_message ?? harnessResult.stdout ?? "",
-    ...(harnessResult.metadata ? { metadata: harnessResult.metadata } : {})
+    metadata
   };
 }
 
@@ -3810,6 +3804,7 @@ async function executeNode(
         ...attemptMemoryMetadata
       };
     }
+    const guidance = session.supervisor.operator_guidance?.compiled_id === node.compiled_id ? session.supervisor.operator_guidance : undefined;
     context = await resolveExecutionContext({
       compiled_graph: session.graph,
       node,
@@ -3818,8 +3813,11 @@ async function executeNode(
       workspace_path: executionWorkspacePath,
       repo_workspaces: executionRepoWorkspaces,
       attempts: session.attempts,
+      ...(guidance ? { operator_guidance: guidance } : {}),
       ...(activeRecoveryEnvelope ? { recovery_envelope: activeRecoveryEnvelope } : {})
     });
+
+    if (guidance) delete session.supervisor.operator_guidance;
 
     await copyManagedArtifactForwards({
       node,
@@ -5136,7 +5134,6 @@ async function finalizeRun(
       review_brief: deliveryManifest?.sections.review_brief,
       reason: message
     });
-    state = await syncRunArtifacts(session, writer, runOwner);
   }
 
   state = await writeTerminalRunSummary(session, writer, events, deliveryManifest);
@@ -5172,14 +5169,19 @@ async function finalizeRunWithWorkspaceCleanup(
       Object.values(workspace.repo_workspaces)
     );
 
-    try {
-      await workspace.cleanup();
-    } catch (error) {
+    const captureFailed = workspace.backend === "worktree" &&
+      Object.values(session.workspace_change_artifacts).some(artifact => artifact.capture_error_file);
+    if (outcome === "passed" && captureFailed) {
       finalOutcome = "failed";
-      const message = error instanceof Error ? error.message : String(error);
-      finalReason = finalReason
-        ? `${finalReason} | Workspace cleanup failed: ${message}`
-        : `Workspace cleanup failed: ${message}`;
+      finalReason = "Workspace capture failed. The worktrees have been retained for recovery.";
+    } else if (outcome === "passed") {
+      try {
+        await workspace.cleanup();
+      } catch (error) {
+        finalOutcome = "failed";
+        const message = error instanceof Error ? error.message : String(error);
+        finalReason = `Workspace cleanup failed: ${message}`;
+      }
     }
   }
 
@@ -5868,8 +5870,17 @@ function buildInitializeArtifactsOptions(
 export async function runCompiledGraph(
   options: RunCompiledGraphOptions
 ): Promise<RunCompiledGraphResult> {
+  await mkdir(options.run_root, { recursive: true });
+  using lock = await RunWriteLock.tryAcquire(options.run_root);
+  if (!lock) throw new Error("Another process owns this run root.");
   const run_id = deriveRunId(options.run_root);
   const writer = new ArtifactWriter(options.run_root, options.compiled_graph);
+  try {
+    await access(writer.paths.run_file);
+    throw new Error("This run root already contains a run. Resume it or choose a new root.");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   const activeRepoSources = filterActiveRepoSources(options.compiled_graph, options.repo_sources);
   const predictedBindings = predictWorkspaceBindings(
     options.compiled_graph.launch.workspace_backend,
@@ -5958,7 +5969,7 @@ export async function runCompiledGraph(
     repo_workspaces: session.manifest.repo_workspaces
   });
 
-  return executeRunLoop(
+  return await executeRunLoop(
     options,
     session,
     writer,
@@ -5970,11 +5981,14 @@ export async function runCompiledGraph(
 }
 
 export async function resumeCompiledGraph(
-  options: ResumeCompiledGraphOptions
+  options: ResumeCompiledGraphOptions,
+  lock: RunWriteLock
 ): Promise<RunCompiledGraphResult> {
+  lock.assertHeldFor(options.run_root);
   const writer = new ArtifactWriter(options.run_root, options.compiled_graph);
   const runOwner = await createRunOwnerRecord();
   const session = options.resumed_session;
+  session.manifest.repo_workspaces = options.workspace.repo_workspaces;
   const events = [...options.prior_events];
   const topology = buildSchedulerTopology(options.compiled_graph);
   const readiness = await evaluateGraphReadiness({

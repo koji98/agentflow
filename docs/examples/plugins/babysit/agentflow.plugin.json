@@ -5,17 +5,17 @@
   "workflows": {
     "poll-pr": {
       "path": "workflows/poll-pr/workflow.json",
-      "description": "Poll a pull request and publish a machine-readable status artifact."
+      "description": "Publish a machine-readable status artifact for a simulated pull request."
     }
   },
   "credentials": {
-    "github": {
-      "description": "GitHub API access for PR polling.",
+    "babysit_demo": {
+      "description": "Sample value for demonstrating plugin subprocess credential injection.",
       "fields": {
         "token": {
           "secret": true,
           "required": true,
-          "description": "GitHub token used only by the babysit poll subprocess."
+          "description": "Any sample value, such as demo-only."
         }
       }
     }
@@ -23,8 +23,8 @@
   "tools": {
     "poll": {
       "executable": "scripts/poll-pr.sh",
-      "description": "Polls a GitHub pull request URL once and prints a JSON status object to stdout.",
-      "credentials": ["github"]
+      "description": "Prints simulated pull request status as JSON without contacting a remote service.",
+      "credentials": ["babysit_demo"]
     }
   }
 }

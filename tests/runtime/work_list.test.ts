@@ -11,6 +11,8 @@ import { getHarnessCapabilities } from "../../src/graph/harness_capabilities.js"
 import { normalizeAuthoredGraphDocument } from "../../src/graph/normalize.js";
 import { resolveLaunchConfig } from "../../src/graph/profiles.js";
 import { readRunEvents, readRunExecutionAttempts } from "../../src/artifacts/reader.js";
+import { buildEvalTracePacket } from "../../src/evals/trace.js";
+import { finalAttemptIds } from "../../src/runtime/attempts.js";
 import { runCompiledGraph } from "../../src/runtime/core/engine.js";
 import type { AgentInvocation, HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
@@ -1317,6 +1319,10 @@ describe("runtime pattern_work_list", () => {
     const w2Attempts = attempts.filter((attempt) => attempt.authored_id === "deliver__managed__pattern_work_list__run_items__item_w2");
     expect(w1Attempts).toHaveLength(1);
     expect(w2Attempts).toHaveLength(2);
+    const packet = await buildEvalTracePacket({ run_root: runRoot });
+    const itemOutputs = packet.artifacts.filter(artifact => artifact.name === "item_result").map(artifact => artifact.path);
+    const acceptedW2 = w2Attempts.find(attempt => attempt.metadata.managed_parent_execution_id === runItemAttempts[1]!.execution_id)!;
+    expect(itemOutputs.sort()).toEqual([w1Attempts[0]!.artifacts.item_result, acceptedW2.artifacts.item_result].sort());
 
     const publishAttempt = attempts.find((attempt) => attempt.authored_id === "deliver");
     const workItems = JSON.parse(await readFile(publishAttempt!.artifacts.work_items!, "utf8")) as {
@@ -1339,6 +1345,7 @@ describe("runtime pattern_work_list", () => {
       accepted_prior_attempt_state: "passed"
     }));
     expect(reuseDecision.contract_hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(reuseDecision.contract_hash).toBe(runItemAttempts[0]!.managed_items?.contract_hash);
     expect(reuseDecision.frozen_item_hash).toMatch(/^[a-f0-9]{64}$/);
     expect(reuseDecision.validation_refs?.length).toBeGreaterThan(0);
 
@@ -1420,6 +1427,10 @@ describe("runtime pattern_work_list", () => {
     expect(run.outcome).toBe("passed");
     expect(state.runItemsCalls).toBe(2);
     const attempts = await readRunExecutionAttempts(runRoot);
+    const selected = finalAttemptIds(attempts, run.state.latest_execution_by_compiled_id);
+    const phases = attempts.filter(attempt => typeof attempt.metadata.managed_phase === "string" && attempt.metadata.managed_phase !== "work_list_item");
+    expect(phases.length).toBeGreaterThan(0);
+    for (const phase of phases) expect(selected.has(phase.execution_id)).toBe(phase.attempt_index === 2);
     const itemAttempts = attempts.filter((attempt) => attempt.authored_id === "deliver__managed__pattern_work_list__run_items");
     expect(itemAttempts).toHaveLength(1);
     const publishAttempt = attempts.find((attempt) => attempt.authored_id === "deliver");

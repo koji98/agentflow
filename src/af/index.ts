@@ -863,7 +863,7 @@ function renderArtifactTable(metadata: RuntimeMetadata): string[] {
     "| Name | Write Command | Type | Description |",
     "| --- | --- | --- | --- |",
     ...entries.map(([name, definition]) =>
-      `| \`${name}\` | \`${metadata.sandbox === "read-only" ? "write disabled (read-only)" : `af artifact write ${name}`}\` | ${definition.content_type ? `\`${markdownCell(definition.content_type)}\`` : "auto-detect"} | ${markdownCell(definition.description)} |`
+      `| \`${name}\` | \`af artifact write ${name}\` | ${definition.content_type ? `\`${markdownCell(definition.content_type)}\`` : "auto-detect"} | ${markdownCell(definition.description)} |`
     )
   ];
 }
@@ -2133,7 +2133,7 @@ async function commandSpawn(
     ...(optionString(options, "evidence-map") ? { evidence_map_path: optionString(options, "evidence-map")! } : {}),
     ...(optionString(options, "material-delta") ? { material_delta_path: optionString(options, "material-delta")! } : {}),
     artifacts: {
-      [artifactName]: join(outputDir, artifactName)
+      [artifactName]: resolveSubpathWithinRoot(outputDir, artifactName, "Helper artifact path")
     },
     created_at: new Date().toISOString()
   };
@@ -2336,32 +2336,6 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
     parentMetadata.harness === "cursor-cli"
       ? (process.env.AGENTFLOW_CURSOR_CLI_BIN?.trim() || "agent")
       : (process.env.AGENTFLOW_CODEX_CLI_BIN?.trim() || "codex");
-  const args =
-    parentMetadata.harness === "cursor-cli"
-      ? [
-          "-p",
-          "--output-format",
-          "json",
-          "--workspace",
-          parentMetadata.workspace_path,
-          "--sandbox",
-          session.sandbox === "danger-full-access" ? "disabled" : "enabled",
-          ...(session.sandbox !== "read-only" ? ["--force"] : []),
-          ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["--model", parentMetadata.model] : []),
-          prompt
-        ]
-      : [
-          "exec",
-          ...buildCodexPermissionArgs(session.sandbox, process.env[codexNetworkAccessEnv] !== "false"),
-          "--add-dir",
-          outputDir,
-          "--add-dir",
-          metadataRuntimeDir(parentMetadata),
-          ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["-m", parentMetadata.model] : []),
-          ...(parentMetadata.reasoning_effort ? ["-c", `model_reasoning_effort="${parentMetadata.reasoning_effort}"`] : []),
-          "-"
-        ];
-
   const helperArtifacts: Record<string, ArtifactDefinition> = {
     [artifactName]: {
       from: "output_dir",
@@ -2445,6 +2419,31 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
     signal: undefined
   });
 
+  const args =
+    parentMetadata.harness === "cursor-cli"
+      ? [
+          "-p",
+          "--output-format",
+          "json",
+          "--workspace",
+          parentMetadata.workspace_path,
+          "--sandbox",
+          session.sandbox === "danger-full-access" ? "disabled" : "enabled",
+          ...(session.sandbox !== "read-only" ? ["--force"] : []),
+          ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["--model", parentMetadata.model] : []),
+          prompt
+        ]
+      : [
+          "exec",
+          ...buildCodexPermissionArgs(session.sandbox, process.env[codexNetworkAccessEnv] !== "false", helperToolSetup.env.AGENTFLOW_AF_BROKER_DIR),
+          ...(session.sandbox === "workspace-write" ? [
+            "--add-dir", outputDir, "--add-dir", metadataRuntimeDir(parentMetadata)
+          ] : []),
+          ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["-m", parentMetadata.model] : []),
+          ...(parentMetadata.reasoning_effort ? ["-c", `model_reasoning_effort="${parentMetadata.reasoning_effort}"`] : []),
+          "-"
+        ];
+
   const exitCode = await new Promise<number>((resolveExit) => {
     const child = spawn(harnessBin, args, {
       cwd: parentMetadata.workspace_path,
@@ -2467,9 +2466,11 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
   await writeFile(session.log_path, Buffer.concat(logChunks));
   const artifactPath = join(outputDir, artifactName);
   const artifactExists = await exists(artifactPath);
+  const packet = await readJsonFile<CompletionPacket>(resolveExecutionRuntimeCompletionPacketPath(dirname(outputDir))).catch(() => undefined);
+  const ready = packet?.execution_id === helperId && packet.ready_for_verification === true;
   const completed: HelperSession = {
     ...updated,
-    status: exitCode === 0 && artifactExists ? "completed" : "failed",
+    status: exitCode === 0 && artifactExists && ready ? "completed" : "failed",
     ended_at: new Date().toISOString(),
     exit_code: exitCode,
     artifacts: artifactExists ? { [artifactName]: artifactPath } : {}
@@ -2478,7 +2479,8 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
   await writeJsonFile(session.result_path, {
     status: completed.status,
     exit_code: exitCode,
-    artifact_exists: artifactExists
+    artifact_exists: artifactExists,
+    ready_for_verification: ready
   });
   await appendJsonl(logPath(parentMetadata), {
     log_id: `log_${randomUUID()}`,
@@ -2490,7 +2492,7 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
     compiled_id: helperId,
     type: "progress",
     summary: `Helper ${helperId} ${completed.status}.`,
-    helper_event: "completed",
+    helper_event: completed.status,
     artifact_refs: Object.keys(completed.artifacts),
     created_at: completed.ended_at ?? new Date().toISOString()
   });
@@ -2623,8 +2625,6 @@ async function runAfViaBroker(argv: string[]): Promise<number> {
   const requestId = `${Date.now()}-${randomUUID()}`;
   const requestsDir = join(brokerDir, "requests");
   const responsesDir = join(brokerDir, "responses");
-  await mkdir(requestsDir, { recursive: true });
-  await mkdir(responsesDir, { recursive: true });
 
   let stdinPath: string | undefined;
   if (isArtifactWriteCommand(argv)) {

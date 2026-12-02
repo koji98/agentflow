@@ -4,7 +4,7 @@
   "properties": {
     "pr_id": {
       "type": "string",
-      "description": "GitHub pull request id to poll."
+      "description": "Positive numeric id to use for the simulated pull request."
     }
   },
   "additionalProperties": false

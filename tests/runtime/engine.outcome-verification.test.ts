@@ -143,8 +143,9 @@ describe("runtime engine outcome verification", () => {
                 return harnessOk(invocation, passingVerification("Verifier OK."));
             }
             agentCalls += 1;
-            await writeFile(join(invocation.outputDir, "agent-response.md"), "Agent did the work.\n", "utf8");
-            return harnessOk(invocation);
+            const response = "Fixed the handling of the literal INTENTIONAL_FAILURE_DO_NOT_ACCEPT and verified the change.";
+            await writeFile(join(invocation.outputDir, "agent-response.md"), response, "utf8");
+            return harnessOk(invocation, response);
         });
         const run = await runCompiledGraph({
             run_root: runRoot,
@@ -418,6 +419,9 @@ describe("runtime engine outcome verification", () => {
         expect(verifierPrompt).toContain("- Status: ready_for_verification");
         expect(verifierPrompt).toContain("- Ready for verification: true");
         expect(verifierPrompt).toContain("## Runtime Decision Evidence");
+        const artifactSection = verifierPrompt.split("### `pr_handoff`")[1]!;
+        expect(artifactSection).toContain("Encoding: utf-8");
+        expect(artifactSection).toMatch(/SHA-256: [0-9a-f]{64}/u);
         expect(verifierPrompt).toContain("Use agentflow/p1-example as the PR branch");
         expect(verifierPrompt).toContain("The branch name matches the node contract and existing PR evidence.");
         expect(verifierPrompt).toContain("The handoff must cite the branch, base, and checks evidence.");

@@ -2,13 +2,13 @@
 
 This is a small plugin used by `docs/examples/graphs/ship-feature.graph.json`.
 
-The demo graph consumes its `poll` tool as `babysit-poll`. The plugin description explains what the tool does, and the plugin declares a `github` credential scope. Configure it with:
+The demo graph consumes its `poll` tool as `babysit-poll`. The tool returns simulated status locally and reports whether its subprocess received a sample credential. Configure the dedicated demo scope with a placeholder.
 
 ```bash
-printf %s "$GITHUB_TOKEN" | agentflow auth set --scope github --key token --secret --value-stdin
+printf %s demo-only | agentflow auth set --scope babysit_demo --key token --secret --value-stdin
 ```
 
-Agentflow stores the secret in macOS Keychain and injects it as `AGENTFLOW_CREDENTIAL_GITHUB_TOKEN` only into the plugin tool subprocess. The Codex/Cursor harness environment does not receive the credential value.
+Agentflow stores the placeholder in macOS Keychain and injects it as `AGENTFLOW_CREDENTIAL_BABYSIT_DEMO_TOKEN` only into the plugin tool subprocess.
 
 The executable supports credential-free `--help`, which is mandatory for plugin tools. The plugin manifest does not declare default CLI arguments. Agents see the short manifest description, then run `babysit-poll --help` for exact arguments, defaults, output shape, exit codes, examples, and safety notes.
 

@@ -1,5 +1,6 @@
-import type { Dirent } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { glob, readdir, readFile } from "node:fs/promises";
+
+import { dirname, join } from "node:path";
 
 import { resolveRunArtifactPaths } from "./paths.js";
 import type { AuthoredGraphDocument } from "../graph/authored.js";
@@ -112,34 +113,16 @@ async function collectFiles(rootDir: string): Promise<string[]> {
 
 export async function readRunExecutionAttempts(runRoot: string): Promise<RuntimeNodeAttempt[]> {
   const { nodes_dir } = resolveRunArtifactPaths(runRoot);
-  let nodeEntries: Dirent[];
+  const attempts: RuntimeNodeAttempt[] = [];
 
-  try {
-    nodeEntries = await readdir(nodes_dir, { withFileTypes: true });
-  } catch {
-    return [];
+  const node = "*/executions/*";
+  const item = `${node}/managed-items/*/executions/*`;
+  const records = [node, item, `${item}/phases/*`].map((dir) => `${dir}/runtime/execution.json`);
+  for await (const path of glob(records, { cwd: nodes_dir })) {
+    const recordPath = join(nodes_dir, path);
+    const attempt = await readJsonFile<RuntimeNodeAttempt>(recordPath);
+    attempts.push({ ...attempt, execution_dir: dirname(dirname(recordPath)) });
   }
-
-  const executionFiles = await Promise.all(
-    nodeEntries
-      .filter((entry) => entry.isDirectory())
-      .map(async (entry) => {
-        const executionsDirectory = `${nodes_dir}/${entry.name}/executions`;
-
-        try {
-          const files = await collectFiles(executionsDirectory);
-          return files.filter((filePath) => filePath.endsWith("/execution.json"));
-        } catch {
-          return [];
-        }
-      })
-  );
-
-  const attempts = await Promise.all(
-    executionFiles
-      .flat()
-      .map((filePath) => readJsonFile<RuntimeNodeAttempt>(filePath))
-  );
 
   return attempts.sort((left, right) => {
     const leftIteration = left.iteration_index ?? 0;

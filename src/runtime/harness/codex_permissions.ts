@@ -1,3 +1,5 @@
+import { join } from "node:path";
+
 import type { SandboxMode } from "../../graph/schema.js";
 
 export const codexNetworkAccessKey = "permissions.agentflow_judge_permissions.network.enabled";
@@ -16,7 +18,7 @@ export function resolveCodexNetworkAccess(config: Record<string, unknown> | unde
   return value ?? true;
 }
 
-export function buildCodexPermissionArgs(sandbox: SandboxMode, networkAccess: boolean): string[] {
+export function buildCodexPermissionArgs(sandbox: SandboxMode, networkAccess: boolean, afBrokerDir?: string): string[] {
   // Codex allows selecting full access directly, but not extending it.
   if (sandbox === "danger-full-access") {
     if (!networkAccess) {
@@ -25,8 +27,11 @@ export function buildCodexPermissionArgs(sandbox: SandboxMode, networkAccess: bo
     return ["-c", 'default_permissions=":danger-full-access"'];
   }
 
+  const requestAccess = sandbox === "read-only" && afBrokerDir
+    ? `, filesystem = { ${JSON.stringify(join(afBrokerDir, "requests"))} = "write" }`
+    : "";
   return [
     "-c", 'default_permissions="agentflow_judge_permissions"',
-    "-c", `permissions.agentflow_judge_permissions={ extends = "${baseProfiles[sandbox]}", network = { enabled = ${networkAccess} } }`
+    "-c", `permissions.agentflow_judge_permissions={ extends = "${baseProfiles[sandbox]}", network = { enabled = ${networkAccess} }${requestAccess} }`
   ];
 }

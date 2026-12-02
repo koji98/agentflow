@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { loadEvalSuite } from "../../evals/suite.js";
 import {
@@ -29,7 +29,7 @@ function renderEvalHelp(): string {
     "",
     "Subcommands:",
     "  validate <suite-dir-or-eval.json>",
-    "  run <suite-dir-or-eval.json> [--scenario <id|all>] [--variant <id|all>] [--trials <n>] [--eval-root <abs path>] [--concurrency <n>]",
+    "  run <suite-dir-or-eval.json> [--scenario <id|all>] [--variant <id|all>] [--trials <n>] [--eval-root <path>] [--concurrency <n>]",
     "  report <eval-root> [--format json|markdown]",
     "  inspect <eval-root> --scenario <id> --variant <id> --trial <n>",
     "  compare <eval-root> --baseline <variant> --candidate <variant>",
@@ -198,7 +198,7 @@ export const evalCommand = {
           suite_id: loaded.suite.suite_id,
           ...(typeof options["eval-root"] === "string" ? { eval_root: options["eval-root"] } : {})
         });
-        const run = await runEvalSuite({
+        const ledger = await runEvalSuite({
           currentWorkingDirectory,
           loaded,
           eval_root: evalRoot,
@@ -210,17 +210,17 @@ export const evalCommand = {
         });
 
         return {
-          exitCode: run.infrastructure_failed || !run.ledger.benchmark.threshold_passed ? 1 : 0,
+          exitCode: ledger.status === "passed" ? 0 : 1,
           output: {
             command: "eval run",
-            status: run.ledger.status,
-            message: run.ledger.status === "passed"
+            status: ledger.status,
+            message: ledger.status === "passed"
               ? "Eval suite completed and thresholds passed."
               : "Eval suite completed with failing thresholds or infrastructure errors.",
             eval_root: evalRoot,
             suite_path: loaded.suite_path,
             suite_id: loaded.suite.suite_id,
-            benchmark: run.ledger.benchmark,
+            benchmark: ledger.benchmark,
             artifacts: {
               eval_run_file: join(evalRoot, "eval-run.json"),
               evaluation_ledger_file: join(evalRoot, "evaluation-ledger.json"),
@@ -253,7 +253,8 @@ export const evalCommand = {
       }
 
       try {
-        const ledger = await readEvalLedger(target.target);
+        const evalRoot = resolve(currentWorkingDirectory, target.target);
+        const ledger = await readEvalLedger(evalRoot);
         const format = typeof options.format === "string" ? options.format : "json";
 
         if (format === "markdown") {
@@ -277,9 +278,9 @@ export const evalCommand = {
             benchmark: ledger.benchmark,
             results: ledger.results,
             artifacts: {
-              evaluation_ledger_file: join(target.target, "evaluation-ledger.json"),
-              benchmark_file: join(target.target, "benchmark.json"),
-              report_file: join(target.target, "report.md")
+              evaluation_ledger_file: join(evalRoot, "evaluation-ledger.json"),
+              benchmark_file: join(evalRoot, "benchmark.json"),
+              report_file: join(evalRoot, "report.md")
             }
           }
         };
@@ -311,8 +312,9 @@ export const evalCommand = {
       }
 
       try {
+        const evalRoot = resolve(currentWorkingDirectory, target.target);
         const inspected = await inspectEvalTrial({
-          eval_root: target.target,
+          eval_root: evalRoot,
           scenario_id: options.scenario,
           variant_id: options.variant,
           trial_index: readPositiveInteger(options.trial, 1)
@@ -322,7 +324,7 @@ export const evalCommand = {
           exitCode: 0,
           output: {
             command: "eval inspect",
-            eval_root: target.target,
+            eval_root: evalRoot,
             scenario_id: options.scenario,
             variant_id: options.variant,
             trial: inspected.trial,
@@ -358,7 +360,8 @@ export const evalCommand = {
       }
 
       try {
-        const ledger = await readEvalLedger(target.target);
+        const evalRoot = resolve(currentWorkingDirectory, target.target);
+        const ledger = await readEvalLedger(evalRoot);
         const comparison = compareEvalVariants({
           ledger,
           baseline: options.baseline,
@@ -369,7 +372,7 @@ export const evalCommand = {
           exitCode: 0,
           output: {
             command: "eval compare",
-            eval_root: target.target,
+            eval_root: evalRoot,
             ...comparison
           }
         };

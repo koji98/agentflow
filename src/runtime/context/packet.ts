@@ -32,6 +32,7 @@ export interface RuntimeSupervisorContextRepairContext {
 
 export type ContextPacketSource =
   | ContextItem
+  | { name: "operator_guidance"; from: "runtime_operator_resume"; decision_id: string }
   | RuntimeRepeatHistoryContext
   | RuntimeSupervisorRecoveryContext
   | RuntimeSupervisorContextRepairContext;

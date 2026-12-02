@@ -139,7 +139,7 @@ async function inspectArtifact(options: {
   const findings: CompletionArtifactFinding[] = [];
   const currentAttempt = options.currentAttemptPath === options.expectedPath || await fileExists(options.expectedPath);
 
-  if (options.sandbox === "read-only") {
+  if (options.sandbox === "read-only" && options.definition.from === "workspace") {
     findings.push({
       artifact: options.name,
       kind: "blocked",

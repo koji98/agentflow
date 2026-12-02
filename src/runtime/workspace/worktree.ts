@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, rm } from "node:fs/promises";
+import { lstat, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -11,58 +11,22 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-async function assertGitRepository(sourcePath: string): Promise<void> {
-  const result = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
-    cwd: sourcePath
-  });
-
-  if (result.stdout.trim() !== "true") {
-    throw new Error(`Repo "${sourcePath}" is not a git worktree.`);
-  }
-}
-
 function readErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isMissingWorktreeError(message: string): boolean {
-  const normalized = message.toLowerCase();
-  return [
-    "is not a working tree",
-    "not found",
-    "does not exist",
-    "no such file or directory",
-    "cannot find"
-  ].some((fragment) => normalized.includes(fragment));
-}
-
 async function removeWorktreeBinding(binding: WorkspaceBackendBinding): Promise<void> {
-  let removeError: string | undefined;
-
   try {
     await execFileAsync("git", ["worktree", "remove", "--force", binding.workspace_path], {
       cwd: binding.source_path
     });
   } catch (error) {
-    removeError = readErrorMessage(error);
-  }
-
-  await rm(binding.workspace_path, { recursive: true, force: true });
-
-  try {
-    await execFileAsync("git", ["worktree", "prune", "--expire", "now"], {
-      cwd: binding.source_path
-    });
-  } catch (error) {
-    if (!removeError) {
-      removeError = readErrorMessage(error);
+    // Repeated cleanup may find that Git has already removed the worktree.
+    const absent = await lstat(binding.workspace_path).then(() => false, (cause: NodeJS.ErrnoException) => cause.code === "ENOENT");
+    if (absent && readErrorMessage(error).includes("is not a working tree")) {
+      return;
     }
-  }
-
-  if (removeError && !isMissingWorktreeError(removeError)) {
-    throw new Error(
-      `Failed to clean worktree "${binding.workspace_path}" for repo "${binding.repo_alias}": ${removeError}`
-    );
+    throw new Error(`Failed to clean worktree "${binding.workspace_path}" for repo "${binding.repo_alias}": ${readErrorMessage(error)}`);
   }
 }
 
@@ -92,16 +56,21 @@ export async function initializeWorktreeWorkspace(
 
   try {
     for (const [repo_alias, source_path] of Object.entries(options.repo_sources)) {
-      await assertGitRepository(source_path);
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree", "--verify", "HEAD^{commit}"], { cwd: source_path });
+      const [isWorktree, baseCommit] = stdout.trim().split(/\r?\n/u);
+      if (isWorktree !== "true" || !baseCommit) {
+        throw new Error(`Repo "${source_path}" must be a git worktree with a commit.`);
+      }
 
       const workspace_path = join(workspacesRoot, repo_alias);
-      await execFileAsync("git", ["worktree", "add", "--detach", workspace_path, "HEAD"], {
+      await execFileAsync("git", ["worktree", "add", "--detach", workspace_path, baseCommit], {
         cwd: source_path
       });
       createdBindings.push({
         repo_alias,
         source_path,
         workspace_path,
+        base_commit: baseCommit,
         backend: "worktree"
       });
     }

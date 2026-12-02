@@ -1,8 +1,9 @@
 import type { Dirent } from "node:fs";
-import { appendFile, mkdir, readdir } from "node:fs/promises";
+import { access, appendFile, mkdir, readdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
-import { isRecordedRunOwnerActive } from "../../artifacts/owner.js";
+import { supervisorResumeActions } from "../../supervisor/types.js";
+import { isRecordedRunOwnerActive, RunWriteLock } from "../../artifacts/owner.js";
 import { resolveRunArtifactPaths, resolveRunsRoot } from "../../artifacts/paths.js";
 import { reconcileRunArtifacts } from "../../artifacts/reconcile.js";
 import {
@@ -23,6 +24,7 @@ import { createCodexCliHarness } from "../../runtime/harness/codex_cli.js";
 import { createCursorCliHarness } from "../../runtime/harness/cursor_cli.js";
 import { createResumedRuntimeSession } from "../../runtime/resume.js";
 import type { RuntimeNodeStatus, RuntimeSession } from "../../runtime/session.js";
+import { initializeWorktreeWorkspace } from "../../runtime/workspace/worktree.js";
 import { resumeWorkspaceFromManifest } from "../../runtime/workspace/resume.js";
 import {
   createInteractiveCheckpointExecutor,
@@ -239,12 +241,12 @@ export const resumeCommand = {
     "Use --dry-run to preview preserved, restarted, and initially startable nodes without executing the resumed run.",
     "A run recorded as running is resumable only after Agentflow confirms the original run owner is no longer active.",
     "Use --reset-supervisor-budget when resuming a failed/exhausted run after changing the graph or environment so recovery actions can be attempted again.",
-    "Paused runs require --human-action approve|fail|add_context|retry_with_guidance|rebuild_context_then_retry, with optional --human-note."
+    `Paused runs require --human-action ${supervisorResumeActions.join("|")}. Use --human-note to guide the paused node.`
   ] as const,
   async run(
     options: Record<string, string | boolean | string[] | undefined>,
     currentWorkingDirectory: string,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
     _positionals: readonly string[] = [],
     environment: NodeJS.ProcessEnv = process.env,
     runtimeEnv: Record<string, string> = {}
@@ -252,7 +254,7 @@ export const resumeCommand = {
     const runRootInput = typeof options["run-root"] === "string" ? options["run-root"] : undefined;
     const graphInput = typeof options.graph === "string" ? options.graph : undefined;
     const humanAction = typeof options["human-action"] === "string" ? options["human-action"] : undefined;
-    const humanNote = typeof options["human-note"] === "string" ? options["human-note"] : undefined;
+    const humanNote = typeof options["human-note"] === "string" ? options["human-note"].trim() : undefined;
     const latestRequested = options.latest === true;
     const dryRun = options["dry-run"] === true;
     const resetSupervisorBudget = options["reset-supervisor-budget"] === true;
@@ -312,9 +314,13 @@ export const resumeCommand = {
       run_root = latest.run_root;
     }
 
-    if (!dryRun) {
-      await reconcileRunArtifacts(run_root);
+    if (!dryRun) await access(resolveRunArtifactPaths(run_root).run_file);
+    using lock = dryRun ? undefined : await RunWriteLock.tryAcquire(run_root);
+    if (!dryRun && !lock) {
+      return { exitCode: 1, output: { command: "resume", status: "failed", run_root,
+        message: "Another process owns this run root. Wait for it to finish before resuming." } };
     }
+    if (lock) await reconcileRunArtifacts(run_root, lock);
 
     const [
       runRecord,
@@ -345,13 +351,13 @@ export const resumeCommand = {
       };
     }
 
-    if (runRecord.status === "running" && await isRecordedRunOwnerActive(runRecord)) {
+    if (runRecord.status === "running" && await isRecordedRunOwnerActive(runRecord) !== false) {
       return {
         exitCode: 1,
         output: {
           command: "resume",
           status: "failed",
-          message: "Run is still active and cannot be resumed from another process.",
+          message: "Cannot resume until the recorded runtime owner is confirmed inactive.",
           run_root,
           run_id: runRecord.run_id
         }
@@ -384,54 +390,43 @@ export const resumeCommand = {
       };
     }
 
+    const pause = state.supervisor.pause;
+    const recordHumanDecision = async () => {
+      const runtimeDir = resolve(run_root, "runtime");
+      await mkdir(runtimeDir, { recursive: true });
+      await appendFile(resolve(runtimeDir, "human-resume-input.jsonl"), JSON.stringify({
+        run_id: runRecord.run_id,
+        decision_id: pause?.decision_id,
+        action: humanAction,
+        ...(humanNote ? { note: humanNote } : {}),
+        created_at: new Date().toISOString()
+      }) + "\n");
+    };
     if (runRecord.status === "paused" && !dryRun) {
-      const allowedHumanActions = new Set([
-        "approve",
-        "fail",
-        "add_context",
-        "retry_with_guidance",
-        "rebuild_context_then_retry"
-      ]);
-      if (!humanAction || !allowedHumanActions.has(humanAction)) {
+      if (!pause?.resume_options.some(action => action === humanAction) || (humanAction === "add_context" && !humanNote)) {
         return {
           exitCode: 2,
           output: {
-            command: "resume",
-            status: "failed",
-            message: "Paused runs require --human-action approve|fail|add_context|retry_with_guidance|rebuild_context_then_retry.",
-            run_root,
-            run_id: runRecord.run_id,
-            pause: state.supervisor.pause
+            command: "resume", status: "paused", run_root, run_id: runRecord.run_id, pause,
+            message: "Choose a --human-action listed by this pause. add_context requires --human-note."
           }
         };
       }
-      const artifactPaths = resolveRunArtifactPaths(run_root);
-      await mkdir(`${run_root}/runtime`, { recursive: true });
-      await appendFile(
-        `${run_root}/runtime/human-resume-input.jsonl`,
-        `${JSON.stringify({
-          run_id: runRecord.run_id,
-          decision_id: state.supervisor.pause?.decision_id,
-          action: humanAction,
-          ...(humanNote ? { note: humanNote } : {}),
-          created_at: new Date().toISOString()
-        })}\n`,
-        "utf8"
-      );
       if (humanAction === "fail") {
+        await recordHumanDecision();
         return {
           exitCode: 1,
           output: {
-            command: "resume",
-            status: "failed",
-            message: "Paused run was rejected by structured human input.",
-            run_root,
-            run_id: runRecord.run_id,
-            delivery_package: `${artifactPaths.delivery_dir}/manifest.json`,
-            review_brief: `${artifactPaths.delivery_dir}/01-review-brief.md`
+            command: "resume", status: "paused", run_root, run_id: runRecord.run_id, pause,
+            message: "The operator declined to resume. The run remains paused."
           }
         };
       }
+    } else if (!dryRun && (humanAction || humanNote)) {
+      return {
+        exitCode: 2,
+        output: { command: "resume", status: "failed", run_root, message: "Human resume input requires an active authority pause." }
+      };
     }
 
     const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, runRecord.graph_path);
@@ -632,7 +627,29 @@ export const resumeCommand = {
       };
     }
 
-    const workspace = await resumeWorkspaceFromManifest(execution_manifest);
+    if (runRecord.status === "paused" && humanNote &&
+        (!pause?.target_compiled_id || session.node_statuses.get(pause.target_compiled_id) !== "pending")) {
+      return {
+        exitCode: 2,
+        output: { command: "resume", status: "paused", run_root, pause,
+          message: "The paused node will not restart under this graph. Review the resume plan before providing guidance." }
+      };
+    }
+    const workspaceWasNeverCreated = execution_manifest.workspace_backend === "worktree"
+      && !events.some(event => event.type === "run.started")
+      && Object.values(execution_manifest.repo_workspaces).every(binding => !binding.base_commit);
+    const workspace = workspaceWasNeverCreated
+      ? await initializeWorktreeWorkspace({ run_root, repo_sources })
+      : await resumeWorkspaceFromManifest(execution_manifest, run_root);
+
+    if (runRecord.status === "paused" && pause) {
+      await recordHumanDecision();
+      if (pause.target_compiled_id && humanNote) {
+        session.supervisor.operator_guidance = { compiled_id: pause.target_compiled_id, decision_id: pause.decision_id, note: humanNote };
+      }
+      delete session.supervisor.pause;
+      if (session.supervisor.status === "paused") session.supervisor.status = "healthy";
+    }
 
     const progress = createRuntimeProgressReporter(compiled_graph);
     const scriptedCheckpointDecisions =
@@ -663,13 +680,16 @@ export const resumeCommand = {
       executors: {
         checkpoint: checkpointExecutor
       },
+      environment,
+      ...(Object.keys(runtimeEnv).length > 0 ? { runtime_env: runtimeEnv } : {}),
+      ...(signal ? { signal } : {}),
       resumed_session: session,
       prior_events: events,
       workspace,
       previous_status,
       preserved_node_count,
       restarted_node_count
-    });
+    }, lock!);
 
     const artifactPaths = resolveRunArtifactPaths(run_root);
     const terminalFields = createRunTerminalFields(resumed.state, resumed.attempts, resumed.events);

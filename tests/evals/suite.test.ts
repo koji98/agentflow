@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -161,6 +161,32 @@ async function writeMinimalV1Suite(root: string): Promise<string> {
     return suiteDir;
 }
 describe("eval suite v1 loading", () => {
+    it("rejects ambiguous storage IDs and rubric directories before a run", async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-eval-storage-"));
+        const suiteDir = await writeMinimalV1Suite(tempRoot);
+        const file = join(suiteDir, "eval.json");
+        const suite = JSON.parse(await readFile(file, "utf8"));
+        suite.suite_id = "Mixed Case";
+        suite.criteria.push({ id: "a/b", kind: "outcome" });
+        for (const criterion of suite.criteria) criterion.required = false;
+        suite.criteria.find((criterion: { kind: string }) => criterion.kind === "quality").rubric = "judges";
+        await writeFile(file, JSON.stringify(suite));
+        const variantFile = join(suiteDir, "variants", "current.json");
+        const variant = JSON.parse(await readFile(variantFile, "utf8"));
+        await writeFile(variantFile, JSON.stringify({ ...variant, id: ".." }));
+        const loaded = await loadEvalSuite(tempRoot, suiteDir);
+        const messages = loaded.diagnostics.map((diagnostic) => diagnostic.message);
+        expect(messages).toContainEqual(expect.stringContaining("portable lowercase eval ID"));
+        // Missing or unsafe suite IDs invalidate the document before loading its children.
+        await writeFile(file, JSON.stringify({ ...suite, suite_id: "valid-suite" }));
+        const nested = await loadEvalSuite(tempRoot, suiteDir);
+        expect(nested.diagnostics).toEqual(expect.arrayContaining([
+            expect.objectContaining({ path: `$.criteria[${suite.criteria.length - 1}].id` }),
+            expect.objectContaining({ message: "Eval suite requires at least one required criterion." }),
+            expect.objectContaining({ path: expect.stringMatching(/variant:.*\.id$/u) }),
+            expect.objectContaining({ message: expect.stringContaining("rubric must be a file") })
+        ]));
+    });
     it("loads the checked-in prompt regression suite as a strict release gate", async () => {
         const loaded = await loadEvalSuite(process.cwd(), "evals/agentflow-prompt-regression");
         expect(loaded.diagnostics).toEqual([]);
@@ -342,7 +368,7 @@ describe("eval suite v1 loading", () => {
         expect(messages).toContain("Duplicate variant id");
         expect(messages).toContain("Duplicate criterion id");
         expect(messages).toContain("Environment repo path does not exist");
-        expect(messages).toContain("Quality criterion rubric path does not exist");
+        expect(messages).toContain("Quality criterion rubric must be a file");
         expect(messages).toContain("Scenario references unknown criterion");
         expect(messages).toContain("Simulation command must be a command name");
         expect(messages).toContain("Simulation probability must be between 0 and 1");

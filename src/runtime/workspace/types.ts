@@ -5,6 +5,7 @@ export interface WorkspaceBackendBinding {
   source_path: string;
   workspace_path: string;
   backend: WorkspaceBackend;
+  base_commit?: string;
 }
 
 export interface WorkspaceSetup {

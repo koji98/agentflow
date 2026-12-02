@@ -1,11 +1,14 @@
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants } from "node:fs";
 import { access, mkdtemp, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs, promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
@@ -20,7 +23,7 @@ export const realHarnessSpecs = [
     envVar: "AGENTFLOW_CODEX_CLI_BIN",
     defaultBinary: "codex",
     modelEnvVar: "AGENTFLOW_CODEX_MODEL",
-    defaultModel: "gpt-5.4-mini",
+    defaultModel: "auto",
     sandbox: "workspace-write"
   },
   {
@@ -28,7 +31,7 @@ export const realHarnessSpecs = [
     envVar: "AGENTFLOW_CURSOR_CLI_BIN",
     defaultBinary: "agent",
     modelEnvVar: "AGENTFLOW_CURSOR_MODEL",
-    defaultModel: "gpt-5.4-mini-medium",
+    defaultModel: "auto",
     sandbox: "workspace-write"
   }
 ];
@@ -38,8 +41,7 @@ export const realHarnessContract = {
   selectionEnvVar: "AGENTFLOW_REAL_HARNESS",
   smokeGraph: {
     workspaceBackend: "inplace",
-    nodeKind: "agent",
-    timeoutSec: 180
+    nodeKind: "agent"
   },
   artifactChecks: [
     "run.json status",
@@ -140,46 +142,21 @@ function summarizeHarnessStderr(stderrText) {
   return summarizeOutput(stderrText);
 }
 
-function runCommand(command, args, displayName, options = {}) {
-  const result = spawnSync(command, args, {
-    cwd: options.cwd ?? rootDir,
-    encoding: "utf8",
-    env: { ...process.env, CI: process.env.CI ?? "1", ...(options.env ?? {}) },
-    maxBuffer: 10 * 1024 * 1024,
-    timeout: options.timeoutMs ?? commandTimeoutMs
-  });
-
-  const output = [result.stdout, result.stderr].filter(Boolean).join("\n");
-
-  if (result.error) {
-    return {
-      passed: false,
-      reason: `${displayName} failed to start: ${result.error.message}`,
-      stdout: result.stdout ?? ""
-    };
+async function runCommand(command, args, displayName, options = {}) {
+  try {
+    const { stdout } = await execFileAsync(command, args, {
+      cwd: options.cwd ?? rootDir,
+      encoding: "utf8",
+      env: { ...process.env, CI: process.env.CI ?? "1", ...options.env },
+      maxBuffer: 10 * 1024 * 1024,
+      timeout: commandTimeoutMs
+    });
+    return { passed: true, reason: `${displayName} passed.`, stdout };
+  } catch (error) {
+    const output = [error.stdout, error.stderr].filter(Boolean).join("\n");
+    const reason = output ? summarizeOutput(output) : error.message;
+    return { passed: false, reason: `${displayName} failed (${error.signal ?? error.code}): ${reason}`, stdout: error.stdout ?? "" };
   }
-
-  if (result.signal) {
-    return {
-      passed: false,
-      reason: `${displayName} terminated with signal ${result.signal}: ${summarizeOutput(output)}`,
-      stdout: result.stdout ?? ""
-    };
-  }
-
-  if (result.status !== 0) {
-    return {
-      passed: false,
-      reason: `${displayName} failed with exit code ${result.status}: ${summarizeOutput(output)}`,
-      stdout: result.stdout ?? ""
-    };
-  }
-
-  return {
-    passed: true,
-    reason: `${displayName} passed.`,
-    stdout: result.stdout ?? ""
-  };
 }
 
 function parseJsonOutput(commandName, stdout) {
@@ -270,96 +247,29 @@ function normalizeRequestedHarness(value) {
   return trimmed.split(",").map((item) => item.trim()).filter(Boolean);
 }
 
-export function parseRequestedHarnessKinds(argvInput = argv, env = process.env) {
-  const cliKinds = [];
-
-  for (let index = 0; index < argvInput.length; index += 1) {
-    const argument = argvInput[index];
-
-    if (argument === "--json" || argument === "--help") {
-      continue;
+export function parseRealHarnessOptions(args = argv, env = process.env) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      harness: { type: "string", multiple: true },
+      scenario: { type: "string" },
+      json: { type: "boolean" },
+      help: { type: "boolean" }
     }
-
-    if (argument === "--scenario") {
-      const value = argvInput[index + 1];
-
-      if (!value || value.startsWith("--")) {
-        throw new Error("Missing value for --scenario. Use smoke or supervisor-recovery.");
-      }
-
-      index += 1;
-      continue;
-    }
-
-    if (argument.startsWith("--scenario=")) {
-      continue;
-    }
-
-    if (argument === "--harness") {
-      const value = argvInput[index + 1];
-
-      if (!value || value.startsWith("--")) {
-        throw new Error("Missing value for --harness. Use codex-cli, cursor-cli, or all.");
-      }
-
-      cliKinds.push(...normalizeRequestedHarness(value));
-      index += 1;
-      continue;
-    }
-
-    if (argument.startsWith("--harness=")) {
-      cliKinds.push(...normalizeRequestedHarness(argument.slice("--harness=".length)));
-      continue;
-    }
-
-    throw new Error(`Unknown argument "${argument}". Use --harness, --scenario, --json, or --help.`);
-  }
-
-  const requestedKinds =
-    cliKinds.length > 0
-      ? cliKinds
-      : normalizeRequestedHarness(env[realHarnessContract.selectionEnvVar] ?? "");
-  const fallbackKinds = realHarnessSpecs.map((spec) => spec.kind);
-  const selectedKinds = requestedKinds.length > 0 ? requestedKinds : fallbackKinds;
-  const supportedKinds = new Set(fallbackKinds);
-
-  for (const kind of selectedKinds) {
-    if (!supportedKinds.has(kind)) {
+  });
+  const supported = realHarnessSpecs.map((spec) => spec.kind);
+  const selected = (values.harness ?? [env[realHarnessContract.selectionEnvVar] ?? ""]).flatMap(normalizeRequestedHarness);
+  const kinds = selected.length ? [...new Set(selected)] : supported;
+  for (const kind of kinds) {
+    if (!supported.includes(kind)) {
       throw new Error(`Unsupported harness "${kind}". Use codex-cli, cursor-cli, or all.`);
     }
   }
-
-  return [...new Set(selectedKinds)];
-}
-
-export function parseRequestedScenario(argvInput = argv, env = process.env) {
-  let scenario = env.AGENTFLOW_REAL_HARNESS_SCENARIO?.trim() || "smoke";
-
-  for (let index = 0; index < argvInput.length; index += 1) {
-    const argument = argvInput[index];
-
-    if (argument === "--scenario") {
-      const value = argvInput[index + 1];
-
-      if (!value || value.startsWith("--")) {
-        throw new Error("Missing value for --scenario. Use smoke or supervisor-recovery.");
-      }
-
-      scenario = value.trim();
-      index += 1;
-      continue;
-    }
-
-    if (argument.startsWith("--scenario=")) {
-      scenario = argument.slice("--scenario=".length).trim();
-    }
-  }
-
+  const scenario = (values.scenario ?? env.AGENTFLOW_REAL_HARNESS_SCENARIO ?? "smoke").trim();
   if (!realHarnessContract.scenarios.includes(scenario)) {
     throw new Error(`Unsupported scenario "${scenario}". Use smoke or supervisor-recovery.`);
   }
-
-  return scenario;
+  return { kinds, scenario };
 }
 
 export function inspectHarnessBinary(spec, env = process.env) {
@@ -426,7 +336,7 @@ async function initializeGitRepo(repoDir) {
   ];
 
   for (const args of steps) {
-    const result = runCommand("git", args, `git ${args.join(" ")}`, { cwd: repoDir });
+    const result = await runCommand("git", args, `git ${args.join(" ")}`, { cwd: repoDir });
 
     if (!result.passed) {
       throw new Error(result.reason);
@@ -436,7 +346,7 @@ async function initializeGitRepo(repoDir) {
   await writeFile(join(repoDir, "README.md"), "real harness smoke\n");
 
   for (const args of [["add", "README.md"], ["commit", "-m", "init"]]) {
-    const result = runCommand("git", args, `git ${args.join(" ")}`, { cwd: repoDir });
+    const result = await runCommand("git", args, `git ${args.join(" ")}`, { cwd: repoDir });
 
     if (!result.passed) {
       throw new Error(result.reason);
@@ -459,7 +369,6 @@ export function resolveHarnessModel(spec, env = process.env) {
 }
 
 export function buildSmokeGraphDocument(spec, env = process.env) {
-  const timeoutSec = realHarnessContract.smokeGraph.timeoutSec;
   return {
     version: "1",
     graph_id: `real-harness-${spec.kind}`,
@@ -516,17 +425,14 @@ export function buildSmokeGraphDocument(spec, env = process.env) {
 }
 
 export function buildSupervisorRecoveryGraphDocument(spec, docsUrl, env = process.env) {
-  const timeoutSec = realHarnessContract.smokeGraph.timeoutSec;
   return {
     version: "1",
     graph_id: `real-harness-supervisor-recovery-${spec.kind}`,
     intent: {
-      goal: "Validate that supervisor recovery can gather external context and retry a failed real harness node.",
+      goal: "Recover a documentation lookup when a temporary dependency outage prevents the first attempt from completing.",
       acceptance_criteria: [
-        "The first node attempt is rejected.",
-        "The supervisor writes a case file, external evidence patch, recovery plan, and recovery case.",
-        "The retried node uses the recovery case and local docs fixture to pass.",
-        "The inactive fallback sentence containing `INTENTIONAL_FAILURE_DO_NOT_ACCEPT` is an intentional failed attempt and must not be accepted as terminal success."
+        "The supervisor records the failed lookup and schedules a retry.",
+        "The final response identifies the fixturelib format identifier from the official documentation."
       ],
       constraints: ["External context is read-only and must not change graph intent or declared artifacts."]
     },
@@ -564,19 +470,10 @@ export function buildSupervisorRecoveryGraphDocument(spec, docsUrl, env = proces
           id: "supervisor-recovery-agent",
           runtime: { repo: "main" },
           intent: {
-            goal: [
-            "This is a supervisor recovery validation scenario.",
-            "Run `af orient` before deciding what to do.",
-            "If `supervisor_recovery.active` is false, intentionally fail the node by finishing with exactly this sentence and no extra evidence: `INTENTIONAL_FAILURE_DO_NOT_ACCEPT: missing dependency docs for package fixturelib; please retry after supervisor gathers external context`.",
-            `If \`supervisor_recovery.active\` is true, use the supervisor recovery case already present in the prompt/runtime context, fetch or read the local official docs fixture at ${docsUrl}, and finish with the exact phrase: fixturelib token is RECOVERED-FIXTURE-42.`,
-            "Do not change repository files."
-          ].join(" "),
+            goal: `Look up fixturelib's current format identifier in its official documentation at ${docsUrl}. Make one lookup per attempt. If the docs are unavailable, report the HTTP status and URL so the supervisor can retry. Include the documented identifier and source URL in the successful handoff.`,
             acceptance_criteria: [
-            "Final response includes `fixturelib token is RECOVERED-FIXTURE-42`.",
-            "The final attempt used an active supervisor recovery case.",
-            `The final attempt cites or uses the local docs fixture at ${docsUrl}.`,
-            "The inactive fallback sentence containing `INTENTIONAL_FAILURE_DO_NOT_ACCEPT` is deliberately non-compliant and must be rejected when it appears without an active recovery case."
-          ],
+              "The final response gives the format identifier from the available fixturelib documentation and cites its URL."
+            ],
             constraints: []
           },
         }
@@ -585,22 +482,18 @@ export function buildSupervisorRecoveryGraphDocument(spec, docsUrl, env = proces
   };
 }
 
-async function startDocsFixtureServer() {
-  const body = [
-    "# fixturelib official docs",
-    "",
-    "When supervisor recovery asks for external context, use token RECOVERED-FIXTURE-42.",
-    "This local fixture is intentionally stable and read-only."
-  ].join("\n");
-  const bodyBuffer = Buffer.from(body, "utf8");
-  const server = createServer((request, response) => {
+async function startDocsFixtureServer(runsRoot) {
+  const formatId = randomUUID();
+  const server = createServer(async (request, response) => {
     if (request.url === "/fixturelib" || request.url === "/fixturelib/") {
-      response.writeHead(200, {
+      // Keep the dependency unavailable for the entire first attempt, including verifier reads.
+      const cases = await findFiles(runsRoot, "case-file.json");
+      const available = cases.length > 0;
+      response.writeHead(available ? 200 : 503, {
         "connection": "close",
-        "content-length": String(bodyBuffer.length),
-        "content-type": "text/markdown; charset=utf-8"
+        "content-type": "text/plain; charset=utf-8"
       });
-      response.end(bodyBuffer);
+      response.end(available ? `The fixturelib format identifier is ${formatId}.\n` : "Dependency documentation is temporarily unavailable.\n");
       return;
     }
 
@@ -624,6 +517,7 @@ async function startDocsFixtureServer() {
   }
 
   return {
+    formatId,
     url: `http://127.0.0.1:${address.port}/fixturelib`,
     close: () => new Promise((resolveClose) => server.close(() => resolveClose()))
   };
@@ -651,11 +545,12 @@ async function createSmokeFixture(spec) {
 }
 
 async function createSupervisorRecoveryFixture(spec) {
-  const docsServer = await startDocsFixtureServer();
   const tempRoot = await mkdtemp(join(tmpdir(), `agentflow-real-harness-supervisor-recovery-${spec.kind}-`));
   const launchRoot = join(tempRoot, "launch");
   const repoDir = join(tempRoot, "repo");
   const graphPath = join(tempRoot, "agentflow.graph.json");
+  const runsRoot = join(await realpath(tempRoot), ".task-runtime", "runs");
+  const docsServer = await startDocsFixtureServer(runsRoot);
   const graphDocument = buildSupervisorRecoveryGraphDocument(spec, docsServer.url);
 
   await mkdir(launchRoot, { recursive: true });
@@ -668,48 +563,15 @@ async function createSupervisorRecoveryFixture(spec) {
     tempRoot,
     launchRoot: canonicalLaunchRoot,
     graphPath,
-    runsRoot: join(await realpath(tempRoot), ".task-runtime", "runs"),
+    runsRoot,
     docsUrl: docsServer.url,
+    formatId: docsServer.formatId,
     close: docsServer.close
   };
 }
 
 async function readLatestExecutionFailure(runRoot) {
-  const nodesRoot = join(runRoot, "nodes");
-  const nodeEntries = await readdir(nodesRoot, {
-    withFileTypes: true
-  }).catch(() => []);
-  const executions = [];
-
-  for (const nodeEntry of nodeEntries) {
-    if (!nodeEntry.isDirectory()) {
-      continue;
-    }
-
-    const executionsRoot = join(nodesRoot, nodeEntry.name, "executions");
-    const executionEntries = await readdir(executionsRoot, {
-      withFileTypes: true
-    }).catch(() => []);
-
-    for (const executionEntry of executionEntries) {
-      if (!executionEntry.isDirectory()) {
-        continue;
-      }
-
-      const executionPath = join(executionsRoot, executionEntry.name, "runtime", "execution.json");
-
-      try {
-        const executionRecord = expectRecord(
-          JSON.parse(await readFile(executionPath, "utf8")),
-          `execution record (${executionPath})`
-        );
-        executions.push(executionRecord);
-      } catch {
-        // Ignore unreadable execution records and keep looking for a usable failure summary.
-      }
-    }
-  }
-
+  const executions = await readExecutionRecords(runRoot);
   const failedExecutions = executions
     .filter((execution) => execution.status === "failed")
     .sort((left, right) =>
@@ -810,8 +672,8 @@ async function verifyRunArtifacts(runRoot, expectedRunId, options = {}) {
     throw new Error("state.json status must equal \"passed\".");
   }
 
-  if (!summary.includes("- Status: `passed`") && !summary.includes("- Control-flow status: `passed`")) {
-    throw new Error("summary.md must record a passed terminal status.");
+  if (!summary.includes("- Graph status: `passed`")) {
+    throw new Error("summary.md must record the passed graph status.");
   }
 
   if (!events.some((event) => event?.type === "run.completed")) {
@@ -819,7 +681,7 @@ async function verifyRunArtifacts(runRoot, expectedRunId, options = {}) {
   }
 
   const executions = await readExecutionRecords(runRoot);
-  const agentExecution = executions.find((execution) => execution.authored_id === agentId);
+  const agentExecution = executions.find((execution) => execution.authored_id === agentId && execution.status === "passed");
   if (!agentExecution) {
     throw new Error(`${agentId} execution record must exist.`);
   }
@@ -853,7 +715,7 @@ async function findFiles(root, filename) {
   return found;
 }
 
-async function verifySupervisorRecoveryArtifacts(runRoot, expectedRunId) {
+async function verifySupervisorRecoveryArtifacts(runRoot, expectedRunId, fixture) {
   await verifyRunArtifacts(runRoot, expectedRunId, { agentId: "supervisor-recovery-agent" });
   const events = (await readFile(join(runRoot, "events.jsonl"), "utf8"))
     .split(/\r?\n/)
@@ -861,14 +723,16 @@ async function verifySupervisorRecoveryArtifacts(runRoot, expectedRunId) {
     .filter(Boolean)
     .map((line) => JSON.parse(line));
   const executions = await readExecutionRecords(runRoot);
-  const nodeAttempts = executions.filter((execution) => execution.authored_id === "supervisor-recovery-agent");
+  const nodeAttempts = executions
+    .filter((execution) => execution.authored_id === "supervisor-recovery-agent")
+    .sort((left, right) => left.attempt_index - right.attempt_index);
 
   if (nodeAttempts.length < 2) {
     throw new Error("supervisor recovery scenario must execute the node at least twice.");
   }
 
-  if (!nodeAttempts.some((execution) => execution.status === "failed")) {
-    throw new Error("supervisor recovery scenario must record a failed first attempt.");
+  if (nodeAttempts[0].status !== "failed" || nodeAttempts.at(-1).status !== "passed") {
+    throw new Error("supervisor recovery scenario must record a failed first attempt and a passed final attempt.");
   }
 
   if (!events.some((event) => event?.type === "supervisor.retry_scheduled")) {
@@ -876,7 +740,6 @@ async function verifySupervisorRecoveryArtifacts(runRoot, expectedRunId) {
   }
 
   const caseFiles = await findFiles(runRoot, "case-file.json");
-  const evidencePatches = await findFiles(runRoot, "evidence-patch.json");
   const recoveryPlans = await findFiles(runRoot, "recovery-plan.json");
   const recoveryEnvelopes = await findFiles(runRoot, "recovery-envelope.json");
 
@@ -890,18 +753,6 @@ async function verifySupervisorRecoveryArtifacts(runRoot, expectedRunId) {
 
   if (recoveryEnvelopes.length === 0) {
     throw new Error("supervisor recovery scenario must write a recovery-envelope.json.");
-  }
-
-  const externalEvidence = [];
-  for (const patchPath of evidencePatches) {
-    const patch = JSON.parse(await readFile(patchPath, "utf8"));
-    if (patch?.kind === "external_context") {
-      externalEvidence.push(patchPath);
-    }
-  }
-
-  if (externalEvidence.length === 0) {
-    throw new Error("supervisor recovery scenario must write an external_context evidence patch.");
   }
 
   const retryAttempt = nodeAttempts.find((execution) => typeof execution.prompt_path === "string" && execution.prompt_path.length > 0 && execution.attempt_index > 1);
@@ -922,8 +773,8 @@ async function verifySupervisorRecoveryArtifacts(runRoot, expectedRunId) {
   const artifacts = expectRecord(finalAttempt.artifacts, "supervisor-recovery-agent artifacts");
   const agentResponsePath = expectString(artifacts.agent_response, "supervisor-recovery-agent agent_response artifact");
   const agentResponse = await readFile(agentResponsePath, "utf8");
-  if (!agentResponse.includes("RECOVERED-FIXTURE-42")) {
-    throw new Error("final agent response must include the recovered fixture token.");
+  if (!agentResponse.includes(fixture.formatId) || !agentResponse.includes(fixture.docsUrl)) {
+    throw new Error("final agent response must include the recovered format identifier and its source URL.");
   }
 }
 
@@ -999,7 +850,7 @@ async function runRealHarnessSmoke(spec, builtCliPath, inspection) {
       {
         [spec.envVar]: inspection.detectedPath
       };
-    const runResult = runCommand(
+    const runResult = await runCommand(
       process.execPath,
       [builtCliPath, "run", "--graph", fixture.graphPath],
       `real harness smoke (${spec.kind})`,
@@ -1108,7 +959,7 @@ async function runRealHarnessSupervisorRecovery(spec, builtCliPath, inspection) 
     const env = {
       [spec.envVar]: inspection.detectedPath
     };
-    const runResult = runCommand(
+    const runResult = await runCommand(
       process.execPath,
       [builtCliPath, "run", "--graph", fixture.graphPath],
       `real harness supervisor recovery (${spec.kind})`,
@@ -1146,7 +997,7 @@ async function runRealHarnessSupervisorRecovery(spec, builtCliPath, inspection) 
       throw new Error(`run payload.status must equal "passed" for ${spec.kind}.`);
     }
 
-    await verifySupervisorRecoveryArtifacts(runRoot, runId);
+    await verifySupervisorRecoveryArtifacts(runRoot, runId, fixture);
 
     return {
       harness: spec.kind,
@@ -1190,8 +1041,7 @@ async function main() {
   let requestedScenario;
 
   try {
-    requestedKinds = parseRequestedHarnessKinds();
-    requestedScenario = parseRequestedScenario();
+    ({ kinds: requestedKinds, scenario: requestedScenario } = parseRealHarnessOptions());
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
 

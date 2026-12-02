@@ -1,17 +1,17 @@
 import { appendFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 
 import type { RuntimeNodeAttempt } from "../runtime/attempts.js";
 import { renderRunSummary } from "../runtime/delivery/summary.js";
 import type { RuntimeEventEnvelope } from "../runtime/events.js";
-import { summarizeSoftVerifications } from "../runtime/session.js";
+import { buildLatestExecutionSummary, summarizeSoftVerifications } from "../runtime/session.js";
 import type {
   LatestExecutionSummary,
   RuntimeNodeStatus,
   RuntimeRunStatus,
   RuntimeStateSnapshot
 } from "../runtime/session.js";
-import { isRecordedRunOwnerActive } from "./owner.js";
+import { writeJson } from "./json.js";
+import { isRecordedRunOwnerActive, RunWriteLock } from "./owner.js";
 import {
   readRunEvents,
   readRunExecutionAttempts,
@@ -19,12 +19,12 @@ import {
   readRunState,
   type RunRecord
 } from "./reader.js";
-import { resolveRunArtifactPaths } from "./paths.js";
+import { resolveExecutionRecordPath, resolveRunArtifactPaths } from "./paths.js";
 
 type TerminalRunStatus = Exclude<RuntimeRunStatus, "pending" | "running">;
 
 function isTerminalRunStatus(status: string): status is TerminalRunStatus {
-  return status === "passed" || status === "failed" || status === "canceled";
+  return status === "passed" || status === "failed" || status === "canceled" || status === "paused";
 }
 
 function computeDurationMs(startedAt: string, endedAt: string): number {
@@ -79,7 +79,12 @@ function inferTerminalOutcome(
 function latestTerminalEvent(
   events: RuntimeEventEnvelope[]
 ): RuntimeEventEnvelope | undefined {
-  return [...events].reverse().find((event) => inferTerminalOutcome(event) !== undefined);
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index]!;
+    if (event.type === "run.started") break;
+    if (inferTerminalOutcome(event) !== undefined) return event;
+  }
+  return undefined;
 }
 
 function coerceNodeStatus(
@@ -99,32 +104,6 @@ function coerceNodeStatus(
   }
 
   return status;
-}
-
-function buildLatestExecutionSummary(
-  attempt: RuntimeNodeAttempt
-): LatestExecutionSummary {
-  const status =
-    attempt.status === "canceled"
-      ? "canceled"
-      : (attempt.outcome ?? attempt.status) as LatestExecutionSummary["status"];
-
-  return {
-    execution_id: attempt.execution_id,
-    compiled_id: attempt.compiled_id,
-    authored_id: attempt.authored_id,
-    kind: attempt.kind,
-    status,
-    attempt_index: attempt.attempt_index,
-    ...(attempt.repeat_scope_id ? { repeat_scope_id: attempt.repeat_scope_id } : {}),
-    ...(attempt.iteration_index !== undefined ? { iteration_index: attempt.iteration_index } : {}),
-    ...(attempt.iteration_attempt_index !== undefined
-      ? { iteration_attempt_index: attempt.iteration_attempt_index }
-      : {}),
-    started_at: attempt.started_at,
-    ...(attempt.ended_at ? { ended_at: attempt.ended_at } : {}),
-    ...(attempt.duration_ms !== undefined ? { duration_ms: attempt.duration_ms } : {})
-  };
 }
 
 function buildSyntheticLatestExecution(
@@ -169,41 +148,14 @@ function sealTerminalState(
     ...state.latest_execution_by_compiled_id
   };
 
-  for (const attempt of attempts) {
-    if (attempt.status === "running") {
-      latest_execution_by_compiled_id[attempt.compiled_id] = {
-        execution_id: attempt.execution_id,
-        compiled_id: attempt.compiled_id,
-        authored_id: attempt.authored_id,
-        kind: attempt.kind,
-        status: outcome === "passed" ? "passed" : "canceled",
-        attempt_index: attempt.attempt_index,
-        ...(attempt.repeat_scope_id ? { repeat_scope_id: attempt.repeat_scope_id } : {}),
-        ...(attempt.iteration_index !== undefined ? { iteration_index: attempt.iteration_index } : {}),
-        ...(attempt.iteration_attempt_index !== undefined
-          ? { iteration_attempt_index: attempt.iteration_attempt_index }
-          : {}),
-        started_at: attempt.started_at,
-        ended_at: endedAt,
-        duration_ms: computeDurationMs(attempt.started_at, endedAt)
-      };
-      node_statuses[attempt.compiled_id] = outcome === "passed" ? "passed" : "canceled";
-      continue;
-    }
-
-    latest_execution_by_compiled_id[attempt.compiled_id] = buildLatestExecutionSummary(attempt);
-    node_statuses[attempt.compiled_id] = attempt.status === "canceled"
-      ? "canceled"
-      : (attempt.outcome ?? attempt.status) as RuntimeNodeStatus;
-  }
-
+  const attemptsById = new Map(attempts.map(attempt => [attempt.execution_id, attempt]));
   for (const activeExecution of Object.values(state.active_executions)) {
-    latest_execution_by_compiled_id[activeExecution.compiled_id] = buildSyntheticLatestExecution(
-      activeExecution,
-      outcome,
-      endedAt
-    );
-    node_statuses[activeExecution.compiled_id] = outcome === "passed" ? "passed" : "canceled";
+    const attempt = attemptsById.get(activeExecution.execution_id);
+    const summary = attempt && attempt.status !== "running"
+      ? buildLatestExecutionSummary(attempt)
+      : buildSyntheticLatestExecution(activeExecution, outcome, endedAt);
+    latest_execution_by_compiled_id[activeExecution.compiled_id] = summary;
+    node_statuses[activeExecution.compiled_id] = summary.status;
   }
 
   const repeat_scopes = Object.fromEntries(
@@ -227,6 +179,7 @@ function sealTerminalState(
   return {
     ...state,
     status: outcome,
+    graph_status: outcome,
     snapshot_seq: snapshotSeq,
     ended_at: endedAt,
     evidence_status: softVerificationSummary.evidence_status,
@@ -261,10 +214,7 @@ async function reconcileRunningAttempts(
         };
 
         Object.assign(attempt, updatedAttempt);
-        await writeFile(
-          join(attempt.execution_dir, "execution.json"),
-          `${JSON.stringify(updatedAttempt, null, 2)}\n`
-        );
+        await writeJson(resolveExecutionRecordPath(attempt.execution_dir), updatedAttempt);
       })
   );
 
@@ -302,7 +252,7 @@ function needsStateRepair(
     || state.snapshot_seq !== snapshotSeq
     || Object.keys(state.active_executions).length > 0
     || Object.values(state.node_statuses).some((status) => {
-      if (outcome === "passed") {
+      if (outcome === "passed" || outcome === "paused") {
         return status === "running";
       }
 
@@ -325,13 +275,19 @@ function needsRunRecordRepair(
   );
 }
 
-export async function reconcileRunArtifacts(runRoot: string): Promise<void> {
+export async function reconcileRunArtifacts(runRoot: string, lock?: RunWriteLock): Promise<void> {
+  lock?.assertHeldFor(runRoot);
   const paths = resolveRunArtifactPaths(runRoot);
   const [runRecord, state, events] = await Promise.all([
     readRunRecord(runRoot),
     readRunState(runRoot),
     readRunEvents(runRoot)
   ]);
+  const activeOwner = ["pending", "running"].includes(runRecord.status)
+    ? await isRecordedRunOwnerActive(runRecord)
+    : undefined;
+  if (runRecord.owner_pid !== undefined && activeOwner !== false && ["pending", "running"].includes(runRecord.status)) return;
+
   const terminalEvent = latestTerminalEvent(events);
   const stateOutcome = isTerminalRunStatus(state.status) ? state.status : undefined;
   const recordOutcome = isTerminalRunStatus(runRecord.status) ? runRecord.status : undefined;
@@ -348,11 +304,8 @@ export async function reconcileRunArtifacts(runRoot: string): Promise<void> {
   );
   let reason: string | undefined;
   let syntheticTerminalEvent: RuntimeEventEnvelope | undefined;
-  let attempts: RuntimeNodeAttempt[] = [];
 
   if (!desiredOutcome) {
-    const activeOwner = await isRecordedRunOwnerActive(runRecord);
-
     if (
       activeOwner === false
       && ["pending", "running"].includes(state.status)
@@ -361,7 +314,6 @@ export async function reconcileRunArtifacts(runRoot: string): Promise<void> {
       desiredOutcome = "failed";
       endedAt = new Date().toISOString();
       reason = "Recorded runtime owner was no longer active before writing a terminal snapshot.";
-      attempts = await reconcileRunningAttempts(await readRunExecutionAttempts(runRoot), endedAt, reason);
       syntheticTerminalEvent = {
         seq: (events.at(-1)?.seq ?? 0) + 1,
         ts: endedAt,
@@ -385,34 +337,34 @@ export async function reconcileRunArtifacts(runRoot: string): Promise<void> {
     endedAt = new Date().toISOString();
   }
 
-  if (attempts.length === 0) {
-    attempts = await readRunExecutionAttempts(runRoot);
-  }
+  const repairState = needsStateRepair(state, desiredOutcome, endedAt, snapshotSeq);
+  const repairRecord = needsRunRecordRepair(runRecord, desiredOutcome, endedAt);
+  if (!repairState && !repairRecord && !syntheticTerminalEvent) return;
 
-  const repairedState = needsStateRepair(state, desiredOutcome, endedAt, snapshotSeq)
-    ? sealTerminalState(state, desiredOutcome, endedAt, snapshotSeq, attempts)
-    : state;
-  const repairedRunRecord = needsRunRecordRepair(runRecord, desiredOutcome, endedAt)
-    ? buildRunRecord(runRecord, repairedState)
-    : runRecord;
-
-  if (
-    repairedState === state
-    && repairedRunRecord === runRecord
-    && syntheticTerminalEvent === undefined
-  ) {
+  // Inspectors normally only read. If a repair is needed, take the same lock
+  // as launch/resume and re-read the files before writing any derived state.
+  if (!lock) {
+    using acquired = await RunWriteLock.tryAcquire(runRoot);
+    if (acquired) await reconcileRunArtifacts(runRoot, acquired);
     return;
   }
 
-  await writeFile(paths.run_file, `${JSON.stringify(repairedRunRecord, null, 2)}\n`);
-  await writeFile(paths.state_file, `${JSON.stringify(repairedState, null, 2)}\n`);
-
+  const attempts = await readRunExecutionAttempts(runRoot);
+  if (reason) {
+    await reconcileRunningAttempts(attempts.filter(attempt => state.active_executions[attempt.execution_id]), endedAt, reason);
+  }
+  const repairedState = repairState
+    ? sealTerminalState(state, desiredOutcome, endedAt, snapshotSeq, attempts)
+    : state;
+  const repairedRunRecord = repairRecord ? buildRunRecord(runRecord, repairedState) : runRecord;
   const updatedEvents = syntheticTerminalEvent ? [...events, syntheticTerminalEvent] : events;
 
   if (syntheticTerminalEvent) {
     await appendFile(paths.events_file, `${JSON.stringify(syntheticTerminalEvent)}\n`);
   }
 
+  await writeJson(paths.state_file, repairedState);
+  await writeJson(paths.run_file, repairedRunRecord);
   await writeFile(
     paths.summary_file,
     renderRunSummary(repairedState, attempts, updatedEvents)

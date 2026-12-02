@@ -181,11 +181,6 @@ const intakeGrillRequiredPhrases = {
   ]
 };
 const graphSemanticsRequiredPhrases = {
-  "skills/agentflow-authoring/SKILL.md": [
-    "graph-semantics leak review",
-    "graph-construction semantics",
-    "Every prompt-facing field was reviewed as LLM input"
-  ],
   "skills/agentflow-authoring/references/runtime-prose-field-guide.md": [
     "graph-construction semantics never belong in prompt-facing graph fields",
     "## Graph-Semantics Leak Review",

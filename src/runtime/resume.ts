@@ -12,41 +12,9 @@ import {
 import {
   createRuntimeSession,
   type ExecutionManifest,
-  type LatestExecutionSummary,
   type RuntimeSession,
   type RuntimeStateSnapshot
 } from "./session.js";
-import type { VerificationRecordedPayload } from "./events.js";
-
-function buildLatestExecutionSummary(attempt: RuntimeNodeAttempt): LatestExecutionSummary {
-  const status =
-    attempt.status === "canceled"
-      ? "canceled"
-      : (attempt.outcome ?? attempt.status) as LatestExecutionSummary["status"];
-
-  return {
-    execution_id: attempt.execution_id,
-    compiled_id: attempt.compiled_id,
-    authored_id: attempt.authored_id,
-    kind: attempt.kind,
-    status,
-    attempt_index: attempt.attempt_index,
-    ...(attempt.repeat_scope_id ? { repeat_scope_id: attempt.repeat_scope_id } : {}),
-    ...(attempt.iteration_index !== undefined ? { iteration_index: attempt.iteration_index } : {}),
-    ...(attempt.iteration_attempt_index !== undefined
-      ? { iteration_attempt_index: attempt.iteration_attempt_index }
-      : {}),
-    started_at: attempt.started_at,
-    ...(attempt.ended_at ? { ended_at: attempt.ended_at } : {}),
-    ...(attempt.duration_ms !== undefined ? { duration_ms: attempt.duration_ms } : {}),
-    ...(attempt.metadata?.verification &&
-    typeof attempt.metadata.verification === "object" &&
-    attempt.metadata.verification !== null
-      ? { verification: attempt.metadata.verification as VerificationRecordedPayload }
-      : {})
-  };
-}
-
 function sortJson(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => sortJson(item));
@@ -145,7 +113,6 @@ async function collectInvalidatedCompiledIds(options: {
   prior_graph: CompiledGraph;
   graph: CompiledGraph;
   prior_state: RuntimeStateSnapshot;
-  attempts_by_compiled_id: Map<string, RuntimeNodeAttempt[]>;
 }): Promise<{
   invalidated_compiled_ids: Set<string>;
   restarted_repeat_scope_ids: Set<string>;
@@ -328,8 +295,7 @@ async function buildResumeAttemptRegistry(options: {
   } = await collectInvalidatedCompiledIds({
     prior_graph: options.prior_graph,
     graph: options.graph,
-    prior_state: options.prior_state,
-    attempts_by_compiled_id
+    prior_state: options.prior_state
   });
 
   const preserved_compiled_ids = new Set<string>();
@@ -352,11 +318,16 @@ async function buildResumeAttemptRegistry(options: {
 
     const nodeAttempts = attempts_by_compiled_id.get(node.compiled_id) ?? [];
 
-    if (nodeAttempts.length === 0) {
+    const selectedId = options.prior_state.latest_execution_by_compiled_id[node.compiled_id]?.execution_id;
+    const selected = nodeAttempts.find((attempt) => attempt.execution_id === selectedId);
+    if (!selected || selected.outcome !== "passed") {
       continue;
     }
 
-    registry.by_compiled_id.set(node.compiled_id, nodeAttempts);
+    const history = nodeAttempts
+      .filter((attempt) => attempt.attempt_index <= selected.attempt_index)
+      .sort((a, b) => a.attempt_index - b.attempt_index);
+    registry.by_compiled_id.set(node.compiled_id, history);
     preserved_compiled_ids.add(node.compiled_id);
   }
 
@@ -467,14 +438,11 @@ export async function createResumedRuntimeSession(options: {
 
   for (const node of options.graph.nodes) {
     if (preserved_compiled_ids.has(node.compiled_id)) {
-      const attempts = registry.by_compiled_id.get(node.compiled_id) ?? [];
-      const latest = attempts.at(-1);
-
-      if (latest) {
-        session.node_statuses.set(node.compiled_id, options.prior_state.node_statuses[node.compiled_id] ?? "passed");
-        session.latest_execution_by_compiled_id.set(node.compiled_id, buildLatestExecutionSummary(latest));
-      }
-
+      session.node_statuses.set(node.compiled_id, "passed");
+      session.latest_execution_by_compiled_id.set(
+        node.compiled_id,
+        options.prior_state.latest_execution_by_compiled_id[node.compiled_id]!
+      );
       continue;
     }
 

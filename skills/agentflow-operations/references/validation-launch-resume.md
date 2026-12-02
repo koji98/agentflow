@@ -39,3 +39,5 @@ For retries inside a run, use attempt memory rather than raw debug files as the 
 - `fresh_retry` is a last resort for absent, unsafe, irrelevant, or explicitly rejected prior progress.
 
 Use `--reset-supervisor-budget` only after the operator has fixed graph, environment, credentials, or another blocker enough to justify fresh recovery while preserving compatible completed work.
+
+A failed, canceled, or paused worktree run retains its checkout under the run root. Keep it while the run may be resumed so completed work remains available to later nodes.

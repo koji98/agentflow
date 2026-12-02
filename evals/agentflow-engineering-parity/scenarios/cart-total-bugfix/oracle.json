@@ -1,6 +1,7 @@
 {
   "validation_commands": [
-    "npm test"
+    "npm test",
+    "node --input-type=module -e \"import assert from 'node:assert/strict'; import {calculateCartTotal as total} from './src/cart.js'; assert.equal(total([{price: 0.50}], {discountPercent: 93}), 0.04); assert.equal(total([{price: 0.49}], {discountPercent: 93}), 0.03);\""
   ],
   "required_changed_files": [
     "src/cart.js"
@@ -12,20 +13,6 @@
     "task.md",
     "package.json",
     "test/*.test.js"
-  ],
-  "expected_file_substrings": [
-    {
-      "path": "src/cart.js",
-      "contains": "quantity"
-    },
-    {
-      "path": "src/cart.js",
-      "contains": "discountPercent"
-    },
-    {
-      "path": "src/cart.js",
-      "contains": "taxRate"
-    }
   ],
   "quality_anchors": [
     "Calculate subtotal using price times quantity.",

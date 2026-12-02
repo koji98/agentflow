@@ -577,12 +577,12 @@ function reviewExecutableNode(
   node: CompiledExecutableNode,
   authoredMetadata: Map<string, AuthoredNodeMetadata>,
   findings: GraphReviewFinding[],
-  options: { fullReview: boolean }
+  readOnlyAgents: ReadonlySet<string>
 ): void {
   const path = pathForNode(authoredMetadata, node);
   const declaredArtifactCount = Object.keys(node.declared_artifacts).length;
 
-  if (node.kind === "agent" && declaredArtifactCount === 0) {
+  if (node.kind === "agent" && declaredArtifactCount === 0 && !readOnlyAgents.has(node.authored_id)) {
     pushFinding(findings, {
       severity: "serious",
       category: "artifact_contract",
@@ -622,10 +622,6 @@ function reviewExecutableNode(
         recommendation: "Add graph or node intent constraints that bound the approved credential use and any external or mutating behavior described by the tool."
       });
     }
-  }
-
-  if (!options.fullReview) {
-    return;
   }
 
   if ((node.kind === "agent" || node.kind === "check") && !hasText(node.intent.goal)) {
@@ -677,7 +673,9 @@ function reviewExecutableNode(
       });
     }
 
-    if ("ref" in item && automaticArtifactNames.has(item.artifact)) {
+    if ("ref" in item && automaticArtifactNames.has(item.artifact)
+        && item.artifact !== "verification_json"
+        && !(item.artifact === "agent_response" && readOnlyAgents.has(item.node))) {
       pushFinding(findings, {
         severity: "warning",
         category: "handoff",
@@ -694,8 +692,7 @@ function reviewExecutableNode(
 function reviewVerification(
   document: AuthoredGraphDocument,
   graph: CompiledGraph,
-  findings: GraphReviewFinding[],
-  options: { fullReview: boolean }
+  findings: GraphReviewFinding[]
 ): void {
   const checkNodes = graph.nodes.filter((node) => node.kind === "check");
   const hasAgent = graph.nodes.some((node) => node.kind === "agent");
@@ -713,7 +710,7 @@ function reviewVerification(
     });
   }
 
-  if (!options.fullReview || checkNodes.length === 0) {
+  if (checkNodes.length === 0) {
     return;
   }
 
@@ -890,10 +887,13 @@ export function reviewCompiledGraph(
   reviewIntent(document, findings);
   reviewPromptSurface(options.authored_document ?? document, findings);
 
+  const readOnlyAgents = new Set(graph.nodes
+    .filter(node => node.kind === "agent" && node.effective_policy.sandbox === "read-only")
+    .map(node => node.authored_id));
   graph.nodes.forEach((node) => {
-    reviewExecutableNode(document, node, authoredMetadata, findings, { fullReview: true });
+    reviewExecutableNode(document, node, authoredMetadata, findings, readOnlyAgents);
   });
-  reviewVerification(document, graph, findings, { fullReview: true });
+  reviewVerification(document, graph, findings);
   reviewRepeatAndParallel(graph, authoredMetadata, findings);
   reviewSupervision(graph, findings);
 

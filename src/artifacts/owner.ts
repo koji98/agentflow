@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import { hostname } from "node:os";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -8,6 +10,33 @@ export interface RunOwnerRecord {
   owner_pid?: number;
   owner_started_at?: string;
   owner_hostname?: string;
+}
+
+// SQLite's local file lock is held by the connection and released by the OS
+// if this process exits. Run records, events and snapshots stay in their files.
+export class RunWriteLock {
+  private constructor(private readonly runRoot: string, private readonly connection: DatabaseSync) {}
+
+  static async tryAcquire(runRoot: string): Promise<RunWriteLock | undefined> {
+    const { DatabaseSync } = await import("node:sqlite");
+    const connection = new DatabaseSync(join(runRoot, ".owner.sqlite"));
+    try {
+      connection.exec("BEGIN IMMEDIATE");
+      return new RunWriteLock(runRoot, connection);
+    } catch (error) {
+      connection.close();
+      if (error instanceof Error && "errcode" in error && error.errcode === 5) return undefined; // SQLITE_BUSY
+      throw error;
+    }
+  }
+
+  assertHeldFor(runRoot: string): void {
+    if (this.runRoot !== runRoot || !this.connection.isOpen) throw new Error("A write lock is required for this run root.");
+  }
+
+  [Symbol.dispose](): void {
+    this.connection.close();
+  }
 }
 
 function readErrorCode(error: unknown): string | undefined {
@@ -119,7 +148,7 @@ export async function isRecordedRunOwnerActive(
   const liveStartedAt = await readProcessStartedAt(owner.owner_pid);
 
   if (!liveStartedAt) {
-    return false;
+    return undefined;
   }
 
   return liveStartedAt === owner.owner_started_at;

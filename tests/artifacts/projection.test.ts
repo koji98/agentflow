@@ -11,9 +11,10 @@ import { normalizeAuthoredGraphDocument } from "../../src/graph/normalize.js";
 import { resolveLaunchConfig } from "../../src/graph/profiles.js";
 import type { HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { listProjectedRuns, projectNodeDetail, projectNodeLogs, projectRunEvents, projectRunSnapshot, readProjectedArtifact } from "../../src/artifacts/projection.js";
-import { createRunOwnerRecord } from "../../src/artifacts/owner.js";
+import { ArtifactWriter } from "../../src/artifacts/writer.js";
+import { createRunOwnerRecord, RunWriteLock } from "../../src/artifacts/owner.js";
 import { resolveExecutionArtifactsDirectory } from "../../src/artifacts/paths.js";
-import { readRunExecutionAttempts, readRunRecord, readRunState } from "../../src/artifacts/reader.js";
+import { readRunEvents, readRunExecutionAttempts, readRunRecord, readRunState } from "../../src/artifacts/reader.js";
 import { runCompiledGraph } from "../../src/runtime/core/engine.js";
 import { markExecutorRuntimeReady } from "../helpers/agentflow-runtime.js";
 import { createPassingDeliveryHarness } from "../helpers/delivery-curation.js";
@@ -75,7 +76,7 @@ function countNodeStatuses(nodeStatuses: Record<string, string>) {
         skipped: 0
     });
 }
-async function createFixtureRun() {
+async function createFixtureRun(onDeliveryStarted?: (runRoot: string) => Promise<void>) {
     const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-projection-"));
     const repoDir = join(tempRoot, "repo");
     const runsRoot = join(tempRoot, ".task-runtime", "runs");
@@ -189,6 +190,9 @@ async function createFixtureRun() {
     const deliveryHarness = createPassingDeliveryHarness();
     const run = await runCompiledGraph({
         run_root: runRoot,
+        on_event: async event => {
+            if (event.type === "delivery.curation.started") await onDeliveryStarted?.(runRoot);
+        },
         compiled_graph: graph,
         authored_graph: document,
         repo_sources: {
@@ -587,6 +591,77 @@ describe("artifacts projection", () => {
             await rm(fixture.tempRoot, { recursive: true, force: true });
         }
     });
+    it("publishes complete snapshots in event order while parallel attempts report progress", async () => {
+        const fixture = await createFixtureRun();
+        try {
+            const record = await readRunRecord(fixture.runRoot);
+            const baseState = await readRunState(fixture.runRoot);
+            const writer = new ArtifactWriter(join(fixture.tempRoot, "parallel"));
+            await mkdir(writer.run_root);
+            await writeJson(writer.paths.state_file, { ...baseState, snapshot_seq: 0 });
+            const writes = Array.from({ length: 40 }, (_, index) => {
+                const seq = index + 1;
+                return writer.persistEvent({ ...fixture.run.events[0]!, seq }, { ...baseState, snapshot_seq: seq }, record);
+            });
+            let finished = false;
+            const completion = Promise.all(writes).finally(() => { finished = true; });
+            let previous = 0;
+            while (!finished) {
+                const state = await readRunState(writer.run_root);
+                expect(state.snapshot_seq).toBeGreaterThanOrEqual(previous);
+                previous = state.snapshot_seq;
+            }
+            await completion;
+            expect((await readRunState(writer.run_root)).snapshot_seq).toBe(writes.length);
+            expect((await readRunEvents(writer.run_root)).map(event => event.seq)).toEqual(writes.map((_, index) => index + 1));
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
+    it("keeps write ownership until terminal delivery has finished", async () => {
+        let heldDuringDelivery = false;
+        const fixture = await createFixtureRun(async runRoot => {
+            using contender = await RunWriteLock.tryAcquire(runRoot);
+            heldDuringDelivery = contender === undefined;
+        });
+        try {
+            expect(heldDuringDelivery).toBe(true);
+            using afterDelivery = await RunWriteLock.tryAcquire(fixture.runRoot);
+            expect(afterDelivery).toBeDefined();
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
+    it("reads only runtime-owned attempt records when deliverables contain execution.json", async () => {
+        const fixture = await createFixtureRun();
+        try {
+            const attempts = await readRunExecutionAttempts(fixture.runRoot);
+            const nested = join(attempts[0]!.execution_dir, "artifacts", "example", "runtime");
+            await mkdir(nested, { recursive: true });
+            await writeFile(join(nested, "execution.json"), "application data");
+            expect(await readRunExecutionAttempts(fixture.runRoot)).toEqual(attempts);
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
+    it("keeps a prior terminal event from sealing a later live or interrupted resume", async () => {
+        const fixture = await createFixtureRun();
+        try {
+            const resumed = { ...fixture.run.events.find(event => event.type === "run.started")!, seq: fixture.run.events.at(-1)!.seq + 1 };
+            const runRecord = { ...await readRunRecord(fixture.runRoot), ended_at: undefined, status: "running" };
+            const state = { ...await readRunState(fixture.runRoot), ended_at: undefined, status: "running", snapshot_seq: resumed.seq };
+            await writeJson(join(fixture.runRoot, "run.json"), { ...runRecord, ...await createRunOwnerRecord() });
+            await writeJson(join(fixture.runRoot, "state.json"), state);
+            await writeFile(join(fixture.runRoot, "events.jsonl"), [...fixture.run.events, resumed].map(event => JSON.stringify(event)).join("\n") + "\n");
+            await projectRunSnapshot(fixture.runRoot);
+            expect((await readRunState(fixture.runRoot)).status).toBe("running");
+            await writeJson(join(fixture.runRoot, "run.json"), { ...runRecord, owner_pid: 999999999 });
+            await projectRunSnapshot(fixture.runRoot);
+            expect((await readRunState(fixture.runRoot)).status).toBe("failed");
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
     it("reconciles stale running state from terminal artifacts back to the terminal outcome", async () => {
         const fixture = await createFixtureRun();
         try {
@@ -679,7 +754,7 @@ describe("artifacts projection", () => {
             await writeJson(runRecordPath, staleRunRecord);
             await writeJson(statePath, staleState);
             await writeFile(eventsPath, `${staleEvents.map((event) => JSON.stringify(event)).join("\n")}\n`);
-            await writeJson(join(targetAttempt!.execution_dir, "execution.json"), staleAttempt);
+            await writeJson(join(targetAttempt!.execution_dir, "runtime", "execution.json"), staleAttempt);
             const snapshot = await projectRunSnapshot(fixture.runRoot);
             const repairedState = await readRunState(fixture.runRoot);
             const repairedRunRecord = await readRunRecord(fixture.runRoot);
@@ -779,10 +854,15 @@ describe("artifacts projection", () => {
             await writeJson(runRecordPath, staleRunRecord);
             await writeJson(statePath, staleState);
             await writeFile(eventsPath, `${staleEvents.map((event) => JSON.stringify(event)).join("\n")}\n`);
-            await writeJson(join(targetAttempt!.execution_dir, "execution.json"), staleAttempt);
+            await writeJson(join(targetAttempt!.execution_dir, "runtime", "execution.json"), staleAttempt);
             const snapshot = await projectRunSnapshot(fixture.runRoot);
             const repairedRunRecord = await readRunRecord(fixture.runRoot);
             const repairedEvents = await projectRunEvents(fixture.runRoot);
+            if (!currentOwner.owner_started_at) {
+                expect(snapshot.run.status).toBe("Running");
+                expect(repairedRunRecord.owner_pid).toBe(process.pid);
+                return;
+            }
             expect(snapshot.run.status).toBe("Failed");
             expect(snapshot.run_diagnostics).toEqual(expect.arrayContaining([
                 expect.objectContaining({
@@ -867,7 +947,7 @@ describe("artifacts projection", () => {
             await writeJson(runRecordPath, staleRunRecord);
             await writeJson(statePath, staleState);
             await writeFile(eventsPath, `${staleEvents.map((event) => JSON.stringify(event)).join("\n")}\n`);
-            await writeJson(join(targetAttempt!.execution_dir, "execution.json"), staleAttempt);
+            await writeJson(join(targetAttempt!.execution_dir, "runtime", "execution.json"), staleAttempt);
             const snapshot = await projectRunSnapshot(fixture.runRoot);
             const repairedRunRecord = await readRunRecord(fixture.runRoot);
             const repairedEvents = await projectRunEvents(fixture.runRoot);
@@ -956,7 +1036,7 @@ describe("artifacts projection", () => {
             await rm(fixture.tempRoot, { recursive: true, force: true });
         }
     });
-    it("reconciles interrupted running artifacts to a failed terminal state", async () => {
+    it.each(["running", "completed"])("reconciles an interrupted run with a %s attempt on disk", async (diskStatus) => {
         const fixture = await createFixtureRun();
         try {
             const runRecordPath = join(fixture.runRoot, "run.json");
@@ -1022,7 +1102,9 @@ describe("artifacts projection", () => {
             await writeJson(runRecordPath, staleRunRecord);
             await writeJson(statePath, staleState);
             await writeFile(eventsPath, `${staleEvents.map((event) => JSON.stringify(event)).join("\n")}\n`);
-            await writeJson(join(targetAttempt!.execution_dir, "execution.json"), staleAttempt);
+            if (diskStatus === "running") {
+                await writeJson(join(targetAttempt!.execution_dir, "runtime", "execution.json"), staleAttempt);
+            }
             const snapshot = await projectRunSnapshot(fixture.runRoot);
             const repairedState = await readRunState(fixture.runRoot);
             const repairedRunRecord = await readRunRecord(fixture.runRoot);
@@ -1042,11 +1124,14 @@ describe("artifacts projection", () => {
             expect(repairedRunRecord.owner_started_at).toBeUndefined();
             expect(repairedRunRecord.owner_hostname).toBeUndefined();
             expect(repairedState.active_executions).toEqual({});
-            expect(repairedState.node_statuses[targetAttempt!.compiled_id]).toBe("canceled");
-            expect(repairedAttempt?.status).toBe("canceled");
-            expect(repairedAttempt?.metadata).toEqual(expect.objectContaining({
-                reconciled_reason: "Recorded runtime owner was no longer active before writing a terminal snapshot."
-            }));
+            const expected = diskStatus === "running" ? "canceled" : targetAttempt!.status;
+            expect(repairedState.node_statuses[targetAttempt!.compiled_id]).toBe(expected);
+            expect(repairedAttempt?.status).toBe(expected);
+            if (diskStatus === "running") {
+                expect(repairedAttempt?.metadata).toEqual(expect.objectContaining({
+                    reconciled_reason: "Recorded runtime owner was no longer active before writing a terminal snapshot."
+                }));
+            }
             expect(repairedEvents.events.at(-1)?.type).toBe("run.completed");
             expect(repairedEvents.events.at(-1)?.summary).toBe("Run failed: Recorded runtime owner was no longer active before writing a terminal snapshot.");
             expect(await readFile(join(fixture.runRoot, "summary.md"), "utf8")).toContain("Recorded runtime owner was no longer active before writing a terminal snapshot.");

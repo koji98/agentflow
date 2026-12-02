@@ -3,6 +3,13 @@
   "bucket": "smoke",
   "difficulty": "easy",
   "description": "Run a tiny local graph and leave durable artifacts for grading.",
+  "measurement": {
+    "claim": "A local exec node publishes its declared handoff and the eval can grade the captured artifact.",
+    "scenario_type": "regression",
+    "metrics": ["terminal outcome", "handoff contents", "trace evidence"],
+    "expected_failure_modes": ["The handoff is missing from the run or its trace."],
+    "tweak_signal": "Inspect artifact collection and the trace packet used by the grader."
+  },
   "workflow": {
     "graph_template": "graph.template.json",
     "harness": "codex-cli",

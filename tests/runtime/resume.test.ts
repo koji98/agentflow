@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { RunWriteLock } from "../../src/artifacts/owner.js";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
@@ -14,6 +15,7 @@ import { resolveExecutionArtifactsDirectory } from "../../src/artifacts/paths.js
 import { resumeCompiledGraph, runCompiledGraph } from "../../src/runtime/core/engine.js";
 import type { AgentInvocation, HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { createResumedRuntimeSession } from "../../src/runtime/resume.js";
+import { initializeWorktreeWorkspace } from "../../src/runtime/workspace/worktree.js";
 import { resumeWorkspaceFromManifest } from "../../src/runtime/workspace/resume.js";
 import { markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
 import { createPassingDeliveryHarness } from "../helpers/delivery-curation.js";
@@ -402,6 +404,29 @@ async function buildResumedSession(fixture: Awaited<ReturnType<typeof createResu
     });
 }
 describe("runtime resume", () => {
+    it("rejects a missing or redirected worktree before resuming", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-retained-worktree-"));
+        try {
+            const repo = join(root, "repo");
+            const runRoot = join(repo, ".task-runtime", "run");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const workspace = await initializeWorktreeWorkspace({ run_root: runRoot, repo_sources: { main: repo } });
+            const manifest = { run_id: "run", graph_id: "test", launch_profile: "default",
+                workspace_backend: workspace.backend, repo_workspaces: workspace.repo_workspaces, nodes: [] };
+            const worktree = workspace.repo_workspaces.main!.workspace_path;
+            await rename(worktree, worktree + ".saved");
+            await expect(resumeWorkspaceFromManifest(manifest, runRoot)).rejects.toThrow("retained worktree");
+            await mkdir(worktree);
+            await expect(resumeWorkspaceFromManifest(manifest, runRoot)).rejects.toThrow("retained worktree");
+            await rm(worktree, { recursive: true });
+            await symlink(repo, worktree, "dir");
+            await expect(resumeWorkspaceFromManifest(manifest, runRoot)).rejects.toThrow("retained worktree");
+            expect(await readFile(join(repo, "README.md"), "utf8")).toBe("seed\n");
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
     it("preserves a passed node when explicit file inputs change after the prior run", async () => {
         const fixture = await createResumeFixture({
             document: {
@@ -448,7 +473,11 @@ describe("runtime resume", () => {
             }
         });
         await writeFile(join(fixture.repoDir, "watched.txt"), "updated\n");
-        const resumed = await buildResumedSession(fixture);
+        const selected = fixture.result.attempts[0]!;
+        const superseded = { ...selected, execution_id: "superseded", attempt_index: selected.attempt_index + 1 };
+        const resumed = await buildResumedSession(fixture, fixture.graph, [selected, superseded]);
+        expect(resumed.session.latest_execution_by_compiled_id.get(selected.compiled_id)?.execution_id).toBe(selected.execution_id);
+        expect(resumed.session.attempts.by_compiled_id.get(selected.compiled_id)).toEqual([selected]);
         expect(resumed.preserved_node_count).toBe(1);
         expect(resumed.restarted_node_count).toBe(0);
         await rm(fixture.tempRoot, { recursive: true, force: true });
@@ -500,35 +529,38 @@ describe("runtime resume", () => {
         });
         await unlink(join(fixture.repoDir, "watched.txt"));
         const resumed = await buildResumedSession(fixture);
-        const workspace = await resumeWorkspaceFromManifest(fixture.manifest);
-        const result = await resumeCompiledGraph({
-            run_root: fixture.runRoot,
-            compiled_graph: fixture.graph,
-            repo_sources: {
-                main: fixture.repoDir
-            },
-            resumed_session: resumed.session,
-            prior_events: fixture.result.events,
-            workspace,
-            previous_status: "failed",
-            preserved_node_count: resumed.preserved_node_count,
-            restarted_node_count: resumed.restarted_node_count,
-            executors: {
-                exec: async () => {
-                    throw new Error("executor should not run when resume static context preflight fails");
+        const workspace = await resumeWorkspaceFromManifest(fixture.manifest, fixture.runRoot);
+        {
+            using lock = await RunWriteLock.tryAcquire(fixture.runRoot);
+            const result = await resumeCompiledGraph({
+                run_root: fixture.runRoot,
+                compiled_graph: fixture.graph,
+                repo_sources: {
+                    main: fixture.repoDir
+                },
+                resumed_session: resumed.session,
+                prior_events: fixture.result.events,
+                workspace,
+                previous_status: "failed",
+                preserved_node_count: resumed.preserved_node_count,
+                restarted_node_count: resumed.restarted_node_count,
+                executors: {
+                    exec: async () => {
+                        throw new Error("executor should not run when resume static context preflight fails");
+                    }
                 }
-            }
-        });
-        expect(result.outcome).toBe("failed");
-        expect(result.events).toEqual(expect.arrayContaining([
-            expect.objectContaining({
-                type: "run.preflight_failed",
-                payload: expect.objectContaining({
-                    reason: "readiness_blocked",
-                    message: expect.stringContaining("workspace_file")
+            }, lock!);
+            expect(result.outcome).toBe("failed");
+            expect(result.events).toEqual(expect.arrayContaining([
+                expect.objectContaining({
+                    type: "run.preflight_failed",
+                    payload: expect.objectContaining({
+                        reason: "readiness_blocked",
+                        message: expect.stringContaining("workspace_file")
+                    })
                 })
-            })
-        ]));
+            ]));
+        }
         await workspace.cleanup();
         await rm(fixture.tempRoot, { recursive: true, force: true });
     });
@@ -1075,7 +1107,8 @@ describe("runtime resume", () => {
                                 }
                             }
                         }
-                    }
+                    },
+                    { type: "exec", id: "final_gate", command: process.execPath, args: ["-e", "process.exit(1)"] }
                 ]
             }
         };
@@ -1090,7 +1123,7 @@ describe("runtime resume", () => {
                 "codex-cli": createWorkListResumeHarness()
             }
         });
-        expect(result.outcome).toBe("passed");
+        expect(result.outcome).toBe("failed");
         const manifest = await readExecutionManifest(runRoot);
         const changedGraph = compileGraph({
             ...baseDocument,
@@ -1133,6 +1166,20 @@ describe("runtime resume", () => {
         expect(resumed.session.node_statuses.get(runItemsNode!.compiled_id)).toBe("pending");
         expect(resumed.restarted_node_count).toBeGreaterThan(0);
         expect(resumed.preserved_node_count).toBeLessThan(graph.nodes.length);
+
+        {
+            using lock = await RunWriteLock.tryAcquire(runRoot);
+            const finished = await resumeCompiledGraph({
+                run_root: runRoot, compiled_graph: changedGraph, repo_sources: { main: repoDir },
+                workspace: await resumeWorkspaceFromManifest(manifest, runRoot),
+                resumed_session: resumed.session, prior_events: result.events, previous_status: result.outcome,
+                preserved_node_count: resumed.preserved_node_count, restarted_node_count: resumed.restarted_node_count,
+                harnesses: { "codex-cli": createWorkListResumeHarness() }
+            }, lock!);
+            expect(finished.outcome).toBe("passed");
+            const executions = finished.attempts.filter(attempt => attempt.metadata.managed_phase === "work_list_item_execute");
+            expect(executions).toHaveLength(2);
+        }
 
         await rm(tempRoot, { recursive: true, force: true });
     });

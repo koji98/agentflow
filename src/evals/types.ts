@@ -1,3 +1,4 @@
+import type { SupervisorResumeAction } from "../supervisor/types.js";
 import type { HarnessName, ReasoningEffort } from "../graph/schema.js";
 
 export const evalSuiteVersion = "1";
@@ -100,7 +101,7 @@ export interface EvalCheckpointScript {
 }
 
 export interface EvalSupervisorResumeScript {
-  human_action: "approve" | "fail" | "add_context" | "retry_with_guidance" | "rebuild_context_then_retry";
+  human_action: SupervisorResumeAction;
   human_note?: string;
   reset_supervisor_budget?: boolean;
 }

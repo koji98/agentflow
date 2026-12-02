@@ -1,9 +1,11 @@
+import type { WorkspaceBackendBinding } from "./workspace/types.js";
 import type { CompiledExecutableNode, CompiledGraph, CompiledRepeatScope } from "../graph/compiled.js";
 import type { WorkspaceBackend } from "../graph/schema.js";
 import type { AttemptRegistry, RuntimeNodeAttempt } from "./attempts.js";
 import type { VerificationRecordedPayload } from "./events.js";
 import type { SupervisorBudgetRemaining } from "../supervisor/policy.js";
 import type {
+  SupervisorResumeAction,
   SupervisorDecision,
   SupervisorFailureFingerprintState,
   SupervisorRecoveryChainState,
@@ -23,13 +25,6 @@ export type RuntimeNodeStatus =
 export type RuntimeRunStatus = "pending" | "running" | "passed" | "failed" | "canceled" | "paused";
 export type EvidenceStatus = "clean" | "warnings";
 export type DeliveryStatus = "pending" | "passed" | "failed";
-
-export interface WorkspaceBinding {
-  repo_alias: string;
-  source_path: string;
-  workspace_path: string;
-  backend: WorkspaceBackend;
-}
 
 export interface WorkspaceChangeArtifacts {
   repo_alias: string;
@@ -57,7 +52,7 @@ export interface ExecutionManifest {
   launch_profile: string;
   workspace_backend: WorkspaceBackend;
   supervisor_effective_policy?: CompiledGraph["supervisor_effective_policy"];
-  repo_workspaces: Record<string, WorkspaceBinding>;
+  repo_workspaces: Record<string, WorkspaceBackendBinding>;
   nodes: ExecutionManifestEntry[];
 }
 
@@ -124,6 +119,7 @@ export interface FailedSoftVerificationSummary extends VerificationRecordedPaylo
 }
 
 export interface RuntimeSupervisorState {
+  operator_guidance?: { compiled_id: string; decision_id: string; note: string };
   status: "healthy" | "intervening" | "paused" | "exhausted";
   intervention_count: number;
   budget_remaining: SupervisorBudgetRemaining;
@@ -138,7 +134,7 @@ export interface RuntimeSupervisorState {
     target_compiled_id?: string;
     target_execution_id?: string;
     brief_path?: string;
-    resume_options: string[];
+    resume_options: SupervisorResumeAction[];
   };
   escalations: Array<{
     decision_id: string;
@@ -157,7 +153,7 @@ export interface RuntimeStateSnapshot {
   review_ready: boolean;
   evidence_status: EvidenceStatus;
   workspace_backend: WorkspaceBackend;
-  repo_workspaces: Record<string, WorkspaceBinding>;
+  repo_workspaces: Record<string, WorkspaceBackendBinding>;
   workspace_change_artifacts: Record<string, WorkspaceChangeArtifacts>;
   counts: RuntimeCounts;
   soft_verification_counts: SoftVerificationCounts;
@@ -246,7 +242,7 @@ export function summarizeSoftVerifications(
 export function buildExecutionManifest(
   runId: string,
   graph: CompiledGraph,
-  repoWorkspaces: Record<string, WorkspaceBinding>
+  repoWorkspaces: Record<string, WorkspaceBackendBinding>
 ): ExecutionManifest {
   return {
     run_id: runId,
@@ -272,7 +268,7 @@ export function createRuntimeSession(
   runRoot: string,
   graph: CompiledGraph,
   attempts: AttemptRegistry,
-  repoWorkspaces: Record<string, WorkspaceBinding>,
+  repoWorkspaces: Record<string, WorkspaceBackendBinding>,
   graphPath?: string
 ): RuntimeSession {
   const started_at = new Date().toISOString();
@@ -360,11 +356,16 @@ export function finalizeExecutionSummary(
   attempt: RuntimeNodeAttempt
 ): void {
   session.active_executions.delete(attempt.execution_id);
+  const summary = buildLatestExecutionSummary(attempt);
+  setNodeStatus(session, attempt.compiled_id, summary.status);
+  session.latest_execution_by_compiled_id.set(attempt.compiled_id, summary);
+}
+
+export function buildLatestExecutionSummary(attempt: RuntimeNodeAttempt): LatestExecutionSummary {
   const status =
     attempt.status === "canceled" ? "canceled" : (attempt.outcome ?? attempt.status) as RuntimeNodeStatus;
 
-  setNodeStatus(session, attempt.compiled_id, status);
-  session.latest_execution_by_compiled_id.set(attempt.compiled_id, {
+  return {
     execution_id: attempt.execution_id,
     compiled_id: attempt.compiled_id,
     authored_id: attempt.authored_id,
@@ -384,7 +385,7 @@ export function finalizeExecutionSummary(
     attempt.metadata.verification !== null
       ? { verification: attempt.metadata.verification as VerificationRecordedPayload }
       : {})
-  });
+  };
 }
 
 export function openRepeatIteration(

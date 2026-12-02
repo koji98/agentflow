@@ -4,6 +4,7 @@ export const runtimeFailureCodes = [
   "context_path_escape",
   "graph_contract_gap",
   "harness_configuration_unsupported",
+  "harness_execution_failed",
   "harness_no_final_response",
   "harness_unavailable",
   "missing_plugin_credential",

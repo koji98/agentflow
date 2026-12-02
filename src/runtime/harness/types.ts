@@ -1,5 +1,5 @@
-import { accessSync, constants } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
+import { accessSync, constants, statSync } from "node:fs";
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 
 import type { ArtifactDefinition, ManagedPromptContract } from "../../graph/authored.js";
 import type { CliHint } from "../../graph/authored.js";
@@ -106,44 +106,27 @@ export interface HarnessAdapter {
 
 function canAccessExecutable(path: string): boolean {
   try {
-    accessSync(path, constants.X_OK);
-    return true;
+    accessSync(path, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+    return statSync(path).isFile();
   } catch {
-    if (process.platform !== "win32") {
-      return false;
-    }
-
-    try {
-      accessSync(path, constants.F_OK);
-      return true;
-    } catch {
-      return false;
-    }
+    return false;
   }
 }
 
-function executableCandidates(binary: string): string[] {
-  if (binary.length === 0) {
-    return [];
+export function commandAvailable(binary: string, environment: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): boolean {
+  if (!binary) {
+    return false;
   }
-
-  if (binary.includes("/") || binary.includes("\\") || isAbsolute(binary)) {
-    return [binary];
+  if (isAbsolute(binary) || binary.includes("/") || binary.includes("\\")) {
+    return canAccessExecutable(resolve(cwd, binary));
   }
-
-  const pathEntries = (process.env.PATH ?? "")
-    .split(delimiter)
-    .map((value) => value.trim())
-    .filter(Boolean);
-  const pathExtensions =
-    process.platform === "win32"
-      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
-          .split(";")
-          .map((value) => value.trim())
-          .filter(Boolean)
-      : [""];
-
-  return pathEntries.flatMap((entry) => pathExtensions.map((extension) => join(entry, `${binary}${extension}`)));
+  const pathEntries = (environment.PATH ?? (process.platform === "win32" ? "" : "/usr/bin:/bin")).split(delimiter);
+  const extensions = process.platform === "win32" && !extname(binary)
+    ? (environment.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+    : [""];
+  return pathEntries.some(entry => extensions.some(extension =>
+    canAccessExecutable(resolve(cwd, entry, binary + extension))
+  ));
 }
 
 export function resolveCliBinary(
@@ -168,8 +151,7 @@ export function collectMissingHarnessBinaryDiagnostics(
   binary: string,
   envVarName: string
 ): string[] {
-  const hasExecutable = executableCandidates(binary).some((candidate) => canAccessExecutable(candidate));
-  if (!hasExecutable) {
+  if (!commandAvailable(binary)) {
     return [formatMissingHarnessBinaryMessage(kind, binary, envVarName)];
   }
 

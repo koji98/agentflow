@@ -198,7 +198,7 @@ async function writeWorkflowEvalFixture(tempRoot: string): Promise<{
                     command: "node",
                     args: [
                         "-e",
-                        "const fs=require('node:fs'); const path=require('node:path'); fs.writeFileSync(path.join(process.env.AGENTFLOW_OUTPUT_DIR,'handoff.md'), 'validation evidence for '+process.env.AGENTFLOW_EVAL_PROMPT_PACK+'\\n');"
+                        "const fs=require('node:fs'); const path=require('node:path'); fs.writeFileSync(path.join(process.env.AGENTFLOW_OUTPUT_DIR,'handoff.md'), 'validation evidence for '+process.env.AGENTFLOW_EVAL_PROMPT_PACK+' '.repeat(9000)+'verified footer'+'\\n');"
                     ],
                     artifacts: {
                         handoff: {
@@ -250,7 +250,7 @@ async function writeWorkflowEvalFixture(tempRoot: string): Promise<{
         },
         criteria: {
             outcome: { status: "passed" },
-            artifact: { required: [{ name: "handoff", contains: ["validation evidence"] }] },
+            artifact: { required: [{ name: "handoff", contains: ["validation evidence", "verified footer"] }] },
             workspace: { forbidden_edits: ["forbidden.txt"] },
             trajectory: {
                 match: "contains_ordered",
@@ -289,6 +289,64 @@ async function writeWorkflowEvalFixture(tempRoot: string): Promise<{
     return { suiteDir, evalRoot };
 }
 describe("eval CLI v1", () => {
+    it("matches Git pathspecs against committed, removed and untracked files from the worker worktree", async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-eval-forbidden-edit-"));
+        const { suiteDir, evalRoot } = await writeWorkflowEvalFixture(tempRoot);
+        const scenarioDir = join(suiteDir, "scenarios", "exec-artifact");
+        const templatePath = join(scenarioDir, "graph.template.json");
+        const graph = JSON.parse(await readFile(templatePath, "utf8"));
+        graph.defaults.workspace_backend = "worktree";
+        const step = graph.graph.steps.at(-1);
+        step.args[1] += [
+            "const git = (args) => require('node:child_process').execFileSync('git', args);",
+            "git(['rm', 'forbidden.txt']);",
+            "fs.mkdirSync('forbidden.txt');",
+            "fs.writeFileSync('forbidden.txt/changed file.ts', 'committed');",
+            "git(['add', 'forbidden.txt/changed file.ts']);",
+            "git(['-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-m', 'worker edit']);",
+            "fs.writeFileSync('[notes].md', 'untracked');"
+        ].join(" ");
+        await writeFile(templatePath, JSON.stringify(graph));
+        const scenarioPath = join(scenarioDir, "scenario.json");
+        const scenario = JSON.parse(await readFile(scenarioPath, "utf8"));
+        scenario.workflow.workspace_backend = "worktree";
+        scenario.criteria.workspace.forbidden_edits = ["*.ts", ":(glob)*.txt", ":(literal)[notes].md", ":(icase)*.JS"];
+        await writeFile(scenarioPath, JSON.stringify(scenario));
+        const run = await executeCli(["eval", "run", suiteDir, "--eval-root", evalRoot, "--variant", "current", "--trials", "1"], tempRoot);
+        expect(run.exitCode).toBe(1);
+        const trialRoot = join(evalRoot, "scenarios", "exec-artifact", "current", "trial-001");
+        const scorecard = JSON.parse(await readFile(join(trialRoot, "scorecard.json"), "utf8"));
+        expect(scorecard.criteria_results).toContainEqual(expect.objectContaining({
+            id: "workspace", status: "failed",
+            assertions: [
+                { id: "forbidden_edit:*.ts", passed: false, evidence: "forbidden.txt/changed file.ts" },
+                { id: "forbidden_edit::(glob)*.txt", passed: false, evidence: "forbidden.txt" },
+                { id: "forbidden_edit::(literal)[notes].md", passed: false, evidence: "[notes].md" },
+                { id: "forbidden_edit::(icase)*.JS", passed: true, evidence: ":(icase)*.JS unchanged" }
+            ]
+        }));
+        const staged = await execFileAsync("git", ["diff", "--cached", "--name-only"], { cwd: join(trialRoot, "workspace", "repo") });
+        expect(staged.stdout).toBe("");
+    });
+    it("retains required grades when an optional grader cannot open its output directory", async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-eval-optional-error-"));
+        const { suiteDir, evalRoot } = await writeWorkflowEvalFixture(tempRoot);
+        const requiredScript = join(suiteDir, "graders", "packet.mjs");
+        const source = await readFile(requiredScript, "utf8");
+        await writeFile(requiredScript, source + [
+            "",
+            "const {writeFileSync} = await import('node:fs');",
+            "const {resolve} = await import('node:path');",
+            "writeFileSync(resolve(process.env.AGENTFLOW_EVAL_OUTPUT_DIR, '..', 'optional_signal'), 'occupied');"
+        ].join("\n"));
+        const result = await executeCli(["eval", "run", suiteDir, "--eval-root", evalRoot, "--variant", "current", "--trials", "1"], tempRoot);
+        expect(result.exitCode, result.stdout).toBe(0);
+        const scorecard = JSON.parse(await readFile(join(evalRoot, "scenarios", "exec-artifact", "current", "trial-001", "scorecard.json"), "utf8"));
+        expect(scorecard.criteria_results).toEqual(expect.arrayContaining([
+            expect.objectContaining({ id: "packet", status: "passed" }),
+            expect.objectContaining({ id: "optional_signal", status: "errored", required: false })
+        ]));
+    });
     it("validates, runs trials, reports, inspects, and compares workflow evals", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-cli-eval-v1-"));
         const { suiteDir, evalRoot } = await writeWorkflowEvalFixture(tempRoot);
@@ -300,7 +358,7 @@ describe("eval CLI v1", () => {
         expect(validatePayload.scenario_count).toBe(1);
         expect(validatePayload.variants).toEqual(["current", "terse"]);
         expect(validatePayload.criterion_count).toBe(7);
-        const runResult = await executeCli(["eval", "run", suiteDir, "--eval-root", evalRoot, "--variant", "all", "--trials", "2", "--concurrency", "2"], tempRoot);
+        const runResult = await executeCli(["eval", "run", suiteDir, "--eval-root", "eval-output", "--variant", "all", "--trials", "2", "--concurrency", "2"], tempRoot);
         const runPayload = JSON.parse(runResult.stdout);
         const benchmark = JSON.parse(await readFile(join(evalRoot, "benchmark.json"), "utf8"));
         const scorecard = JSON.parse(await readFile(join(evalRoot, "scenarios", "exec-artifact", "current", "trial-001", "scorecard.json"), "utf8"));
@@ -396,9 +454,37 @@ describe("eval CLI v1", () => {
         expect(comparePayload.delta.pass_rate).toBe(0);
         expect(comparePayload.candidate_regresses_baseline).toBe(false);
         expect(comparePayload.candidate_meets_or_exceeds_baseline).toBe(true);
+        const unknownVariant = await executeCli(["eval", "compare", "eval-output", "--baseline", "typo", "--candidate", "current"], tempRoot);
+        expect(unknownVariant.exitCode).toBe(1);
+        expect(unknownVariant.stdout).toContain("No measured trials");
+        const repeatedRun = await executeCli(["eval", "run", suiteDir, "--eval-root", "eval-output"], tempRoot);
+        expect(repeatedRun.exitCode).toBe(1);
+        expect(repeatedRun.stdout).toContain("directory must be empty");
         expect(comparePayload.criteria_delta.some((entry: {
             criterion_id: string;
         }) => entry.criterion_id === "packet")).toBe(true);
+    }, 120000);
+    it("distinguishes a low score from a required grader error even when numeric thresholds pass", async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-cli-eval-scores-"));
+        const { suiteDir, evalRoot } = await writeWorkflowEvalFixture(tempRoot);
+        const suitePath = join(suiteDir, "eval.json");
+        const suite = JSON.parse(await readFile(suitePath, "utf8"));
+        suite.thresholds = { pass_rate: 0, min_average_score: 1 };
+        await writeFile(suitePath, JSON.stringify(suite));
+        await writeFile(join(suiteDir, "graders/packet.mjs"), [
+            "const score = process.env.AGENTFLOW_EVAL_VARIANT === 'current' ? 1 : 8;",
+            "console.log(JSON.stringify({ passed: false, score }));"
+        ].join("\n"));
+        const run = await executeCli(["eval", "run", suiteDir, "--eval-root", evalRoot, "--trials", "1"], tempRoot);
+        expect(run.exitCode).toBe(1);
+        const report = await executeCli(["eval", "report", "eval-output"], tempRoot);
+        expect(report.exitCode).toBe(1);
+        const payload = JSON.parse(report.stdout);
+        expect(payload.status).toBe("failed");
+        expect(payload.benchmark).toMatchObject({ threshold_passed: true, failed: 1, errored: 1 });
+        const [lowest, invalid] = payload.results;
+        expect(lowest.scorecard.scores.average).toBeCloseTo((5 * 5 + 1) / 6, 4);
+        expect(invalid.error).toContain("between 1 and 5");
     }, 120000);
     it("uses the positional eval surface and rejects old --suite usage", async () => {
         const result = await executeCli(["eval", "validate", "--suite", "suite.json"]);

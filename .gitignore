@@ -3,6 +3,7 @@ dist/
 coverage/
 .vite/
 .agentflow/
+.task-runtime/
 web-app/dist/
 web-app/node_modules/
 .tmp

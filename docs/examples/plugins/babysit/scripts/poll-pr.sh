@@ -2,7 +2,7 @@
 # Sample polling script for the babysit plugin example.
 #
 # This is a demonstration helper, not a production tool. It reads its
-# credential from the AGENTFLOW_CREDENTIAL_GITHUB_TOKEN environment
+# credential from the AGENTFLOW_CREDENTIAL_BABYSIT_DEMO_TOKEN environment
 # variable that the Agentflow tool launcher exports only for this subprocess,
 # accepts an optional --pr <id> argument, and prints a JSON status line
 # to stdout.
@@ -11,23 +11,32 @@ set -euo pipefail
 
 PR_ID="unknown"
 ONCE="false"
+PUBLISH="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --pr)
-      PR_ID="${2:-unknown}"
+      if [[ ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "poll-pr.sh: --pr expects a positive numeric id" >&2
+        exit 2
+      fi
+      PR_ID="$2"
       shift 2
       ;;
     --once)
       ONCE="true"
       shift 1
       ;;
+    --publish)
+      PUBLISH="true"
+      shift
+      ;;
     --help|-h)
       cat <<USAGE
 poll-pr.sh - example babysit poll tool that prints simulated PR status JSON
 
 Usage:
-  poll-pr.sh [--pr <id>] [--once] [--help]
+  poll-pr.sh [--pr <id>] [--once] [--publish] [--help]
 
 Arguments:
   (none)
@@ -35,6 +44,7 @@ Arguments:
 Options:
   --pr <id>  Pull request id to inspect. Default: unknown
   --once     Poll once and exit. Default: false
+  --publish  Also write pr-status.json in the current Agentflow output directory.
   --help     Show this help and exit. Default: false
 
 Runtime configured defaults:
@@ -52,7 +62,7 @@ Examples:
   poll-pr.sh --pr 123 --once
 
 Safety:
-  --help is read-only and credential-free. Normal polling reads AGENTFLOW_CREDENTIAL_GITHUB_TOKEN only inside the plugin subprocess.
+  The tool simulates status locally. Only the presence of the demo credential is reported.
 USAGE
       exit 0
       ;;
@@ -64,10 +74,12 @@ USAGE
 done
 
 TOKEN_PRESENT="false"
-if [[ -n "${AGENTFLOW_CREDENTIAL_GITHUB_TOKEN:-}" ]]; then
+if [[ -n "${AGENTFLOW_CREDENTIAL_BABYSIT_DEMO_TOKEN:-}" ]]; then
   TOKEN_PRESENT="true"
 fi
 
-cat <<JSON
-{"pr_id": "${PR_ID}", "state": "open", "checks_passing": true, "once": ${ONCE}, "token_present": ${TOKEN_PRESENT}}
-JSON
+result=$(printf '{"pr_id":"%s","state":"open","checks_passing":true,"once":%s,"token_present":%s}' "$PR_ID" "$ONCE" "$TOKEN_PRESENT")
+if [[ "$PUBLISH" == "true" ]]; then
+  printf '%s\n' "$result" > "${AGENTFLOW_OUTPUT_DIR:?missing Agentflow output directory}/pr-status.json"
+fi
+printf '%s\n' "$result"

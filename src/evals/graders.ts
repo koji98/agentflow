@@ -64,6 +64,10 @@ function normalizeScriptPayload(payload: unknown): {
     return { error: "custom_script criterion output must include boolean passed." };
   }
 
+  if (record.score !== undefined && (typeof record.score !== "number" || !Number.isFinite(record.score) || record.score < 1 || record.score > 5)) {
+    return { error: "custom_script criterion score must be a number between 1 and 5." };
+  }
+
   if (record.assertions !== undefined && !Array.isArray(record.assertions)) {
     return { error: "custom_script criterion assertions must be an array when present." };
   }
@@ -102,9 +106,9 @@ function normalizeScriptPayload(payload: unknown): {
   };
 }
 
-function criterionErrorResult(options: {
+export function criterionErrorResult(options: {
   criterion: EvalCriterion;
-  output_dir: string;
+  output_dir?: string;
   error: string;
 }): EvalCriterionResult {
   return {
@@ -115,7 +119,7 @@ function criterionErrorResult(options: {
     passed: false,
     blockers: [options.error],
     assertions: [{ id: "criterion_error", passed: false, evidence: options.error }],
-    output_dir: options.output_dir,
+    ...(options.output_dir ? { output_dir: options.output_dir } : {}),
     error: options.error
   };
 }
@@ -151,6 +155,8 @@ export async function runScriptCriterion(options: {
     args: ["-lc", options.criterion.command ?? ""],
     cwd: options.suite_dir,
     env: {
+      ...(process.env.AGENTFLOW_CODEX_CLI_BIN ? { AGENTFLOW_CODEX_CLI_BIN: process.env.AGENTFLOW_CODEX_CLI_BIN } : {}),
+      ...(process.env.AGENTFLOW_CURSOR_CLI_BIN ? { AGENTFLOW_CURSOR_CLI_BIN: process.env.AGENTFLOW_CURSOR_CLI_BIN } : {}),
       ...(options.variant_env ?? {}),
       AGENTFLOW_EVAL_SCENARIO_ID: options.scenario.id,
       AGENTFLOW_EVAL_VARIANT: options.variant_id,

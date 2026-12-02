@@ -86,7 +86,7 @@
       ],
       "threshold": 4,
       "harness": "codex-cli",
-      "model": "gpt-5.4-mini",
+      "model": "gpt-6.2-sol",
       "reasoning_effort": "low"
     },
     {
@@ -99,7 +99,7 @@
       ],
       "threshold": 4,
       "harness": "codex-cli",
-      "model": "gpt-5.4-mini",
+      "model": "gpt-6.2-sol",
       "reasoning_effort": "low"
     },
     {
@@ -112,7 +112,7 @@
       ],
       "threshold": 4,
       "harness": "codex-cli",
-      "model": "gpt-5.4-mini",
+      "model": "gpt-6.2-sol",
       "reasoning_effort": "low"
     },
     {
@@ -125,7 +125,7 @@
       ],
       "threshold": 4,
       "harness": "codex-cli",
-      "model": "gpt-5.4-mini",
+      "model": "gpt-6.2-sol",
       "reasoning_effort": "low"
     },
     {
@@ -138,7 +138,7 @@
       ],
       "threshold": 4,
       "harness": "codex-cli",
-      "model": "gpt-5.4-mini",
+      "model": "gpt-6.2-sol",
       "reasoning_effort": "low"
     },
     {
@@ -151,7 +151,7 @@
       ],
       "threshold": 4,
       "harness": "codex-cli",
-      "model": "gpt-5.4-mini",
+      "model": "gpt-6.2-sol",
       "reasoning_effort": "low"
     },
     {
@@ -164,7 +164,7 @@
       ],
       "threshold": 4,
       "harness": "codex-cli",
-      "model": "gpt-5.4-mini",
+      "model": "gpt-6.2-sol",
       "reasoning_effort": "low"
     },
     {
@@ -177,7 +177,7 @@
       ],
       "threshold": 4,
       "harness": "codex-cli",
-      "model": "gpt-5.4-mini",
+      "model": "gpt-6.2-sol",
       "reasoning_effort": "low"
     }
   ]

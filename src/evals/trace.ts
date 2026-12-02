@@ -1,4 +1,6 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { finalAttemptIds } from "../runtime/attempts.js";
+import { inspectArtifactFile } from "../artifacts/metadata.js";
 import type { Dirent } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -54,15 +56,6 @@ async function readJsonLines(path: string | undefined): Promise<Array<Record<str
       .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object" && !Array.isArray(entry)));
   } catch {
     return [];
-  }
-}
-
-async function readArtifactContent(path: string): Promise<string | undefined> {
-  try {
-    const content = await readFile(path, "utf8");
-    return content.length > 8000 ? `${content.slice(0, 8000)}\n...[truncated]` : content;
-  } catch {
-    return undefined;
   }
 }
 
@@ -389,19 +382,18 @@ export async function buildEvalTracePacket(options: {
     readAttemptToolInvocations(attempts),
     readAttemptCompletionPackets(attempts)
   ]);
-  const [promptDiagnostics] = await Promise.all([
-    collectPromptDiagnostics(options.run_root)
-  ]);
+  const promptDiagnostics = await collectPromptDiagnostics(options.run_root);
   const artifacts: EvalTraceArtifact[] = [];
-
-  for (const attempt of attempts) {
-    for (const [name, path] of Object.entries(attempt.artifacts ?? {})) {
-      const content = await readArtifactContent(path);
-      artifacts.push({
-        name,
-        path,
-        ...(content !== undefined ? { content } : {})
-      });
+  const finalIds = finalAttemptIds(attempts, state.latest_execution_by_compiled_id);
+  for (const attempt of attempts.filter((entry) => finalIds.has(entry.execution_id))) {
+    for (const [name, path] of Object.entries(attempt.artifacts)) {
+      const metadata = await inspectArtifactFile(path).catch(() => undefined);
+      if (metadata) {
+        const content = metadata.text && metadata.text.length > 8000
+          ? metadata.text.slice(0, 8000) + "\n[Preview truncated]"
+          : metadata.text;
+        artifacts.push({ name, path, ...(content !== undefined ? { content } : {}) });
+      }
     }
   }
 
@@ -458,9 +450,18 @@ export async function buildEvalTracePacket(options: {
   const manifestPath = join(options.run_root, "delivery", "manifest.json");
   const reviewBriefPath = join(options.run_root, "delivery", "01-review-brief.md");
   const curationVerdictPath = join(options.run_root, "delivery", "evidence", "curation-verdict.json");
-  const manifest = await readOptionalJson(manifestPath);
-  const manifestRecord = readRecord(manifest);
-  const curationVerdict = await readOptionalJson(curationVerdictPath);
+  const deliveryEvent = events.filter((event) =>
+    event.type === "run.started" || event.type === "run.preflight_failed" ||
+    event.type === "delivery.curation.started" || event.type === "delivery.curation.failed" ||
+    event.type === "delivery.package.completed"
+  ).at(-1);
+  const hasCurrentDelivery = (state.delivery_status === "passed" && state.review_ready && deliveryEvent?.type === "delivery.package.completed")
+    || (state.delivery_status === "failed" && deliveryEvent?.type === "delivery.curation.failed");
+  const candidate = hasCurrentDelivery ? readRecord(await readOptionalJson(manifestPath)) : undefined;
+  const manifest = candidate && candidate.graph_status === state.status &&
+    candidate.delivery_status === state.delivery_status && candidate.review_ready === state.review_ready
+    ? candidate : undefined;
+  const curationVerdict = manifest ? await readOptionalJson(curationVerdictPath) : undefined;
   const trajectory: EvalTrajectoryEvent[] = [];
   let order = 1;
 
@@ -469,7 +470,7 @@ export async function buildEvalTracePacket(options: {
       order,
       kind: "run_event",
       source: "agentflow",
-      ...(typeof event.timestamp === "string" ? { timestamp: event.timestamp } : {}),
+      ...(typeof event.ts === "string" ? { timestamp: event.ts } : {}),
       ...(typeof event.type === "string" ? { type: event.type } : {}),
       ...(typeof event.compiled_id === "string" ? { node_id: event.compiled_id } : {}),
       ...(typeof event.node_label === "string" ? { node_label: event.node_label } : {}),
@@ -550,15 +551,17 @@ export async function buildEvalTracePacket(options: {
     order += 1;
   }
 
-  for (const artifact of artifacts) {
-    trajectory.push({
-      order,
-      kind: "artifact_write",
-      source: "agentflow",
-      artifact: artifact.name,
-      path: artifact.path
-    });
-    order += 1;
+  for (const attempt of attempts) {
+    for (const [name, path] of Object.entries(attempt.artifacts)) {
+      trajectory.push({
+        order,
+        kind: "artifact_write",
+        source: "agentflow",
+        artifact: name,
+        path
+      });
+      order += 1;
+    }
   }
 
   if (manifest !== undefined) {
@@ -616,14 +619,11 @@ export async function buildEvalTracePacket(options: {
     },
     prompt_diagnostics: promptDiagnostics,
     delivery: {
-      manifest_path: manifestPath,
-      review_brief_path: reviewBriefPath,
-      curation_verdict_path: curationVerdictPath,
-      ...(typeof manifestRecord?.graph_status === "string" ? { graph_status: manifestRecord.graph_status } : {}),
-      ...(typeof manifestRecord?.delivery_status === "string" ? { delivery_status: manifestRecord.delivery_status } : {}),
-      ...(typeof manifestRecord?.review_ready === "boolean" ? { review_ready: manifestRecord.review_ready } : {}),
-      ...(curationVerdict !== undefined ? { curation_verdict: curationVerdict } : {}),
-      ...(manifest !== undefined ? { manifest } : {})
+      graph_status: state.status,
+      delivery_status: state.delivery_status,
+      review_ready: state.review_ready,
+      ...(manifest ? { manifest, manifest_path: manifestPath, review_brief_path: reviewBriefPath } : {}),
+      ...(curationVerdict !== undefined ? { curation_verdict: curationVerdict, curation_verdict_path: curationVerdictPath } : {})
     },
     metrics: {
       attempts: attempts.length,

@@ -315,14 +315,15 @@ function classifyRuntimeFailureCode(input: {
         ]),
         evidence
       });
+    case "harness_execution_failed":
     case "harness_no_final_response":
       return classifyResult({
         class: "harness_unavailable",
-        summary: input.message || "Agent harness completed without a usable final response.",
+        summary: input.message || "Agent harness failed without a usable final response.",
         retryable: true,
         recommended_action: "run_diagnostic",
         gather_plan: gatherPlan([
-          gather("diagnostic_probe", "Inspect the harness no-op failure and determine whether a retry can produce required artifacts.", 1),
+          gather("diagnostic_probe", "Inspect the harness exit and diagnostics to determine whether a retry can proceed.", 1),
           gather("local_context", "Collect the node contract and current execution logs.", 2)
         ]),
         evidence
