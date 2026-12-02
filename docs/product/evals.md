@@ -294,6 +294,8 @@ Completion-contract evals should prefer trajectory checks for runtime discipline
 
 Managed-pattern scenarios may assert `af spawn --purpose ... --wait` only when runtime orchestration authority is present and the helper artifact appears before the parent completion packet becomes ready. Supervisor recovery scenarios may assert fixed read-only helper roles such as `af spawn --role evidence_mapper ... --wait` only inside supervisor/managed recovery traces, never as ordinary worker behavior.
 
+The intervention count uses distinct recorded interventions. Recovery cycles count scheduled retries. A later gate rerun within the same recovery counts toward that original cycle.
+
 Supervisor criteria can require or forbid recovery evidence:
 
 - `classifications`, `gatherers`, and `apply_actions` assert observed supervisor decisions.

@@ -1049,7 +1049,7 @@ function buildDeepWorkOutcomeRetryHarness(state: { runItemsCalls: number; reject
 }
 
 describe("runtime pattern_work_list", () => {
-  it("freezes planner output, verifies item results, and publishes stable work_items", async () => {
+  it.each([false, true])("publishes verified work_items with an optional author-defined report (publisher: %s)", async (hasPublisher) => {
     const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-work-list-runtime-"));
     const repoDir = join(tempRoot, "repo");
     const runRoot = join(tempRoot, "run");
@@ -1084,6 +1084,9 @@ describe("runtime pattern_work_list", () => {
               acceptance_criteria: ["The work_items artifact lists completed items."],
               constraints: []
             },
+            ...(hasPublisher ? { artifacts: {
+              summary: { from: "output_dir" as const, path: "summary.md", description: "Operator summary." }
+            } } : {}),
             work_list: {
               planning_goal: "Discover the ordered runtime-test items.",
               item_guidance: {
@@ -1110,6 +1113,12 @@ describe("runtime pattern_work_list", () => {
     const attempts = await readRunExecutionAttempts(runRoot);
     const publishAttempt = attempts.find((attempt) => attempt.authored_id === "deliver");
     expect(publishAttempt?.artifacts.work_items).toBeDefined();
+    if (hasPublisher) {
+      await expect(readFile(publishAttempt!.artifacts.summary, "utf8")).resolves.toContain("Completed one frozen work-list item.");
+      const finalizer = attempts.find(attempt => attempt.authored_id === "deliver__managed__pattern_work_list__finalize");
+      expect(finalizer?.artifacts.work_items).toBeDefined();
+      await expect(readFile(publishAttempt!.artifacts.work_items)).resolves.toEqual(await readFile(finalizer!.artifacts.work_items));
+    }
     const workItems = JSON.parse(await readFile(publishAttempt!.artifacts.work_items, "utf8")) as {
       status: string;
       item_count: number;

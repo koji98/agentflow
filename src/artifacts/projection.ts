@@ -1,4 +1,4 @@
-import { basename, relative, resolve } from "node:path";
+import { basename, relative, resolve, sep } from "node:path";
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 
@@ -407,18 +407,6 @@ function formatDuration(durationMs: unknown): string {
   return typeof durationMs === "number" ? `${durationMs}ms` : "unknown duration";
 }
 
-function formatPayloadList(value: unknown, fallback: string): string {
-  if (!Array.isArray(value)) {
-    return fallback;
-  }
-
-  const items = value
-    .map((item) => typeof item === "string" ? item : undefined)
-    .filter((item): item is string => item !== undefined && item.trim().length > 0);
-
-  return items.length > 0 ? items.join(", ") : fallback;
-}
-
 function buildEventSummary(
   event: RuntimeEventEnvelope,
   graph: CompiledGraph
@@ -439,6 +427,10 @@ function buildEventSummary(
   const nodeLabel = node ? buildNodeLabel(node) : repeatScope?.authored_id;
   const authored_id = node?.authored_id ?? repeatScope?.authored_id;
 
+  const nodeIdentity = {
+    ...(authored_id ? { authored_id } : {}),
+    ...(nodeLabel ? { node_label: nodeLabel } : {})
+  };
   switch (event.type) {
     case "graph.compiled":
       return {
@@ -454,143 +446,121 @@ function buildEventSummary(
       };
     case "node.ready":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: "Dependencies satisfied."
       };
     case "repeat.iteration.started":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Iteration ${event.iteration_index ?? "?"} of ${payload.max_attempts ?? "?"} started.`
       };
     case "node.started":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `${String(payload.kind ?? "node")} started in repo ${String(payload.repo_alias ?? "unknown")}.`
       };
     case "managed.progress":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Managed ${String(payload.managed_kind ?? "pattern")} ${String(payload.phase ?? "progress")}: ${String(payload.status ?? "unknown")}.`
       };
     case "supervisor.decision":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Supervisor ${String(payload.kind ?? "decision")}${payload.action ? `: ${String(payload.action)}` : ""} - ${String(payload.reason ?? "no reason recorded")}.`
       };
     case "supervisor.intervention.started":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: String(payload.summary ?? `Supervisor intervention ${String(payload.intervention_id ?? "?")} started.`)
       };
     case "supervisor.intervention.retry":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Supervisor intervention retry ${String(payload.attempt ?? "?")}/${String(payload.max_attempts ?? "?")}: ${String(payload.summary ?? "retrying recovery cycle")}.`
       };
     case "supervisor.intervention.completed":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: String(payload.summary ?? `Supervisor intervention ${String(payload.intervention_id ?? "?")} completed.`)
       };
     case "supervisor.intervention.failed":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: String(payload.summary ?? `Supervisor intervention ${String(payload.intervention_id ?? "?")} failed.`)
       };
     case "supervisor.retry_scheduled":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Supervisor scheduled retry after ${String(payload.delay_ms ?? 0)}ms.`
       };
     case "supervisor.gate_rerun_scheduled":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Supervisor scheduled rerun of symptom gate ${String(payload.symptom_compiled_id ?? "unknown")}.`
       };
     case "supervisor.paused":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: String(payload.summary ?? payload.reason ?? "Supervisor paused for human input.")
       };
     case "check.evaluated":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: payload.passed === true
           ? String(payload.summary ?? "Check passed.")
           : String(payload.summary ?? "Check failed.")
       };
     case "verification.recorded":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: payload.passed === true
           ? String(payload.summary ?? "Soft verification passed.")
           : String(payload.summary ?? "Soft verification failed.")
       };
     case "verification.started":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Verification started (${String(payload.check_kind ?? payload.verifier_kind ?? "verification")}).`
       };
     case "verification.retry":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Verification retry${payload.attempt !== undefined ? ` ${String(payload.attempt)}` : ""}: ${String(payload.summary ?? payload.check_kind ?? payload.verifier_kind ?? "verification")}.`
       };
     case "verification.completed":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: payload.passed === false
           ? String(payload.summary ?? "Verification failed.")
           : String(payload.summary ?? "Verification completed.")
       };
     case "outcome.verified":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: payload.passed === true
           ? `Outcome verifier passed (${String(payload.findings_count ?? 0)} findings).`
           : `Outcome verifier rejected (${String(payload.blockers_count ?? 0)} blockers, ${String(payload.findings_count ?? 0)} findings).`
       };
     case "node.completed":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `${String(payload.outcome ?? "completed")} in ${formatDuration(payload.duration_ms)}.`
       };
     case "node.blocked":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Blocked by ${String(payload.upstream_compiled_id ?? "upstream failure")}.`
       };
     case "node.skipped":
     case "node.canceled":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: String(payload.reason ?? event.type)
       };
     case "repeat.iteration.completed":
       return {
-        ...(authored_id ? { authored_id } : {}),
-        ...(nodeLabel ? { node_label: nodeLabel } : {}),
+        ...nodeIdentity,
         summary: `Iteration ${payload.iteration_index ?? event.iteration_index ?? "?"} ${String(payload.outcome ?? "completed")}.`
       };
     case "sequence.cleanup.started":
@@ -671,109 +641,52 @@ function buildRunDiagnostic(
       ? event.payload as Record<string, unknown>
       : {};
 
+  let severity: ProjectedRunDiagnostic["severity"];
   switch (event.type) {
     case "run.preflight_failed":
-      return {
-        seq: event.seq,
-        ts: event.ts,
-        severity: "error",
-        event_type: event.type,
-        summary: event.summary
-      };
-    case "run.canceled":
-      return {
-        seq: event.seq,
-        ts: event.ts,
-        severity: "warning",
-        event_type: event.type,
-        summary: event.summary
-      };
+    case "supervisor.paused":
+      severity = "error";
+      break;
     case "run.completed":
-      return payload.outcome === "failed"
-        ? {
-            seq: event.seq,
-            ts: event.ts,
-            severity: "error",
-            event_type: event.type,
-            summary: event.summary
-          }
-        : undefined;
     case "node.completed":
-      return payload.outcome === "failed"
-        ? {
-            seq: event.seq,
-            ts: event.ts,
-            severity: "error",
-            event_type: event.type,
-            summary: event.summary,
-            ...(event.compiled_id ? { compiled_id: event.compiled_id } : {}),
-            ...(event.authored_id ? { authored_id: event.authored_id } : {}),
-            ...(event.execution_id ? { execution_id: event.execution_id } : {}),
-            ...(event.node_label ? { node_label: event.node_label } : {})
-          }
-        : undefined;
+      if (payload.outcome !== "failed") return undefined;
+      severity = "error";
+      break;
+    case "managed.progress":
+      if (payload.status === "healthy_progress") return undefined;
+      severity = "warning";
+      break;
+    case "run.canceled":
     case "node.blocked":
     case "node.canceled":
     case "supervisor.intervention.retry":
     case "supervisor.intervention.failed":
-    case "managed.progress":
-      if (event.type === "managed.progress" && payload.status === "healthy_progress") {
-        return undefined;
-      }
-      return {
-        seq: event.seq,
-        ts: event.ts,
-        severity: "warning",
-        event_type: event.type,
-        summary: event.summary,
-        ...(event.compiled_id ? { compiled_id: event.compiled_id } : {}),
-        ...(event.authored_id ? { authored_id: event.authored_id } : {}),
-        ...(event.execution_id ? { execution_id: event.execution_id } : {}),
-        ...(event.node_label ? { node_label: event.node_label } : {})
-      };
-    case "supervisor.paused":
-      return {
-        seq: event.seq,
-        ts: event.ts,
-        severity: "error",
-        event_type: event.type,
-        summary: event.summary,
-        ...(event.compiled_id ? { compiled_id: event.compiled_id } : {}),
-        ...(event.authored_id ? { authored_id: event.authored_id } : {}),
-        ...(event.execution_id ? { execution_id: event.execution_id } : {}),
-        ...(event.node_label ? { node_label: event.node_label } : {})
-      };
+      severity = "warning";
+      break;
     case "check.evaluated":
-      return payload.passed === false
-        ? {
-            seq: event.seq,
-            ts: event.ts,
-            severity: "warning",
-            event_type: event.type,
-            summary: event.summary,
-            ...(event.compiled_id ? { compiled_id: event.compiled_id } : {}),
-            ...(event.authored_id ? { authored_id: event.authored_id } : {}),
-            ...(event.execution_id ? { execution_id: event.execution_id } : {}),
-            ...(event.node_label ? { node_label: event.node_label } : {})
-          }
-        : undefined;
     case "verification.recorded":
-      return payload.passed === false
-        ? {
-            seq: event.seq,
-            ts: event.ts,
-            severity: "warning",
-            event_type: event.type,
-            summary: event.summary,
-            ...(event.compiled_id ? { compiled_id: event.compiled_id } : {}),
-            ...(event.authored_id ? { authored_id: event.authored_id } : {}),
-            ...(event.execution_id ? { execution_id: event.execution_id } : {}),
-            ...(event.node_label ? { node_label: event.node_label } : {})
-          }
-        : undefined;
+      if (payload.passed !== false) return undefined;
+      severity = "warning";
+      break;
     default:
       return undefined;
   }
+
+  const diagnostic = {
+    seq: event.seq,
+    ts: event.ts,
+    severity,
+    event_type: event.type,
+    summary: event.summary
+  };
+  if (event.type.startsWith("run.")) return diagnostic;
+  return {
+    ...diagnostic,
+    ...(event.compiled_id ? { compiled_id: event.compiled_id } : {}),
+    ...(event.authored_id ? { authored_id: event.authored_id } : {}),
+    ...(event.execution_id ? { execution_id: event.execution_id } : {}),
+    ...(event.node_label ? { node_label: event.node_label } : {})
+  };
 }
 
 function buildRunDiagnostics(context: RunProjectionContext): ProjectedRunDiagnostic[] {
@@ -872,7 +785,9 @@ function classifyArtifactKind(relativePath: string): ProjectedArtifactItem["kind
 
 async function indexExecutionArtifacts(execution: RuntimeNodeAttempt): Promise<ProjectedArtifactItem[]> {
   const filePaths = await readExecutionFiles(execution.execution_dir);
-  const artifactPaths = filePaths.filter((filePath) => basename(filePath) !== "execution.json");
+  const artifactPaths = filePaths.filter((filePath) =>
+    basename(filePath) !== "execution.json" || relative(execution.execution_dir, filePath).startsWith(`artifacts${sep}`)
+  );
   const artifacts = await Promise.all(
     artifactPaths.map(async (filePath) => {
       const relativePath = relative(execution.execution_dir, filePath).split("\\").join("/");

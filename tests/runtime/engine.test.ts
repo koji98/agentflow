@@ -567,6 +567,43 @@ describe("runtime engine", () => {
         ]);
         await rm(tempRoot, { recursive: true, force: true });
     });
+    it.each([true, false])("restarts a repeat after a body failure and honors its iteration budget (recovers: %s)", async (recovers) => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-repeat-body-failure-"));
+        const repo = join(root, "repo");
+        await mkdir(repo);
+        await initGitRepo(repo);
+        const graph = compileGraph({
+            version: "1", graph_id: "retry-body", repos: { main: { path: "." } },
+            profiles: { default: { harness: "codex-cli" } },
+            defaults: { workspace_backend: "inplace" },
+            graph: { type: "sequence", id: "root", steps: [
+                { type: "exec", id: "setup", command: "node" },
+                { type: "repeat", id: "repeat_work", max_attempts: 2,
+                    body: { type: "sequence", id: "body", steps: [
+                        { type: "exec", id: "prepare", command: "node" },
+                        { type: "check", id: "gate", check_kind: "deterministic", command: "node", args: ["--version"] }
+                    ] }, until: { node: "gate" } },
+                { type: "exec", id: "deliver", command: "node" }
+            ] }
+        });
+        try {
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), repo_sources: { main: repo }, compiled_graph: graph,
+                executors: { exec: async ({ node, attempt }) => {
+                    const fail = node.authored_id === "prepare" && (attempt.iteration_index === 1 || !recovers);
+                    const outcome = fail ? "failed" : "passed";
+                    return { status: outcome, outcome, result: { exit_code: fail ? 1 : 0 } };
+                } }
+            });
+            expect(run.outcome).toBe(recovers ? "passed" : "failed");
+            expect(run.attempts.filter(item => item.authored_id === "prepare").map(item => item.iteration_index)).toEqual([1, 2]);
+            expect(run.attempts.filter(item => item.authored_id === "gate").length).toBe(recovers ? 1 : 0);
+            expect(run.attempts.some(item => item.authored_id === "deliver")).toBe(recovers);
+            expect(run.events.filter(event => event.type === "repeat.iteration.completed")).toHaveLength(2);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
     it("executes sequence, parallel, repeat, and context handoff over a compiled graph", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-engine-"));
         const repoDir = join(tempRoot, "repo");
@@ -1138,6 +1175,59 @@ describe("runtime engine", () => {
             error: expect.stringContaining("definitely-missing-command")
         }));
         await rm(tempRoot, { recursive: true, force: true });
+    });
+    it("keeps a passing graph inspectable when its delivery package cannot be written", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-delivery-write-failure-"));
+        const runRoot = join(root, "run");
+        const repo = join(root, "repo");
+        await mkdir(repo);
+        await initGitRepo(repo);
+        await mkdir(runRoot);
+        await writeFile(join(runRoot, "delivery"), "existing file");
+        const graph = compileGraph({
+            version: "1", graph_id: "delivery-write-failure", repos: { main: { path: "." } },
+            profiles: { default: { harness: "codex-cli" } },
+            graph: { type: "sequence", id: "root", steps: [{ type: "exec", id: "check", command: process.execPath, args: ["--version"] }] }
+        });
+        try {
+            const options = { run_root: runRoot, repo_sources: { main: repo }, compiled_graph: graph };
+            const run = await runCompiledGraph(options);
+            expect(run.outcome).toBe("passed");
+            expect(run.state).toMatchObject({ status: "passed", delivery_status: "failed", review_ready: false });
+            expect(run.events).toContainEqual(expect.objectContaining({ type: "delivery.curation.failed" }));
+            await expect(runCompiledGraph(options)).rejects.toThrow("already contains a run");
+            await expect(readRunState(runRoot)).resolves.toEqual(run.state);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+    it("retains the partial workspace report and failure evidence when a command exits early", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-partial-report-"));
+        const repo = join(root, "repo");
+        await mkdir(repo);
+        await initGitRepo(repo);
+        const graph = compileGraph({
+            version: "1", graph_id: "partial-report", repos: { main: { path: "." } },
+            profiles: { default: { harness: "codex-cli" } },
+            graph: { type: "sequence", id: "root", steps: [{
+                type: "exec", id: "run_analysis", command: process.execPath,
+                args: ["-e", "require('node:fs').writeFileSync('partial.txt', '2 checks completed'); process.exit(3)"],
+                artifacts: {
+                    partial: { from: "workspace", path: "partial.txt", description: "Results collected before failure." },
+                    final: { from: "workspace", path: "final.txt", description: "Complete results." }
+                }
+            }] }
+        });
+        try {
+            const run = await runCompiledGraph({ run_root: join(root, "run"), repo_sources: { main: repo }, compiled_graph: graph });
+            expect(run.outcome).toBe("failed");
+            const attempt = run.attempts.find(item => item.authored_id === "run_analysis")!;
+            expect(attempt.artifacts.final).toBeUndefined();
+            expect(attempt.artifacts.partial).toBe(join(resolveExecutionArtifactsDirectory(attempt.execution_dir), "partial.txt"));
+            await expect(readFile(attempt.artifacts.partial, "utf8")).resolves.toBe("2 checks completed");
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
     });
     it("creates artifacts only when workspace outputs are materialized", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-engine-workspace-output-"));

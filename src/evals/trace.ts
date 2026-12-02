@@ -404,9 +404,8 @@ export async function buildEvalTracePacket(options: {
   const resumeDecisions: EvalTracePacket["supervisor"]["resume_decisions"] = [];
   const interventionDecisions: EvalTracePacket["supervisor"]["intervention_decisions"] = [];
   const recoveryLearning = summarizeRecoveryLearning(interventions);
-  const interventionEvents = eventRecords.filter((event) =>
-    typeof event.type === "string" && (event.type.includes("intervention") || event.type.includes("supervisor"))
-  );
+  const interventionCount = new Set(interventions.map((record) => record.intervention_id)).size;
+  const recoveryCount = events.filter((event) => event.type === "supervisor.retry_scheduled").length;
 
   collectStringField(eventRecords, "classification", classifications);
   collectStringField(eventRecords, "failure_class", classifications);
@@ -612,10 +611,8 @@ export async function buildEvalTracePacket(options: {
       resume_decisions: resumeDecisions,
       intervention_decisions: interventionDecisions,
       recovery_learning: recoveryLearning,
-      intervention_count: interventionEvents.length,
-      recovery_count: interventionEvents.filter((event) =>
-        typeof event.type === "string" && event.type.includes("intervention")
-      ).length
+      intervention_count: interventionCount,
+      recovery_count: recoveryCount
     },
     prompt_diagnostics: promptDiagnostics,
     delivery: {
@@ -629,7 +626,7 @@ export async function buildEvalTracePacket(options: {
       attempts: attempts.length,
       events: events.length,
       artifacts: artifacts.length,
-      recovery_cycles: interventionEvents.length,
+      recovery_cycles: recoveryCount,
       simulation_events: simulationEvents.length,
       trajectory_events: trajectory.length,
       prompt_diagnostics_count: promptDiagnostics.count,

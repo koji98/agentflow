@@ -32,6 +32,25 @@ describe("run owner records", () => {
     }
   });
 
+  it("rejects mutation of another run root or use of a released lock", async () => {
+    const root = await mkdtemp(join(tmpdir(), "agentflow-owner-"));
+    try {
+      const lock = await RunWriteLock.tryAcquire(root);
+      expect(lock).toBeDefined();
+      try {
+        expect(() => lock!.assertHeldFor(root)).not.toThrow();
+        expect(() => lock!.assertHeldFor(join(root, "another-run"))).toThrow("A write lock is required");
+      } finally {
+        lock![Symbol.dispose]();
+      }
+      expect(() => lock!.assertHeldFor(root)).toThrow("A write lock is required");
+      using reacquired = await RunWriteLock.tryAcquire(root);
+      expect(reacquired).toBeDefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("reports invalid owner records as indeterminate", async () => {
     await expect(isRecordedRunOwnerActive({})).resolves.toBeUndefined();
     await expect(isRecordedRunOwnerActive({ owner_pid: -1 })).resolves.toBeUndefined();

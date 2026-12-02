@@ -1,8 +1,7 @@
 import type {
   AuthoredGraphDocument,
   AuthoredGraphNode,
-  ContainerGraphNode,
-  ExecutableGraphNode
+  ContainerGraphNode
 } from "./authored.js";
 import type {
   CompiledAgentNode,
@@ -103,10 +102,6 @@ const promptSurfaceLeakPatterns: Array<{ label: string; pattern: RegExp }> = [
   { label: "use this node to", pattern: /\buse this node to\b/iu },
   { label: "this prompt will", pattern: /\bthis prompt will\b/iu }
 ];
-
-function isExecutableNode(node: AuthoredGraphNode): node is ExecutableGraphNode {
-  return node.type === "agent" || node.type === "exec" || node.type === "check" || node.type === "checkpoint";
-}
 
 function visitAuthoredNodes(
   node: AuthoredGraphNode,

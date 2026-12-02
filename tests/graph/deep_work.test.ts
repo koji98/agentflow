@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 
 import { describe, expect, it } from "vitest";
 import { compileAuthoredGraph } from "../../src/graph/compile.js";
+import { buildManagedExpansionSummaries } from "../../src/graph/managed_expansion.js";
 import { normalizeAuthoredGraphDocument } from "../../src/graph/normalize.js";
 import { resolveLaunchConfig } from "../../src/graph/profiles.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
@@ -342,6 +343,16 @@ describe("pattern deep work", () => {
         expect(handoffNode).toEqual(expect.objectContaining({
             deps: ["root__implement_checkout__managed__pattern_deep_work__workflow__implement_checkout"]
         }));
+
+        const [expansion] = buildManagedExpansionSummaries(compiledGraph, normalized.lowered_managed_nodes);
+        const gateId = "implement_checkout__managed__pattern_deep_work__completion_gate";
+        expect(expansion.internal_hard_gates).toEqual([gateId]);
+        expect(expansion.repeat_loops).toEqual([{
+            authored_id: "implement_checkout__managed__pattern_deep_work__work_loop",
+            until: gateId,
+            max_attempts: 3
+        }]);
+        expect(Object.keys(expansion.published_artifacts).sort()).toEqual(["packet", "validation_log"]);
     });
 
     it("blocks a required criterion below threshold even when the evaluator marked it passed", async () => {
