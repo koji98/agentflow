@@ -54,6 +54,41 @@ function compileGraph(document: AuthoredGraphDocument) {
     expect(compilation.compiled_graph).toBeDefined();
     return compilation.compiled_graph!;
 }
+function deepWorkFixture(repo: string, maxCycles: number) {
+    const graph = compileGraph({
+        version: "1", graph_id: "criterion-regression", repos: { main: { path: "." } },
+        defaults: { workspace_backend: "inplace" },
+        profiles: { default: { harness: "codex-cli" }, supervisor: { harness: "codex-cli" } },
+        supervision: { profile: "supervisor", max_total_interventions: 0 },
+        graph: { type: "sequence", id: "root", steps: [{
+            type: "pattern_deep_work", id: "edit", intent: {
+                goal: "Deliver a checked revision.", acceptance_criteria: ["Both checks pass."]
+            },
+            completion: { max_cycles: maxCycles, pass_threshold: 1, criteria: [
+                { id: "compatibility", kind: "command", command: "grep -q '^[13]$' revision", weight: 0.4, required: true },
+                { id: "completeness", kind: "rubric", target: "workspace", rubric: "Check the revised deliverable.", weight: 0.6, required: true }
+            ] }
+        }] }
+    });
+    let cycle = 0;
+    const harness = createHarness("codex-cli", async invocation => {
+        if (invocation.promptKind === "ai_check") {
+            const passed = cycle >= 2;
+            return { status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({
+                passed, score: passed ? 1 : 0, summary: passed ? "Revision complete." : "The handoff is incomplete.",
+                issues: passed ? [] : ["Complete the handoff."]
+            }) } };
+        }
+        if (invocation.artifacts.plan) await writeFile(join(invocation.outputDir, "plan.md"), "Check compatibility and completeness.");
+        if (invocation.artifacts.work_notes) {
+            cycle += 1;
+            await writeFile(join(repo, "revision"), String(cycle));
+            await writeFile(join(invocation.outputDir, "work-notes.md"), `Validated revision ${cycle}. See revision.`);
+        }
+        return { status: "passed", exitCode: 0, transcript: { last_message: "Recorded revision evidence." } };
+    });
+    return { compiled_graph: graph, harnesses: { "codex-cli": harness } };
+}
 async function waitFor(predicate: () => Promise<boolean>, options: {
     timeout_ms?: number;
     interval_ms?: number;
@@ -566,6 +601,56 @@ describe("runtime engine", () => {
             })
         ]);
         await rm(tempRoot, { recursive: true, force: true });
+    });
+    it("records required criterion regressions between deep-work cycles before accepting the repaired result", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-deep-work-regression-"));
+        const repo = join(root, "repo");
+        await mkdir(repo);
+        await initGitRepo(repo);
+        try {
+            const run = await runCompiledGraph({ run_root: join(root, "run"), repo_sources: { main: repo }, ...deepWorkFixture(repo, 3) });
+            const gates = run.attempts.filter(attempt => attempt.authored_id.endsWith("__completion_gate"));
+            expect(gates.map(attempt => attempt.outcome)).toEqual(["failed", "failed", "passed"]);
+            const packets = await Promise.all(gates.map(async attempt => JSON.parse(await readFile(join(attempt.execution_dir, "runtime", "completion-packet.json"), "utf8"))));
+            expect(packets[1].managed.regressions).toContainEqual({ criterion: "compatibility", from: "passed", to: "failed", cycle: 2 });
+            expect(packets[1].managed.blocking_criteria).toContain("compatibility");
+            expect(packets[1].managed.material_delta).toContainEqual(expect.stringContaining("Criterion completeness changed"));
+            expect(packets[2].managed).toMatchObject({ ready_for_publish: true, blocking_criteria: [] });
+            expect(run.outcome).toBe("passed");
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+    it.each(["missing_artifact", "unreadable_artifact"])("blocks deep-work publication when the scorer leaves a %s", async (failureKind) => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-deep-work-scorer-"));
+        const repo = join(root, "repo");
+        await mkdir(repo);
+        await initGitRepo(repo);
+        try {
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), repo_sources: { main: repo }, ...deepWorkFixture(repo, 1),
+                executors: { check: async ({ node, execution_dir }) => {
+                    if (!node.authored_id.endsWith("__completion_gate")) {
+                        return { status: "passed", outcome: "passed", result: { passed: true } };
+                    }
+                    if (failureKind === "unreadable_artifact") {
+                        await writeFile(join(resolveExecutionArtifactsDirectory(execution_dir), "scorecard.json"), '{"criteria":');
+                    }
+                    return { status: "failed", outcome: "failed", result: { exit_code: 1 }, stderr: "Scorer terminated." };
+                } }
+            });
+            expect(run.outcome).toBe("failed");
+            const gate = run.attempts.find(attempt => attempt.authored_id.endsWith("__completion_gate"))!;
+            const packet = JSON.parse(await readFile(join(gate.execution_dir, "runtime", "completion-packet.json"), "utf8"));
+            expect(packet.managed).toMatchObject({
+                ready_for_publish: false,
+                blocking_criteria: ["completion_scorecard_missing", "managed_contract_failure"],
+                contract_findings: [{ artifact_name: "completion_scorecard", failure_kind: failureKind, retry_boundary: "verification" }]
+            });
+            expect(JSON.parse(await readFile(packet.managed.contract_failure_path, "utf8")).findings).toEqual(packet.managed.contract_findings);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
     });
     it.each([true, false])("restarts a repeat after a body failure and honors its iteration budget (recovers: %s)", async (recovers) => {
         const root = await mkdtemp(join(tmpdir(), "agentflow-repeat-body-failure-"));

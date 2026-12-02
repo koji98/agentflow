@@ -127,6 +127,59 @@ function buildHarness(): HarnessAdapter {
     };
 }
 describe("managed supervision monitoring", () => {
+    it("persists progress emitted by a custom executor against the running managed attempt", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-managed-progress-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = compileGraph({
+                version: "1", graph_id: "progress",
+                intent: { goal: "Record progress while work runs.", acceptance_criteria: ["Updates identify the plan attempt."] },
+                repos: { main: { path: "." } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" },
+                profiles: {
+                    default: { harness: "codex-cli", sandbox: "workspace-write" },
+                    supervisor: { harness: "codex-cli", sandbox: "read-only" }
+                },
+                supervision: { profile: "supervisor", max_total_interventions: 0 },
+                graph: { type: "sequence", id: "root", steps: [{
+                    type: "pattern_deep_work", id: "work", runtime: { repo: "main" },
+                    completion: { max_cycles: 1, pass_threshold: 1, criteria: [
+                        { id: "smoke", kind: "command", command: "node --version", required: true, weight: 1 }
+                    ] }
+                }] }
+            });
+            const controller = new AbortController();
+            const details = {
+                phase: "review", status: "reviewing", summary: "Checking acceptance evidence.",
+                item_id: "first", criterion_id: "smoke", attempt: 0, max_attempts: 2
+            };
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                signal: controller.signal, harnesses: { "codex-cli": buildHarness() },
+                executors: { agent: async ({ emit_managed_progress }) => {
+                    await emit_managed_progress!({ status: "opening" });
+                    await emit_managed_progress!(details);
+                    controller.abort();
+                    return { status: "canceled", result: {}, stdout: "", stderr: "" };
+                } }
+            });
+            expect(run.outcome).toBe("canceled");
+            const attempt = run.attempts.find((item) => item.kind === "agent")!;
+            const updates = run.events.filter((event) => event.type === "managed.progress" && event.execution_id === attempt.execution_id);
+            const opening = updates.find((event) => (event.payload as { status: string }).status === "opening");
+            expect(opening?.payload).toEqual({
+                status: "opening", managed_kind: "pattern_deep_work", managed_authored_id: "work", phase: expect.stringMatching(/plan/)
+            });
+            expect(updates).toContainEqual(expect.objectContaining({
+                compiled_id: attempt.compiled_id, execution_id: attempt.execution_id,
+                payload: { managed_kind: "pattern_deep_work", managed_authored_id: "work", ...details }
+            }));
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
     it("escalates repeated no-delta deep-work stalls before exhausting all cycles", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-managed-stall-"));
         const repoDir = join(tempRoot, "repo");
