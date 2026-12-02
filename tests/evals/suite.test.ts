@@ -520,7 +520,18 @@ describe("eval suite v1 loading", () => {
             "evals/agentflow-validation"
         ]) {
             const loaded = await loadEvalSuite(process.cwd(), suitePath);
-            expect(loaded.diagnostics).toEqual([]);
+            // These disposable fixtures are created by the eval setup commands.
+            // Require every checked-in graph, rubric, grader, and scenario even in a fresh checkout.
+            const generated = join(process.cwd(), "eval-repos", loaded.suite!.suite_id);
+            const expectedMissing = new Map(loaded.scenarios.map((scenario) => [
+                `scenario:${scenario.id}.environment.repo`,
+                `Environment repo path does not exist: ${join(generated, scenario.id)}`
+            ]));
+            if (loaded.suite!.suite_id === "agentflow-capability-workflows") {
+                expectedMissing.set("scenario:08-tool-guided-discovery.environment.tools",
+                    `Environment tools path does not exist: ${join(generated, "tools")}`);
+            }
+            expect(loaded.diagnostics.filter((issue) => expectedMissing.get(issue.path) !== issue.message)).toEqual([]);
             for (const scenario of loaded.scenarios) {
                 expect(scenario.measurement, `${suitePath}:${scenario.id}`).toEqual(expect.objectContaining({
                     claim: expect.any(String),
