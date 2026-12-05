@@ -196,22 +196,27 @@ export class DeliveryCuratorResponseError extends Error {
   }
 }
 
+const markdownLink = /\[([^\]]+)\]\(([^)]+)\)/gu;
+
 function markdownLinks(markdown: string): Array<{ label: string; target: string }> {
   const links: Array<{ label: string; target: string }> = [];
-  const pattern = /\[([^\]]+)\]\(([^)]+)\)/gu;
-  for (const match of markdown.matchAll(pattern)) {
+  for (const match of markdown.matchAll(markdownLink)) {
     links.push({ label: match[1] ?? "", target: match[2] ?? "" });
   }
   return links;
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
 function hasHeading(markdown: string, heading: string): boolean {
-  const escaped = heading.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const escaped = escapeRegex(heading);
   return new RegExp(`^#{1,3}\\s+${escaped}\\s*$`, "imu").test(markdown);
 }
 
 function sectionBody(markdown: string, heading: string): string {
-  const escaped = heading.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const escaped = escapeRegex(heading);
   const pattern = new RegExp(`^##\\s+${escaped}\\s*$([\\s\\S]*?)(?=^##\\s+|(?![\\s\\S]))`, "imu");
   return pattern.exec(markdown)?.[1] ?? "";
 }
@@ -265,7 +270,16 @@ function commandLooksTargeted(command: string): boolean {
 }
 
 function sectionIncludes(section: string, value: string): boolean {
-  return section.toLocaleLowerCase().includes(value.toLocaleLowerCase());
+  return new RegExp(`(?:^|[^\\w.-])${escapeRegex(value)}(?![\\w-]|\\.\\w)`, "iu").test(section);
+}
+
+// Only an explicit status contradicts the ledger. A risk or an evidence link
+// can name the same node legitimately.
+function statesNodeFailure(section: string, node: string): boolean {
+  const claim = new RegExp("^" + escapeRegex(node) +
+    "(?:\\s*:\\s*|\\s+(?:is|remains)\\s+(?:still\\s+)?)(?:failed|failing|blocked)(?=[.!:]|$)", "iu");
+  return section.split(/\r?\n/u).some(line => claim.test(line
+    .replace(/[`*]/gu, "").trim().replace(/^(?:[-+]\s+)?(?:active failure\s*[:·–-]\s*)?/iu, "")));
 }
 
 function missingReviewLinks(brief: string, source: DeliverySourcePacket) {
@@ -407,8 +421,8 @@ function validateEvidenceClaims(options: {
     }
   }
 
-  const activeSection = sectionBody(options.reviewBrief, "Active Failures And Risks");
-  const recoveredSection = sectionBody(options.reviewBrief, "Recovered Issues");
+  const activeSection = sectionBody(options.reviewBrief, "Active Failures And Risks").replace(markdownLink, "$1");
+  const recoveredSection = sectionBody(options.reviewBrief, "Recovered Issues").replace(markdownLink, "$1");
   const changedSection = sectionBody(options.reviewBrief, "Changed Files");
   const validationSection = sectionBody(options.reviewBrief, "Validation Evidence");
   const knownChangedFiles = new Set(
@@ -538,13 +552,7 @@ function validateEvidenceClaims(options: {
         evidence: failure.summary
       });
     }
-    const activeMentions = activeSection
-      .split(/\r?\n/u)
-      .filter((line) => sectionIncludes(line, failure.node));
-    const marksRecoveredAsActive = activeMentions.some((line) =>
-      !/\b(?:no|none|recover|repaired|resolved|historical)\b/iu.test(line)
-    );
-    if (marksRecoveredAsActive) {
+    if (!options.source.failures.active.some(active => active.node === failure.node) && statesNodeFailure(activeSection, failure.node)) {
       options.findings.push({
         severity: "blocker",
         kind: "recovered_issue_marked_active",

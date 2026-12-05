@@ -60,6 +60,7 @@ function validReviewBrief(overrides: {
     changedFiles?: string;
     validationEvidence?: string;
     recoveredIssues?: string;
+    activeFailuresAndRisks?: string;
 } = {}): string {
     return [
         "# Review Brief",
@@ -78,7 +79,7 @@ function validReviewBrief(overrides: {
         "## Validation Evidence",
         overrides.validationEvidence ?? "- `npm test` fail - test suite failed.",
         "## Active Failures And Risks",
-        "- No active failures remain.",
+        overrides.activeFailuresAndRisks ?? "- No active failures remain.",
         "## Recovered Issues",
         overrides.recoveredIssues ?? "- No recovered issues were recorded.",
         "## Historical Attempts",
@@ -373,6 +374,36 @@ describe("delivery curation prompt", () => {
         expect(verdict.findings).not.toEqual(expect.arrayContaining([
             expect.objectContaining({ kind: "recovered_issue_marked_active" })
         ]));
+    });
+
+    it("distinguishes evidence links in the risk section from claims about a recovered node", async () => {
+        const paths = await deliveryPaths();
+        const source = sourcePacket();
+        source.failures.recovered.push({ node: "deliver", execution_id: "exec-1", status: "failed", summary: "Missing results." });
+        await writeFile(join(paths.deliveryDir, "evidence", "deliver.md"), "Recovered run.");
+        const verify = (activeFailuresAndRisks: string) => verifyCuratedDelivery({
+            source, review_brief_markdown: validReviewBrief({
+                activeFailuresAndRisks, recoveredIssues: "- `deliver` recovered after a retry.", validationEvidence: "- See ledger."
+            }),
+            run_learnings_markdown: validRunLearnings(), review_brief_path: paths.reviewPath,
+            run_learnings_path: paths.learningsPath, delivery_dir: paths.deliveryDir
+        });
+        expect((await verify("- Large batches may take longer. [Handoff](evidence/deliver.md)")).passed).toBe(true);
+        expect((await verify("- Large batches may take longer in `deliver`.")).passed).toBe(true);
+        expect((await verify("- The deliverable needs independent load testing.")).passed).toBe(true);
+        expect((await verify("- `deliver` remains blocked if a future request exceeds capacity.")).passed).toBe(true);
+        for (const claim of [
+            "- `deliver` is still failing.",
+            "- `deliver`: failed.",
+            "- **Active failure:** `deliver` remains blocked. [See evidence](evidence/deliver.md)",
+            "- `deliver` remains blocked: the build failed."
+        ]) {
+            expect((await verify(claim)).findings).toContainEqual(expect.objectContaining({ kind: "recovered_issue_marked_active" }));
+        }
+        source.failures.active.push({ node: "deploy", execution_id: "exec-2", status: "failed", summary: "Deploy failed." });
+        await writeFile(join(paths.deliveryDir, "evidence", "deploy.md"), "Failure evidence.");
+        expect((await verify("- Review the [handoff](evidence/deploy.md) and the deployable artifact.")).findings)
+            .toContainEqual(expect.objectContaining({ kind: "missing_active_failure" }));
     });
 
     it("rejects invented changed-file references", async () => {
