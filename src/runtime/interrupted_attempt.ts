@@ -1,6 +1,11 @@
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 
-import { resolveExecutionAgentResponsePath, resolveExecutionRuntimeCompletionPacketPath } from "../artifacts/paths.js";
+import {
+  resolveExecutionAgentResponsePath, resolveExecutionArtifactsDirectory, resolveExecutionRuntimeCompletionPacketPath,
+  resolveExecutionRuntimeToolDirectory
+} from "../artifacts/paths.js";
+import type { SupervisorRecoveryEnvelope } from "../supervisor/types.js";
 import { hasUsableCapturedAgentResponse } from "./attempt_evidence.js";
 import type { RuntimeEventEnvelope } from "./events.js";
 import type { RuntimeNodeAttempt } from "./attempts.js";
@@ -18,6 +23,25 @@ function excerpt(value: string, limit = 640): string {
   return line.length > limit ? line.slice(0, limit - 1) + "…" : line;
 }
 
+async function matchesWorkerBinding(
+  runId: string, attempt: RuntimeNodeAttempt, packetDir: string | undefined, recovery?: SupervisorRecoveryEnvelope
+): Promise<boolean> {
+  if (recovery && (recovery.compiled_id !== attempt.compiled_id || recovery.authored_id !== attempt.authored_id ||
+      recovery.workspace_decision !== "preserve" || recovery.resume_decision.workspace_decision !== "preserve" ||
+      recovery.resume_point === "fresh_retry" || recovery.resume_point === "fail_contract_gap")) return false;
+
+  // A retained run can move. Read only this execution's local binding and compare its recorded origin.
+  const path = join(resolveExecutionRuntimeToolDirectory(attempt.execution_dir), "runtime.json");
+  const binding = JSON.parse(await readFile(path, "utf8"));
+  if (binding.run_id !== runId || binding.execution_id !== attempt.execution_id ||
+      binding.compiled_id !== attempt.compiled_id || binding.node_id !== attempt.authored_id ||
+      binding.repo_alias !== attempt.repo_alias ||
+      (packetDir !== undefined && binding.output_dir !== resolveExecutionArtifactsDirectory(packetDir))) return false;
+  return !recovery || (binding.supervisor_recovery_envelope?.envelope_id === recovery.envelope_id &&
+    binding.supervisor_recovery_envelope?.prior_execution_id === recovery.prior_execution_id &&
+    binding.supervisor_recovery_envelope?.workspace_decision === "preserve");
+}
+
 export async function readInterruptedAttempt(options: {
   runRoot: string;
   runId: string;
@@ -25,7 +49,7 @@ export async function readInterruptedAttempt(options: {
   capturedFiles: string[];
   events: RuntimeEventEnvelope[];
   previousVerifier?: unknown;
-  activeRecovery?: boolean;
+  recovery?: SupervisorRecoveryEnvelope;
 }): Promise<InterruptedAttempt | undefined> {
   const { attempt, capturedFiles, previousVerifier } = options;
   try {
@@ -36,13 +60,15 @@ export async function readInterruptedAttempt(options: {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
     }
     if (packet !== undefined && (packet.version !== "1" ||
-        packet.execution_dir !== attempt.execution_dir ||
+        typeof packet.execution_dir !== "string" ||
         packet.execution_id !== attempt.execution_id || packet.attempt_id !== attempt.execution_id ||
         packet.compiled_id !== attempt.compiled_id || packet.authored_id !== attempt.authored_id ||
         packet.kind !== "agent" || !completionStatuses.includes(packet.completion_status) ||
         packet.ready_for_verification !== (packet.completion_status === "ready_for_verification"))) {
       return undefined;
     }
+    if ((options.recovery || (packet && packet.execution_dir !== attempt.execution_dir)) &&
+        !await matchesWorkerBinding(options.runId, attempt, packet?.execution_dir, options.recovery)) return undefined;
     // A worker can log checks after a completion preview, or exit before creating one.
     const ledger = await readExecutionMilestones(options.runRoot, attempt.execution_id);
     const milestones = (ledger ?? normalizeExecutionMilestones(packet?.milestones.milestones, attempt.execution_id) ?? []).filter(milestone =>
@@ -55,7 +81,7 @@ export async function readInterruptedAttempt(options: {
       .sort((a, b) => Date.parse(a.log.created_at) - Date.parse(b.log.created_at));
     const latest = (open.length ? checks.filter(check => open.includes(check.milestone)) : checks).at(-1);
     const focus = latest?.milestone ?? open[0];
-    const reachedVerification = !options.activeRecovery && packet?.ready_for_verification && options.events.some(event =>
+    const reachedVerification = !options.recovery && packet?.ready_for_verification && options.events.some(event =>
       event.type === "verification.started" && event.run_id === options.runId &&
       event.compiled_id === attempt.compiled_id && event.execution_id === attempt.execution_id &&
       event.payload !== null && typeof event.payload === "object" &&
@@ -72,7 +98,7 @@ export async function readInterruptedAttempt(options: {
     ].filter(Boolean).join(" ");
 
     const findings: string[] = [];
-    if (!options.activeRecovery && packet?.supervisor_recovery.active && previousVerifier && typeof previousVerifier === "object" &&
+    if (!options.recovery && packet?.supervisor_recovery.active && previousVerifier && typeof previousVerifier === "object" &&
         "findings" in previousVerifier && Array.isArray(previousVerifier.findings)) {
       for (const finding of previousVerifier.findings) {
         if (typeof finding?.evidence !== "string") continue;
@@ -88,8 +114,8 @@ export async function readInterruptedAttempt(options: {
       "Check which evidence still applies. If the current work satisfies the original contract, finish its required artifacts and handoff.",
       ...open.slice(0, 5).map(m => `- ${m.status} milestone: ${excerpt(m.title)}. ${excerpt(m.goal ?? "")}`),
       ...checks.slice(-5).map(({ log }) => `- Recorded check (${log.result}): ${excerpt(log.command!)}. ${excerpt(log.summary)}`),
-      ...(!options.activeRecovery && packet ? packet.blocking_reasons.slice(0, 5).map(reason => `- Previous completion gap: ${excerpt(reason)}`) : []),
-      ...(!options.activeRecovery && packet?.supervisor_recovery.summary ? [`- Previous verifier/recovery summary: ${excerpt(packet.supervisor_recovery.summary)}`] : []),
+      ...(!options.recovery && packet ? packet.blocking_reasons.slice(0, 5).map(reason => `- Previous completion gap: ${excerpt(reason)}`) : []),
+      ...(!options.recovery && packet?.supervisor_recovery.summary ? [`- Previous verifier/recovery summary: ${excerpt(packet.supervisor_recovery.summary)}`] : []),
       ...findings.slice(0, 5),
       ...(capturedFiles.length ? [`- At interruption the run's cumulative workspace capture listed ${capturedFiles.length} changed files, including: ${capturedFiles.slice(0, 8).map(path => excerpt(path, 160)).join(", ")}. Other attempts may have contributed these files.`] : [])
     ];

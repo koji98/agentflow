@@ -585,6 +585,12 @@ function computeReadyDeps(
   node: CompiledExecutableNode,
   iterationIndex?: number
 ): string[] | undefined {
+  // Passed intermediate steps can satisfy the graph edges while a scheduled repair is still running.
+  for (const repair of Object.values(session.supervisor.active_recovery_envelopes)) {
+    if (repair.symptom_compiled_id !== node.compiled_id || repair.compiled_id === node.compiled_id) continue;
+    const status = session.node_statuses.get(repair.compiled_id);
+    if (status === "pending" || status === "ready" || status === "running") return undefined;
+  }
   const incomingEdges = getIncomingEdges(topology, node.compiled_id);
 
   if (incomingEdges.length === 0) {

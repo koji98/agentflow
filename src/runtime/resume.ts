@@ -1,8 +1,3 @@
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-
-import { resolveExecutionRuntimeToolDirectory } from "../artifacts/paths.js";
-import type { SupervisorRecoveryEnvelope } from "../supervisor/types.js";
 import { readInterruptedAttempt, type InterruptedAttempt } from "./interrupted_attempt.js";
 import type {
   CompiledExecutableNode,
@@ -238,28 +233,6 @@ async function collectInvalidatedCompiledIds(options: {
   };
 }
 
-async function usedPreservedRecovery(
-  runId: string,
-  attempt: RuntimeNodeAttempt,
-  recovery: SupervisorRecoveryEnvelope
-): Promise<boolean> {
-  if (recovery.compiled_id !== attempt.compiled_id || recovery.authored_id !== attempt.authored_id ||
-      recovery.workspace_decision !== "preserve" || recovery.resume_decision.workspace_decision !== "preserve" ||
-      recovery.resume_point === "fresh_retry" || recovery.resume_point === "fail_contract_gap") return false;
-  try {
-    // The worker's binding records which recovery directive it actually received before interruption.
-    const path = join(resolveExecutionRuntimeToolDirectory(attempt.execution_dir), "runtime.json");
-    const binding = JSON.parse(await readFile(path, "utf8"));
-    return binding.run_id === runId && binding.execution_id === attempt.execution_id &&
-      binding.compiled_id === attempt.compiled_id && binding.node_id === attempt.authored_id &&
-      binding.supervisor_recovery_envelope?.envelope_id === recovery.envelope_id &&
-      binding.supervisor_recovery_envelope?.prior_execution_id === recovery.prior_execution_id &&
-      binding.supervisor_recovery_envelope?.workspace_decision === "preserve";
-  } catch {
-    return false;
-  }
-}
-
 async function buildResumeAttemptRegistry(options: {
   run_root: string;
   prior_graph: CompiledGraph;
@@ -326,7 +299,10 @@ async function buildResumeAttemptRegistry(options: {
       ? envelope.symptom_authored_id === undefined && envelope.symptom_execution_id === undefined
       : compatibleNodes.has(symptom) &&
         (envelope.symptom_authored_id === undefined || compatibleNodes.get(symptom) === envelope.symptom_authored_id);
-    if (target !== envelope.compiled_id || compatibleNodes.get(target) !== envelope.authored_id || !compatibleSymptom) {
+    const supersededUpstreamTarget = symptom !== undefined && symptom !== target &&
+      options.prior_state.node_statuses[target] === "passed" &&
+      options.prior_state.latest_execution_by_compiled_id[target]?.execution_id !== envelope.prior_execution_id;
+    if (target !== envelope.compiled_id || compatibleNodes.get(target) !== envelope.authored_id || !compatibleSymptom || supersededUpstreamTarget) {
       compatibleRecoveryTargets.delete(target);
     }
   }
@@ -356,7 +332,11 @@ async function buildResumeAttemptRegistry(options: {
     const latest = options.prior_state.latest_execution_by_compiled_id[node.compiled_id];
     const selected = nodeAttempts.find(attempt => attempt.execution_id === latest?.execution_id);
     const status = options.prior_state.node_statuses[node.compiled_id];
+    const recovery = envelopes[node.compiled_id];
     if (status === "passed" && selected?.outcome === "passed") {
+      // The prior pass is the input to an already scheduled upstream repair.
+      if (compatibleRecoveryTargets.has(node.compiled_id) && recovery?.symptom_compiled_id &&
+          recovery.symptom_compiled_id !== node.compiled_id) continue;
       const history = nodeAttempts
         .filter(attempt => attempt.attempt_index <= selected.attempt_index)
         .sort((a, b) => a.attempt_index - b.attempt_index);
@@ -371,8 +351,6 @@ async function buildResumeAttemptRegistry(options: {
         selected.authored_id !== node.authored_id || selected.attempt_index !== latest.attempt_index) {
       continue;
     }
-    const recovery = options.prior_state.supervisor.active_recovery_envelopes[node.compiled_id];
-    if (recovery && !await usedPreservedRecovery(options.prior_state.run_id, selected, recovery)) continue;
 
     const rejected = nodeAttempts.find(attempt =>
       attempt.status === "failed" && attempt.attempt_index === selected.attempt_index - 1 &&
@@ -388,7 +366,7 @@ async function buildResumeAttemptRegistry(options: {
       attempt: selected,
       capturedFiles: capture?.repo_alias === node.repo && !capture.capture_error_file ? capture.changed_files : [],
       events: options.events,
-      activeRecovery: Boolean(recovery),
+      ...(recovery ? { recovery } : {}),
       previousVerifier: rejected?.metadata.outcome_verification
     });
     if (handoff) interrupted_attempts.set(node.compiled_id, handoff);

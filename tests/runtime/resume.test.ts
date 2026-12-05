@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { RunWriteLock } from "../../src/artifacts/owner.js";
 import { dirname, join } from "node:path";
@@ -421,6 +421,73 @@ async function buildResumedSession(fixture: Awaited<ReturnType<typeof createResu
     });
 }
 describe("runtime resume", () => {
+    it("finishes a scheduled upstream repair before retrying its downstream symptom across a passed step", async () => {
+        const document = {
+            version: "1", graph_id: "resume-scheduled-repair", repos: { main: { path: "." } },
+            defaults: { launch_profile: "default", workspace_backend: "inplace" }, profiles: { default: { harness: "codex-cli" } },
+            graph: { type: "sequence", id: "root", steps: [
+                { type: "agent", id: "producer", runtime: { repo: "main" } },
+                { type: "exec", id: "middle", command: "true", runtime: { repo: "main" } },
+                { type: "check", id: "consumer", check_kind: "deterministic", command: "true" }
+            ] }
+        } satisfies AuthoredGraphDocument;
+        const fixture = await createResumeFixture({ document });
+        try {
+            const { state, attempts } = fixture.result;
+            const producer = attempts.find(attempt => attempt.authored_id === "producer")!;
+            const middle = attempts.find(attempt => attempt.authored_id === "middle")!;
+            const consumer = attempts.find(attempt => attempt.authored_id === "consumer")!;
+            const envelope = { ...recoveryEnvelope(producer.execution_id), compiled_id: producer.compiled_id,
+                authored_id: producer.authored_id, symptom_compiled_id: consumer.compiled_id,
+                symptom_authored_id: consumer.authored_id, symptom_execution_id: consumer.execution_id };
+            state.supervisor.active_recovery_envelopes[producer.compiled_id] = envelope;
+            state.status = state.graph_status = "failed";
+            consumer.status = consumer.outcome = "failed";
+            state.node_statuses[consumer.compiled_id] = "failed";
+            state.latest_execution_by_compiled_id[consumer.compiled_id]!.status = "failed";
+            const revised = structuredClone(fixture.graph);
+            revised.nodes.at(-1)!.intent.goal = "Validate the revised contract.";
+            const removed = compileGraph({ ...document, graph: { ...document.graph, steps: document.graph.steps.slice(0, 2) } });
+            for (const graph of [revised, removed]) {
+                const { session } = await buildResumedSession(fixture, graph);
+                expect(session.node_statuses.get(producer.compiled_id)).toBe("passed");
+                expect(session.supervisor.active_recovery_envelopes[producer.compiled_id]).toBeUndefined();
+            }
+            envelope.prior_execution_id = "superseded-attempt";
+            const superseded = await buildResumedSession(fixture);
+            expect(superseded.session.node_statuses.get(producer.compiled_id)).toBe("passed");
+            expect(superseded.session.supervisor.active_recovery_envelopes[producer.compiled_id]).toBeUndefined();
+            envelope.prior_execution_id = producer.execution_id;
+            const resumed = await buildResumedSession(fixture);
+            expect(resumed.session.node_statuses.get(producer.compiled_id)).toBe("pending");
+            expect(resumed.session.node_statuses.get(middle.compiled_id)).toBe("passed");
+            const curator = createPassingDeliveryHarness("codex-cli");
+            using lock = await RunWriteLock.tryAcquire(fixture.runRoot);
+            const result = await resumeCompiledGraph({
+                run_root: fixture.runRoot, compiled_graph: fixture.graph, repo_sources: { main: fixture.repoDir },
+                resumed_session: resumed.session, prior_events: fixture.result.events, previous_status: "failed",
+                workspace: await resumeWorkspaceFromManifest(fixture.manifest, fixture.runRoot),
+                preserved_node_count: resumed.preserved_node_count, restarted_node_count: resumed.restarted_node_count,
+                harnesses: { "codex-cli": { ...curator, async run(invocation) {
+                    if (invocation.promptKind === "delivery_curator") return curator.run(invocation);
+                    if (invocation.promptKind === "outcome_verification") return {
+                        status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({ passed: true, summary: "Verified repair.", findings: [], blockers: [] }) }
+                    };
+                    expect(invocation.supervisorRecoveryEnvelope?.envelope_id).toBe(envelope.envelope_id);
+                    await markInvocationRuntimeReady(invocation);
+                    return { status: "passed", exitCode: 0, transcript: { last_message: "Completed the requested repair." } };
+                } } }
+            }, lock!);
+            expect(result.outcome).toBe("passed");
+            const activity = result.events.filter(event => event.seq > state.snapshot_seq && ["node.started", "node.completed"].includes(event.type));
+            expect(activity.map(event => [event.type, event.compiled_id])).toEqual([
+                ["node.started", producer.compiled_id], ["node.completed", producer.compiled_id],
+                ["node.started", consumer.compiled_id], ["node.completed", consumer.compiled_id]
+            ]);
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
     it.each([true, false])("runs a changed node contract without its old recovery action, preserving unrelated recovery and budget (chain persisted: %s)", async (chainPersisted) => {
         const fixture = await createResumeFixture({ document: {
             version: "1", graph_id: "resume-updated-recovery", repos: { main: { path: "." } },
@@ -628,6 +695,18 @@ describe("runtime resume", () => {
         });
         try {
             expect(fixture.result.outcome).toBe("canceled");
+            if (snapshot === "current") {
+                const archive = join(fixture.tempRoot, "archived-run");
+                await cp(fixture.runRoot, archive, { recursive: true });
+                const records = await readRunExecutionAttempts(archive);
+                const project = () => buildResumedSession({ ...fixture, runRoot: archive }, fixture.graph, records);
+                const selected = records[0]!;
+                expect((await project()).session.interrupted_attempts?.get(selected.compiled_id)?.summary).toContain("check-public");
+                const bindingPath = join(selected.execution_dir, "runtime", "tools", "runtime.json");
+                const binding = JSON.parse(await readFile(bindingPath, "utf8"));
+                await writeFile(bindingPath, JSON.stringify({ ...binding, output_dir: join(fixture.tempRoot, "foreign", "artifacts") }));
+                expect((await project()).session.interrupted_attempts?.size).toBe(0);
+            }
             const packetPath = join(fixture.result.attempts[0]!.execution_dir, "runtime", "completion-packet.json");
             if (snapshot === "missing") {
                 await unlink(packetPath);
