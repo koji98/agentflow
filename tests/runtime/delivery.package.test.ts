@@ -277,6 +277,33 @@ function buildPassingCurator(): DeliveryCurator {
 }
 
 describe("delivery package", () => {
+    it("links the accepted report directly when a single agent delivers through its final response", async () => {
+        const runRoot = await mkdtemp(join(tmpdir(), "agentflow-delivery-"));
+        await writeRunScaffold(runRoot);
+        const attempts: RuntimeNodeAttempt[] = [];
+        for (const index of [1, 2]) {
+            const dir = join(runRoot, `attempt-${index}`);
+            await mkdir(dir);
+            const path = join(dir, "agent-response.md");
+            await writeFile(path, `Report ${index}`);
+            attempts.push({
+                execution_id: `exec-${index}`, compiled_id: agentNode.compiled_id,
+                authored_id: agentNode.authored_id, kind: "agent", repo_alias: "main",
+                execution_dir: dir, attempt_index: index, status: index === 1 ? "failed" : "passed",
+                started_at: "2026-04-24T00:00:00.000Z", artifacts: { agent_response: path }, metadata: {}
+            });
+        }
+        const manifest = await writeDeliveryPackage({
+            run_root: runRoot,
+            graph: { ...graph, nodes: [{ ...agentNode, declared_artifacts: {} }] },
+            state: baseState({ latest_execution_by_compiled_id: { [agentNode.compiled_id]: attempts[1]! } }),
+            attempts, events: [], interventions: [], curator: buildPassingCurator()
+        });
+        const brief = await readFile(manifest.sections.review_brief, "utf8");
+        expect(brief).toContain("](../attempt-2/agent-response.md)");
+        expect(brief).not.toContain("](../attempt-1/agent-response.md)");
+    });
+
     it("writes the human-first delivery structure without old top-level files", async () => {
         const runRoot = await mkdtemp(join(tmpdir(), "agentflow-delivery-"));
         const executionDir = join(runRoot, "nodes", "001-implement", "executions", "001-exec");
@@ -310,6 +337,13 @@ describe("delivery package", () => {
                     result: "pass",
                     summary: "Tests passed.",
                     created_at: "2026-04-24T00:00:00.500Z"
+                }, {
+                    log_id: "l2",
+                    kind: "validation",
+                    command: "node --input-type=module",
+                    result: "pass",
+                    summary: "Additional boundary checks passed.",
+                    created_at: "2026-04-24T00:00:00.700Z"
                 }],
                 completion_evidence: "Validation passed and handoff was written.",
                 created_at: "2026-04-24T00:00:00.000Z",
@@ -343,6 +377,7 @@ describe("delivery package", () => {
         ];
         const events: RuntimeEventEnvelope[] = [];
         const interventions: SupervisorInterventionRecord[] = [];
+        let curatorCalls = 0;
         const manifest = await writeDeliveryPackage({
             run_root: runRoot,
             graph,
@@ -364,9 +399,24 @@ describe("delivery package", () => {
             attempts,
             events,
             interventions,
-            curator: buildPassingCurator()
+            curator: {
+                async curate(input) {
+                    curatorCalls++;
+                    const brief = await buildPassingCurator().curate(input);
+                    brief.review_brief_markdown = brief.review_brief_markdown.replace("- [Validation ledger](evidence/validation-ledger.json)", "");
+                    return brief;
+                }
+            }
         });
 
+        expect(curatorCalls).toBe(1);
+        expect(manifest.review_ready).toBe(true);
+        const packagedBrief = await readFile(manifest.sections.review_brief, "utf8");
+        expect(packagedBrief).not.toContain("node --input-type=module");
+        expect(packagedBrief).toContain("[Validation ledger](evidence/validation-ledger.json)");
+        expect(await readJson(manifest.sections.validation_ledger)).toMatchObject({
+            milestone_validation_logs: [{ command: "npm test", result: "pass" }, { command: "node --input-type=module", result: "pass" }]
+        });
         expect(Object.keys(manifest.sections).sort()).toEqual([
             "artifact_index",
             "audit_index",

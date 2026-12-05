@@ -184,6 +184,21 @@ describe("delivery curation prompt", () => {
         expect(parsed.run_learnings_markdown).toContain("Where Agents Struggled");
     });
 
+    it.each(["none", "validation"])("requires measurable actions when the recommendation area is %s", async area => {
+        const paths = await deliveryPaths();
+        const source = sourcePacket();
+        source.workspace_improvements.push({ area, recommendation: "No action.", priority: "low", evidence: "", confidence: "high", done_when: "" });
+        const verdict = await verifyCuratedDelivery({
+            source,
+            review_brief_markdown: validReviewBrief({ validationEvidence: "None recorded." }),
+            run_learnings_markdown: validRunLearnings().replace(/^\|.*\n/gmu, "No action required.\n"),
+            review_brief_path: paths.reviewPath,
+            run_learnings_path: paths.learningsPath,
+            delivery_dir: paths.deliveryDir
+        });
+        expect(verdict.findings.map(f => f.kind)).toEqual(area === "none" ? [] : ["missing_learning_done_when"]);
+    });
+
     it("rejects invented validation commands and passing validation claims", async () => {
         const paths = await deliveryPaths();
         const source = sourcePacket();
@@ -307,10 +322,7 @@ describe("delivery curation prompt", () => {
             delivery_dir: paths.deliveryDir
         });
 
-        expect(verdict.findings).not.toEqual(expect.arrayContaining([
-            expect.objectContaining({ kind: "missing_validation_command" }),
-            expect.objectContaining({ kind: "missing_recovered_issue" })
-        ]));
+        expect(verdict.findings).toEqual([]);
     });
 
     it("does not treat recovered context in the active-risk section as an active failure", async () => {
@@ -412,7 +424,7 @@ describe("delivery curation prompt", () => {
         ]));
     });
 
-    it("warns instead of blocking when a failed validation command is summarized without the exact command", async () => {
+    it("accepts a linked summary of a failed command without duplicating the ledger", async () => {
         const paths = await deliveryPaths();
         const source = sourcePacket();
         source.validation.milestone_validation_logs.push({
@@ -435,9 +447,56 @@ describe("delivery curation prompt", () => {
         });
 
         expect(verdict.passed).toBe(true);
-        expect(verdict.findings).toEqual(expect.arrayContaining([
-            expect.objectContaining({ kind: "missing_validation_command", severity: "warning" })
-        ]));
+        expect(verdict.findings).toEqual([]);
+    });
+
+    it.each([
+        ["The four repository tests passed. [Details](./evidence/validation-ledger.json)", true],
+        ["Evidence recorded.", false],
+    ] as const)("checks the packaged ledger link for a concise summary: %s", async (validationEvidence, accepted) => {
+        const paths = await deliveryPaths();
+        const source = sourcePacket();
+        source.validation.milestone_validation_logs = [
+            { command: "node --input-type=module", result: "fail", summary: "Initial report assertion failed." },
+            { command: "node --input-type=module", result: "pass", summary: "Fixed report assertion passed." },
+            { command: "npm test", result: "pass", summary: "Four repository tests passed." }
+        ].map(log => ({ ...log, execution_id: "exec-1", milestone_id: "m1" }));
+        const verdict = await verifyCuratedDelivery({
+            source,
+            review_brief_markdown: validReviewBrief({ validationEvidence }).replaceAll("- [Validation ledger](evidence/validation-ledger.json)", ""),
+            run_learnings_markdown: validRunLearnings(),
+            review_brief_path: paths.reviewPath,
+            run_learnings_path: paths.learningsPath,
+            delivery_dir: paths.deliveryDir
+        });
+        expect(verdict.findings.map(f => f.kind)).toEqual(accepted ? [] : ["missing_evidence_link"]);
+        expect(verdict.passed).toBe(accepted);
+    });
+
+    it.each([
+        ["The full test suite passed.", false],
+        ["All tests passed.", false],
+        ["The runner checks passed. The full test suite was not run.", true],
+        ["Three runner checks passed.", true]
+    ] as const)("keeps the scope of a linked summary grounded: %s", async (validationEvidence, accepted) => {
+        const paths = await deliveryPaths();
+        const source = sourcePacket();
+        source.validation.milestone_validation_logs.push({
+            execution_id: "exec-1",
+            milestone_id: "m1",
+            command: "node --test --test-name-pattern=runner",
+            result: "pass",
+            summary: "Three runner checks passed."
+        });
+        const verdict = await verifyCuratedDelivery({
+            source,
+            review_brief_markdown: validReviewBrief({ validationEvidence }),
+            run_learnings_markdown: validRunLearnings(),
+            review_brief_path: paths.reviewPath,
+            run_learnings_path: paths.learningsPath,
+            delivery_dir: paths.deliveryDir
+        });
+        expect(verdict.findings.map(f => f.kind)).toEqual(accepted ? [] : ["overstated_validation_scope"]);
     });
 
     it("does not attribute a later command pass claim to an earlier failed command in the same validation bullet", async () => {

@@ -237,21 +237,17 @@ function lineContainsPassClaimForCommand(line: string, command: string): boolean
   return lineContainsPassClaim(localSuffix);
 }
 
-function lineContainsFullValidationScopeClaim(line: string): boolean {
+function claimsSuitePassed(line: string): boolean {
   const prose = line.replace(/`[^`]*`/gu, "");
-  return /\b(?:full|entire|complete)\s+(?:test|validation|check)?\s*suite\b/iu.test(prose) ||
+  return /\b(?:full|entire|complete)\s+(?:test|validation|check)?\s*suite\s+(?:pass|passed|succeeded|is green)\b/iu.test(prose) ||
     /\ball\s+(?:tests|checks|validation)\s+(?:pass|passed|passing|succeeded|successful|green)\b/iu.test(prose);
 }
 
 function commandLooksTargeted(command: string): boolean {
   const withoutEnv = command.replace(/^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*/u, "").trim();
   const tokens = withoutEnv.split(/\s+/u).filter(Boolean);
-  return tokens.some((token, index) => {
-    if (token === "--") {
-      return false;
-    }
-    const previous = tokens[index - 1];
-    if (previous && /^--(?:filter|grep|testNamePattern|runTestsByPath|project|workspace)$/u.test(previous)) {
+  return tokens.some((token) => {
+    if (/^--(?:filter|grep|testNamePattern|test-name-pattern|runTestsByPath|project|workspace)(?:=|$)/u.test(token)) {
       return true;
     }
     if (token.startsWith("--")) {
@@ -265,19 +261,25 @@ function sectionIncludes(section: string, value: string): boolean {
   return section.toLocaleLowerCase().includes(value.toLocaleLowerCase());
 }
 
-function commandAliases(command: string): string[] {
-  const aliases = new Set<string>([command]);
-  const envStripped = command.replace(/^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*/u, "").trim();
-  if (envStripped.length > 0) {
-    aliases.add(envStripped);
+function missingReviewLinks(brief: string, source: DeliverySourcePacket) {
+  const targets = new Set(markdownLinks(brief).map(link => normalize(link.target.split("#")[0] ?? "")));
+  const required = [
+    { key: "final_response", section: "What To Inspect First", label: "Final response" },
+    { key: "validation_ledger", section: "Validation Evidence", label: "Validation ledger" }
+  ];
+  return required.flatMap(({ key, section, label }) => {
+    const path = source.evidence_links[key];
+    return path && !targets.has(normalize(path)) ? [{ path, section, label }] : [];
+  });
+}
+
+export function linkReviewEvidence(brief: string, source: DeliverySourcePacket): string {
+  for (const { section, label, path } of missingReviewLinks(brief, source)) {
+    brief = brief.replace(new RegExp(`^#{1,3}\\s+${section}[ \\t]*$`, "imu"), heading =>
+      `${heading}\n\n[${label}](${path})\n`
+    );
   }
-  for (const token of envStripped.split(/\s+/u)) {
-    if (looksLikeFileReference(token)) {
-      aliases.add(token);
-      aliases.add(token.split("/").pop() ?? token);
-    }
-  }
-  return [...aliases].filter((alias) => alias.length > 0);
+  return brief;
 }
 
 function isForbiddenLinkTarget(target: string): boolean {
@@ -466,6 +468,10 @@ function validateEvidenceClaims(options: {
       });
     }
   }
+  const passingCommands = validationLogs.filter(log => log.result === "pass");
+  const suitePassUnsupported = validationLogs.length > 0
+    && passingCommands.every(log => log.command && commandLooksTargeted(log.command))
+    && !options.source.validation.outcome_verifications.some(entry => entry.passed);
   for (const line of validationSection.split(/\r?\n/u)) {
     const mentionedCommands = [
       ...validationLogsByCommand.keys(),
@@ -486,7 +492,13 @@ function validateEvidenceClaims(options: {
         });
       }
     }
-    if (lineContainsFullValidationScopeClaim(line)) {
+    if (suitePassUnsupported && claimsSuitePassed(line)) {
+      options.findings.push({
+        severity: "blocker",
+        kind: "overstated_validation_scope",
+        message: "The validation ledger does not support the claimed suite pass."
+      });
+    } else if (claimsSuitePassed(line) || /\b(?:full|entire|complete)\s+(?:test|validation|check)?\s*suite\b/iu.test(line.replace(/`[^`]*`/gu, ""))) {
       for (const command of new Set(mentionedCommands)) {
         const commandLogs = logsForValidationReference(command);
         if (
@@ -544,26 +556,16 @@ function validateEvidenceClaims(options: {
     }
   }
 
-  for (const log of options.source.validation.milestone_validation_logs) {
-    if (log.command && !commandAliases(log.command).some((alias) => options.reviewBrief.includes(alias))) {
-      options.findings.push({
-        severity: log.result === "pass" ? "blocker" : "warning",
-        kind: "missing_validation_command",
-        message: `Review brief omits validation command "${log.command}".`,
-        evidence: log.summary
-      });
-    }
-    if (log.result && !options.reviewBrief.includes(log.result)) {
-      options.findings.push({
-        severity: "blocker",
-        kind: "missing_validation_result",
-        message: `Review brief omits validation result "${log.result}".`,
-        evidence: log.summary
-      });
-    }
+  for (const { label, path } of missingReviewLinks(options.reviewBrief, options.source)) {
+    options.findings.push({
+      severity: "blocker",
+      kind: "missing_evidence_link",
+      message: `Review brief is missing its ${label.toLowerCase()} link.`,
+      evidence: path
+    });
   }
 
-  if (options.source.workspace_improvements.length > 0 && !options.runLearnings.includes("Done When")) {
+  if (options.source.workspace_improvements.some(entry => entry.area !== "none") && !options.runLearnings.includes("Done When")) {
     options.findings.push({
       severity: "blocker",
       kind: "missing_learning_done_when",
@@ -676,6 +678,7 @@ export function renderDeliveryCuratorPrompt(input: DeliveryCurationInput): strin
     "- Explain the goal, acceptance criteria, constraints, status, and whether the run satisfied them.",
     "- Group changed files by repo and reviewer concern when evidence supports grouping.",
     "- Link final declared artifacts and include each artifact id or exact artifact path from the evidence packet.",
+    "- In Validation Evidence, summarize the checks that matter to the decision, their outcomes and scope. Link the validation ledger for exact commands and earlier results. Keep unresolved failures visible.",
     "- Separate active failures, active risks, recovered issues, historical attempts, and follow-ups.",
     "- In `Recovered Issues`, include every recovered issue from the source packet by its exact node id.",
     "- In `Active Failures And Risks`, do not list recovered or historical attempts as active.",

@@ -18,6 +18,7 @@ import type { ArtifactPreviewMetadata } from "../../artifacts/metadata.js";
 import {
   DeliveryCurationError,
   DeliveryCurationSetupError,
+  linkReviewEvidence,
   type DeliveryCurator,
   type DeliveryCurationFinding,
   type DeliveryCurationVerdict,
@@ -613,6 +614,11 @@ function buildDeliverySourcePacket(options: {
   deliveryDir: string;
 }): DeliverySourcePacket {
   const { manifest, evidence, model, deliveryDir } = options;
+  const [attempt] = model.final_attempts;
+  const finalResponse = model.final_attempts.length === 1 && model.final_artifacts.length === 0
+    && attempt?.kind === "agent" && !attemptHasFailure(evidence, attempt)
+    ? attempt.artifacts.agent_response
+    : undefined;
   return {
     version: "1",
     run: {
@@ -690,6 +696,7 @@ function buildDeliverySourcePacket(options: {
     })),
     workspace_improvements: model.workspace_recommendations,
     evidence_links: {
+      ...(finalResponse ? { final_response: relativeMarkdownPath(deliveryDir, finalResponse) } : {}),
       artifact_index: relativeMarkdownPath(deliveryDir, manifest.evidence_files.artifact_index),
       change_map: relativeMarkdownPath(deliveryDir, manifest.evidence_files.change_map),
       validation_ledger: relativeMarkdownPath(deliveryDir, manifest.evidence_files.validation_ledger),
@@ -1822,7 +1829,7 @@ async function applyDeterministicDeliveryFallback(options: {
   source: DeliverySourcePacket;
   failedVerdict: DeliveryCurationVerdict;
 }): Promise<DeliveryCurationVerdict> {
-  const reviewBrief = renderDeterministicReviewBrief(options);
+  const reviewBrief = linkReviewEvidence(renderDeterministicReviewBrief(options), options.source);
   const runLearnings = renderDeterministicRunLearnings(options);
   await Promise.all([
     writeText(options.manifest.sections.review_brief, reviewBrief),
@@ -1936,13 +1943,14 @@ export async function writeDeliveryPackage(options: {
         curation_attempt: attempt,
         ...(previousVerdict ? { previous_verdict: previousVerdict } : {})
       });
+      const reviewBrief = linkReviewEvidence(curated.review_brief_markdown, source);
       await Promise.all([
-        writeText(manifest.sections.review_brief, curated.review_brief_markdown),
+        writeText(manifest.sections.review_brief, reviewBrief),
         writeText(manifest.sections.run_learnings, curated.run_learnings_markdown)
       ]);
       verdict = await verifyCuratedDelivery({
         source,
-        review_brief_markdown: curated.review_brief_markdown,
+        review_brief_markdown: reviewBrief,
         run_learnings_markdown: curated.run_learnings_markdown,
         review_brief_path: manifest.sections.review_brief,
         run_learnings_path: manifest.sections.run_learnings,

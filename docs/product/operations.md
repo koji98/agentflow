@@ -68,13 +68,27 @@ Important launch behavior:
 - Codex CLI profiles default native `approval_policy` to `"never"` so non-interactive harness runs do not stop for Codex approval prompts. Use the graph `sandbox` to set node authority; override `profiles.*.harness_config.codex.config.approval_policy` only for intentional direct-harness parity experiments.
 - Codex runs have network access by default. This lets read-only judges start local test servers. File access still follows `sandbox`. A test that writes app files may still fail in a read-only run. See [Codex permissions](../technical/codex-permissions.md) for the network-off setting and CLI requirements.
 - Same-node primitive-agent retries start fresh native harness sessions. Captured native session/chat ids are audit metadata only; retry continuity comes from Agentflow-owned attempt memory and `af orient`, not hidden harness conversation state.
-- Agentflow does not turn on Codex Goal mode for normal workers. The authored node contract plus `af orient` are the Agentflow goal mechanism; Codex Goal mode belongs in direct-harness engineering-parity eval baselines only.
 - `model: "auto"` leaves model selection to the configured harness. It does not switch between Codex CLI and Cursor CLI; choose the harness through `profiles`.
 - `checkpoint` nodes are planned human gates inside repeat bodies; they prompt on a TTY when reached and feed pass, deny, or abort back into the graph.
 - Supervisor authority pauses are not graph nodes; they require a typed runtime `AuthorityRequest`. Local context, validation, artifact, workspace, graph-contract, repo/sandbox/scope, and recoverable environment failures recover autonomously or fail with evidence instead of asking a human.
 - Terminal runs write the delivery package after run completion.
 
 For the implementation flow behind launch, node attempts, context pointer resolution, generated runtime tooling, supervision, and delivery, see `../technical/runtime-lifecycle.md`.
+
+## Leave a run working
+
+Give the worker a complete outcome, its acceptance criteria and the authority needed to finish. For example, one agent can implement a feature and publish a handoff, followed by a deterministic test command. Use a worktree to keep your checkout available. Configure needed credentials before launch. Reserve `checkpoint` nodes for runs where someone will answer at the terminal.
+
+With GNU Screen installed, launch from the graph directory in a detached terminal. The launching shell can exit. Choose a session name that identifies this task.
+
+```sh
+agentflow validate --graph agentflow.graph.json --strict &&
+  screen -dmS feature-work agentflow run --graph agentflow.graph.json
+```
+
+Run `screen -r feature-work` to watch the active run. Press Ctrl-A then D to detach. Screen closes the session when the process exits. The host must stay awake. After a reboot or process failure, there is no automatic restart.
+
+To find the durable run, use `agentflow runs list --graph agentflow.graph.json` and `agentflow inspect <run-root>`. Both commands reconcile an interrupted run under the run lock when the recorded owner has exited. A running process owns its run root. If it stopped, inspect the last attempt and use `agentflow resume --run-root <run-root> --dry-run` to see what would repeat. For a tool that changes an external system, check its recorded receipt and the external state before replaying an interrupted operation. A pending authority request waits for a decision through [resume](#resume). After completion, check `review_ready` in `delivery/manifest.json` before applying changes.
 
 ## Progress Events
 
