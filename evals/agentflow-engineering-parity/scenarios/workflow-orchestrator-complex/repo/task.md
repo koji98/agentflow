@@ -33,6 +33,7 @@ Validate during `createWorkflowRunner`:
 - Run tasks only after all dependencies pass.
 - Preserve deterministic dependency order from the original `definition.tasks` order.
 - Each runner receives `(context, task)` where `context` includes the original input fields and a `results` object containing successful prior task results by id.
+- A failed attempt must leave the set of successful results unchanged, including when the runner assigns a partial value in its context.
 - Record `order` as the ids of tasks that actually ran.
 - Retry a failed task until it passes or its retry budget is exhausted.
 - A task with `retries: 2` may run up to three attempts total.
@@ -54,6 +55,7 @@ The final result should include:
 - a line containing `Run order: <ids>` where ids are joined by ` -> `, or `none` when no tasks ran;
 - a table with task id, status, attempts, and detail;
 - failed task details should include the error message;
+- task IDs and errors containing Markdown punctuation should remain legible as literal text when rendered;
 - skipped task details should include the dependency ids that caused the skip.
 
 ## Suggested Work Order

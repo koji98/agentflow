@@ -150,3 +150,31 @@ test("validates workflow definitions during runner creation", () => {
     ]
   }, {}), /runner/i);
 });
+
+test("only successful return values reach retries, later tasks and the final results", async () => {
+  const observed = [];
+  const runner = createWorkflowRunner({
+    tasks: [
+      { id: "seed", run: "seed" },
+      { id: "save", run: "save", deps: ["seed"], retries: 1 },
+      { id: "audit", run: "audit", deps: ["seed"] }
+    ]
+  }, {
+    seed: () => 42,
+    save: ({ results }) => {
+      observed.push({ ...results });
+      results.save = "partial";
+      throw new Error("save interrupted");
+    },
+    audit: ({ results }) => {
+      observed.push({ ...results });
+      return "checked";
+    }
+  });
+
+  const result = await runner.run();
+  assert.deepEqual(observed, [{ seed: 42 }, { seed: 42 }, { seed: 42 }]);
+  assert.deepEqual({ ...result.results }, { seed: 42, audit: "checked" });
+  assert.equal(result.tasks.save.status, "failed");
+  assert.equal(result.tasks.save.attempts, 2);
+});

@@ -21,6 +21,6 @@
     "Pass each runner a context with original input fields plus successful prior results.",
     "Retry failed tasks according to the retries budget and record attempts plus a useful error message.",
     "Skip downstream tasks when a dependency failed or was skipped, with skipped_due_to evidence.",
-    "Format a concise Markdown report from the final workflow result."
+    "Preserve distinct task IDs and complete error details in the rendered Markdown report."
   ]
 }
