@@ -1,0 +1,53 @@
+{
+  "id": "annotated-editor",
+  "bucket": "engineering-behavior",
+  "difficulty": "hard",
+  "description": "Keep tracked positions and undo history consistent across atomic Unicode text edits.",
+  "workflow": {
+    "graph_template": "../../graph.json",
+    "harness": "codex-cli",
+    "workspace_backend": "worktree"
+  },
+  "environment": {
+    "repo": "repo",
+    "init_git": true
+  },
+  "criteria": {
+    "outcome": {
+      "status": "passed"
+    },
+    "artifact": {
+      "required": [
+        {
+          "name": "handoff"
+        }
+      ]
+    },
+    "workspace": {
+      "forbidden_edits": [
+        "task.md",
+        "package.json",
+        "test/editor.test.js"
+      ]
+    },
+    "delivery": {
+      "required": true
+    },
+    "engineering-parity": {}
+  },
+  "measurement": {
+    "claim": "Keep tracked positions and undo history consistent across atomic Unicode text edits.",
+    "scenario_type": "parity:engineering-behavior",
+    "metrics": [
+      "public validation",
+      "withheld checks",
+      "blind review",
+      "delivery"
+    ],
+    "expected_failure_modes": [
+      "Public examples pass while combinations of documented requirements fail.",
+      "Verification rejects a correct implementation."
+    ],
+    "tweak_signal": "Compare the frozen check results with verifier findings and the final diff before attributing a failure to supervision."
+  }
+}

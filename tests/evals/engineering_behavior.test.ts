@@ -17,7 +17,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 it("loads the frozen behavior suite and rejects each original implementation", async () => {
   const loaded = await loadEvalSuite(process.cwd(), suite);
   expect(loaded.diagnostics).toEqual([]);
-  expect(loaded.scenarios.map(s => s.id)).toEqual(["stock-holds", "csv-stream", "search-pager"]);
+  expect(loaded.scenarios.map(s => s.id)).toEqual(["stock-holds", "csv-stream", "search-pager", "annotated-editor", "telemetry-reassembly"]);
   expect(loaded.criteria.some(c => c.required && c.command === "node grade.mjs")).toBe(true);
   for (const { id } of loaded.scenarios) {
     const scenario = join(suite, "scenarios", id);

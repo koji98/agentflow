@@ -1,12 +1,14 @@
 # Engineering behavior
 
-This capability suite compares one supervised coding agent with direct Codex on three local implementation tasks. Each fixture contains an executable API stub, a written contract and three visible tests. Five additional tests per task combine requirements from the contract. The initial fixtures and both sets of tests were hashed before the first submission for each task.
+This capability suite compares one supervised coding agent with direct Codex on five local implementation tasks. Each fixture contains an executable API stub, a written contract and visible tests. Five additional tests per task combine requirements from the contract. The initial fixtures and both sets of tests were hashed before the first submission for each task.
 
 | Task | Public contract |
 | --- | --- |
 | [Stock reservations](scenarios/stock-holds/repo/task.md) | Conserve stock across bundle checkout, expiry, settlement and retries. |
 | [CSV import](scenarios/csv-stream/repo/task.md) | Parse quoted fields across chunks and recover from record width errors. |
 | [Catalog search](scenarios/search-pager/repo/task.md) | Coordinate overlapping requests, retries and paginated merges. |
+| [Annotated editor](scenarios/annotated-editor/repo/task.md) | Apply range edits, track positions and restore complete history branches. |
+| [Telemetry reassembly](scenarios/telemetry-reassembly/repo/task.md) | Read escaped binary frames, validate checksums and reconcile bounded, wrapping per-device sequences. |
 
 ## Run
 
