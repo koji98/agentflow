@@ -160,21 +160,24 @@ test("only successful return values reach retries, later tasks and the final res
       { id: "audit", run: "audit", deps: ["seed"] }
     ]
   }, {
-    seed: () => 42,
+    seed: () => ({ rows: [1, 2] }),
     save: ({ results }) => {
-      observed.push({ ...results });
+      observed.push(structuredClone(results));
       results.save = "partial";
+      results.seed.rows[0] = 99;
       throw new Error("save interrupted");
     },
     audit: ({ results }) => {
-      observed.push({ ...results });
+      observed.push(structuredClone(results));
       return "checked";
     }
   });
 
   const result = await runner.run();
-  assert.deepEqual(observed, [{ seed: 42 }, { seed: 42 }, { seed: 42 }]);
-  assert.deepEqual({ ...result.results }, { seed: 42, audit: "checked" });
+  const seed = { rows: [1, 2] };
+  assert.deepEqual(observed, [{ seed }, { seed }, { seed }]);
+  assert.deepEqual({ ...result.results }, { seed, audit: "checked" });
+  assert.deepEqual(result.tasks.seed.result, seed);
   assert.equal(result.tasks.save.status, "failed");
   assert.equal(result.tasks.save.attempts, 2);
 });
