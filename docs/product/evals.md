@@ -47,7 +47,7 @@ Validation renders every scenario x variant graph template with a representative
 Agentflow keeps a layered eval system:
 
 - `evals/agentflow-validation`: five broad sentinel scenarios that prove the full product mission end to end.
-- `evals/agentflow-engineering-parity`: direct-vs-Agentflow engineering tasks for primitive and managed worker shapes; each trial runs Agentflow and a clean direct Codex baseline against the same fixture, with Codex Goal mode used only as an optional external baseline when available.
+- [Engineering parity](../../evals/agentflow-engineering-parity/README.md) compares primitive and managed workers with direct Codex. Each submitted patch is validated against the same clean fixture and graded against its task criteria.
 - Focused suites such as prompt regression, workflow quality, capability workflows, and real-world issues: smaller regression and capability coverage.
 - Repeated trials: stochastic reliability measurement before releases.
 - Human QA runs: periodic checks that scenarios remain fair, solvable, and hard to game.

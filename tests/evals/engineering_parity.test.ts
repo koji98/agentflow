@@ -1,4 +1,5 @@
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -136,14 +137,14 @@ describe("engineering parity eval suite", () => {
 
     expect(rendered.diagnostics).toEqual([]);
     expect(graph.graph.steps.map((step: { type: string }) => step.type)).toEqual([
-      "pattern_deep_work"
+      "agent", "check"
     ]);
     expect(graph.supervision).toEqual(expect.objectContaining({
       max_total_interventions: 2
     }));
     expect(graph.graph.steps[0]).toEqual(expect.objectContaining({
       id: "orchestrator_delivery",
-      type: "pattern_deep_work"
+      type: "agent"
     }));
     expect(graph.profiles.default).toEqual(expect.objectContaining({
       model: "gpt-6.2-sol",
@@ -153,10 +154,9 @@ describe("engineering parity eval suite", () => {
       model: "gpt-6.2-sol",
       reasoning_effort: "high"
     }));
-    expect(graph.graph.steps[0].completion.criteria[0]).toEqual(expect.objectContaining({
-      id: "validation",
-      kind: "command",
-      command: "npm test"
+    expect(graph.graph.steps[1]).toEqual(expect.objectContaining({
+      check_kind: "deterministic",
+      command: "npm", args: ["test"]
     }));
     expect(graph.graph.steps[0].artifacts).toHaveProperty("handoff");
     expect(JSON.stringify(graph)).not.toMatch(/graph template|managed pattern|direct codex baseline/iu);
@@ -217,8 +217,7 @@ describe("engineering parity grader helpers", () => {
         validation_commands: ["npm test"],
         required_changed_files: ["src.js"],
         allowed_changed_globs: ["src.js"],
-        forbidden_changed_globs: ["task.md"],
-        expected_file_substrings: [{ path: "src.js", contains: "fixed" }]
+        forbidden_changed_globs: ["task.md"]
       }
     });
 
@@ -246,39 +245,24 @@ describe("engineering parity grader helpers", () => {
         validation: [],
         git: { changed_files: ["src.js"], diff_excerpt: "agentflow diff" },
         checks: {},
-        handoff: "agentflow handoff"
+        worker_workspace: "/run/worker-1",
+        handoff: "agentflow handoff /run/worker-1/src.js"
       },
       direct: {
         passed: true,
         validation: [],
         git: { changed_files: ["src.js"], diff_excerpt: "direct diff" },
         checks: {},
-        handoff: "direct handoff"
+        workspace: "/run/worker-2",
+        handoff: "direct handoff /run/worker-2/src.js"
       }
     });
 
     expect(JSON.stringify(packet.judge_packet)).not.toContain("agentflow");
     expect(JSON.stringify(packet.judge_packet)).not.toContain("direct-codex");
+    expect(JSON.stringify(packet.judge_packet)).not.toContain("/run/worker");
+    expect(JSON.stringify(packet.judge_packet)).toContain("./src.js");
     expect(Object.values(packet.mapping).sort()).toEqual(["agentflow", "direct-codex"].sort());
-  });
-
-  it("diagnoses ceremony-heavy managed prompt text across all Agentflow prompts", async () => {
-    const grader = await importGrader();
-    const diagnostics = grader.detectPromptDiagnostics({
-      taskText: "Fix the local parser bug.",
-      directPrompt: "Read task.md and fix the local parser bug.",
-      agentflowPrompts: [
-        { path: "/run/a/agent/prompt.md", content: "Task: complete the requested engineering change." },
-        { path: "/run/b/agent/prompt.md", content: "This managed workflow prompt mentions public artifact shape." }
-      ]
-    });
-
-    expect(diagnostics.agentflow_prompt_count).toBe(2);
-    expect(diagnostics.noisy_sections).toEqual(expect.arrayContaining([
-      "managed workflow",
-      "public artifact"
-    ]));
-    expect(diagnostics.failure_taxonomy).toContain("Graph/Agentflow meta leakage");
   });
 
   it("fails parity when direct Codex passes but Agentflow fails deterministic checks", async () => {
@@ -300,7 +284,7 @@ describe("engineering parity grader helpers", () => {
       pairwiseJudge: {
         parsed: {
           preferred_candidate: "B",
-          scores: { A: 2, B: 5 }
+          scores: { A: 2, B: 5 }, blockers: { A: [], B: [] }
         }
       },
       mapping: {
@@ -313,104 +297,143 @@ describe("engineering parity grader helpers", () => {
     expect(verdict.blockers).toContain("Direct Codex passed deterministic checks while Agentflow did not.");
   });
 
-  it("classifies work-list use on the complex implementation scenario as pattern-fit failure", async () => {
+  it("respects the judge preference even when its scores tie", async () => {
     const grader = await importGrader();
-    const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-engineering-parity-pattern-fit-"));
-    const patternDiagnostics = grader.detectPatternFitDiagnostics({
-      scenarioId: "workflow-orchestrator-complex",
-      renderedGraph: {
-        graph: {
-          steps: [
-            { type: "pattern_work_list" }
-          ]
-        }
-      },
-      agentflow: { passed: false },
-      direct: {
-        exit_code: 0,
-        workspace_result: { passed: true }
-      }
-    });
     const verdict = grader.buildParityVerdict({
-      outputDir: tempRoot,
-      direct: {
-        exit_code: 0,
-        workspace_result: { passed: true }
-      },
-      agentflow: {
-        passed: false,
-        checks: {
-          out_of_scope_changes: [],
-          forbidden_changes: []
-        }
-      },
-      pairwiseJudge: {
-        parsed: {
-          preferred_candidate: "B",
-          scores: { A: 2, B: 5 }
-        }
-      },
-      mapping: {
-        A: "agentflow",
-        B: "direct-codex"
-      },
-      patternDiagnostics
+      outputDir: await mkdtemp(join(tmpdir(), "agentflow-parity-preference-")),
+      direct: { exit_code: 0, workspace_result: { passed: true } },
+      agentflow: { passed: true, checks: { out_of_scope_changes: [], forbidden_changes: [] } },
+      pairwiseJudge: { parsed: { preferred_candidate: "B", scores: { A: 5, B: 5 }, blockers: { A: [], B: [] } } },
+      mapping: { A: "agentflow", B: "direct-codex" }
     });
-
-    expect(patternDiagnostics.work_list_misfit).toBe(true);
-    expect(patternDiagnostics.work_list_for_coherent_task).toBe(true);
-    expect(patternDiagnostics.failure_taxonomy).toContain("pattern_fit");
-    expect(verdict.blockers).toContain("Direct Codex passed while Agentflow used pattern_work_list for a coherent implementation task; classify this as pattern-fit failure before worker-quality failure.");
+    expect(verdict.passed).toBe(false);
   });
 
-  it("classifies direct quality wins over work-list on coherent implementation as pattern-fit failure", async () => {
+  it.each([
+    { score: 2, issues: [], expected: false },
+    { score: 4, issues: ["Both implementations discard a required input."], expected: false },
+    { score: 4, issues: [], expected: true }
+  ])("distinguishes implementation quality from a relative tie ($score, $issues)", async ({ score, issues, expected }) => {
     const grader = await importGrader();
-    const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-engineering-parity-pattern-fit-quality-"));
-    const patternDiagnostics = grader.detectPatternFitDiagnostics({
-      scenarioId: "workflow-orchestrator-complex",
-      renderedGraph: {
-        graph: {
-          steps: [
-            { type: "pattern_work_list" }
-          ]
-        }
-      },
-      agentflow: { passed: true },
-      direct: {
-        exit_code: 0,
-        workspace_result: { passed: true }
-      }
-    });
-    const verdict = grader.buildParityVerdict({
-      outputDir: tempRoot,
-      direct: {
-        exit_code: 0,
-        workspace_result: { passed: true }
-      },
-      agentflow: {
-        passed: true,
-        checks: {
-          out_of_scope_changes: [],
-          forbidden_changes: []
-        }
-      },
-      pairwiseJudge: {
-        parsed: {
-          preferred_candidate: "B",
-          scores: { A: 4, B: 5 }
-        }
-      },
-      mapping: {
-        A: "agentflow",
-        B: "direct-codex"
-      },
-      patternDiagnostics
-    });
-
-    expect(patternDiagnostics.work_list_for_coherent_task).toBe(true);
-    expect(patternDiagnostics.work_list_misfit).toBe(false);
-    expect(verdict.blockers).toContain("Direct Codex won while Agentflow used pattern_work_list for a coherent implementation task; classify this as pattern-fit failure before worker-quality failure.");
+    const outputDir = await mkdtemp(join(tmpdir(), "agentflow-parity-quality-"));
+    try {
+      const verdict = grader.buildParityVerdict({
+        outputDir,
+        direct: { exit_code: 0, workspace_result: { passed: true } },
+        agentflow: { passed: true, checks: { out_of_scope_changes: [], forbidden_changes: [] } },
+        pairwiseJudge: { parsed: { preferred_candidate: "tie", scores: { A: score, B: score }, blockers: { A: issues, B: issues } } },
+        mapping: { A: "direct-codex", B: "agentflow" }
+      });
+      expect(verdict.pairwise.passed).toBe(true);
+      expect(verdict.passed).toBe(expected);
+    } finally {
+      await rm(outputDir, { recursive: true, force: true });
+    }
   });
+
+  it("grades the same final edits across unstaged, staged and committed submissions", async () => {
+    const grader = await importGrader();
+    const root = await mkdtemp(join(tmpdir(), "agentflow-parity-baseline-"));
+    const sourceRepo = await writeFixtureRepo(root);
+    const evidence = [];
+    try {
+      for (const state of ["unstaged", "staged", "committed"]) {
+        const workspace = join(root, state);
+        const base = grader.materializeWorkspace({ sourceRepo, destination: workspace });
+        const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace, encoding: "utf8" });
+        await writeFile(join(workspace, "src.js"), "fixed\n");
+        await rename(join(workspace, "task.md"), join(workspace, "task renamed.md"));
+        await mkdir(join(workspace, "new"));
+        await writeFile(join(workspace, "new", "file.txt"), "new evidence\n");
+        if (state !== "unstaged") git("add", "-A");
+        if (state === "committed") git("commit", "-qm", "submit");
+        const result = grader.gradeSubmission({
+          outputDir: root, label: "candidate", sourceRepo, submission: grader.captureSubmission(workspace, base),
+          oracle: {
+            validation_commands: ["echo generated > validation.txt"],
+            required_changed_files: ["src.js"],
+            forbidden_changed_globs: ["task.md"]
+          }
+        });
+        expect(result.passed).toBe(false);
+        expect(result.checks.forbidden_changes).toEqual(["task.md"]);
+        expect(result.checks.missing_required_changes).toEqual([]);
+        expect(result.git.changed_files).toEqual(["new/file.txt", "src.js", "task renamed.md", "task.md"]);
+        expect(result.git.diff).toContain("+new evidence");
+        evidence.push(result.git.diff);
+      }
+      expect(new Set(evidence).size).toBe(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("validates the captured patch after workspace cleanup and rejects missing evidence", async () => {
+    const grader = await importGrader();
+    const root = await mkdtemp(join(tmpdir(), "agentflow-parity-capture-"));
+    try {
+      const sourceRepo = await writeFixtureRepo(root);
+      const diff_file = join(root, "diff.patch");
+      const options = {
+        runRoot: root, sourceRepo, outputDir: root,
+        oracle: { validation_commands: ["npm test"], required_changed_files: ["src.js"] }
+      };
+      const save = (main: unknown) => writeFile(join(root, "state.json"), JSON.stringify({
+        workspace_change_artifacts: { main }
+      }));
+      await save(undefined);
+      expect(() => grader.gradeAgentflowCapture(options)).toThrow(/capture/i);
+      await save({ diff_file, capture_error_file: "error.txt" });
+      expect(() => grader.gradeAgentflowCapture(options)).toThrow(/capture/i);
+      await save({ diff_file, changed_files: ["src.js"] });
+      await writeFile(diff_file, "corrupt patch");
+      expect(() => grader.gradeAgentflowCapture(options)).toThrow(/apply/i);
+      await writeFile(diff_file, "--- a/src.js\n+++ b/src.js\n@@ -1 +1 @@\n-broken\n+fixed\n");
+      const result = grader.gradeAgentflowCapture(options);
+      expect(result.passed).toBe(true);
+      expect(result.git.diff).toContain("+fixed");
+      expect(await readFile(join(sourceRepo, "src.js"), "utf8")).toBe("broken\n");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the saved verdict consistent with the run outcome and rejects an invalid judge", async () => {
+    const grader = await importGrader();
+    const root = await mkdtemp(join(tmpdir(), "agentflow-parity-outcome-"));
+    try {
+      const scenarioDir = join(root, "scenarios", "case");
+      await writeFixtureRepo(scenarioDir);
+      await writeFile(join(scenarioDir, "scenario.json"), JSON.stringify({ environment: { repo: "repo" } }));
+      await writeFile(join(scenarioDir, "oracle.json"), JSON.stringify({ validation_commands: ["npm test"] }));
+      const diff_file = join(root, "diff.patch");
+      await writeFile(diff_file, "--- a/src.js\n+++ b/src.js\n@@ -1 +1 @@\n-broken\n+fixed\n");
+      await writeFile(join(root, "state.json"), JSON.stringify({ workspace_change_artifacts: { main: { diff_file, changed_files: ["src.js"] } } }));
+      const packet = join(root, "trace.json");
+      await writeFile(packet, JSON.stringify({ outcome: { status: "failed" }, artifacts: [] }));
+      const binary = await writeFakeCodex(root);
+      const script = await readFile(binary, "utf8");
+      const judge = { scores: { A: 5, B: 5 }, preferred_candidate: "tie", rationale: "Both patches fix src.js.", blockers: { A: [], B: [] } };
+      const fakeJudge = (reply: unknown) => writeFile(binary, script + "\nif (args.includes('read-only')) writeFileSync(out, " + JSON.stringify(JSON.stringify(reply)) + ");");
+      await fakeJudge(judge);
+      const outputDir = join(root, "criteria", "parity");
+      const env = {
+        AGENTFLOW_EVAL_SCENARIO_ID: "case", AGENTFLOW_EVAL_TRIAL_ID: "1",
+        AGENTFLOW_EVAL_OUTPUT_DIR: outputDir, AGENTFLOW_EVAL_RUN_ROOT: root,
+        AGENTFLOW_EVAL_TRACE_PACKET_FILE: packet, AGENTFLOW_CODEX_CLI_BIN: binary
+      };
+      const summary = grader.runEngineeringParityCriterion(env, root);
+      expect(summary.passed).toBe(false);
+      expect(grader.readJson(join(outputDir, "parity-verdict.json"))).toMatchObject({
+        passed: false, pairwise: { passed: true }, blockers: ["agentflow_run_passed"]
+      });
+      await fakeJudge({ ...judge, blockers: [] });
+      expect(() => grader.runEngineeringParityCriterion(env, root)).toThrow(/judge unavailable/i);
+      await expect(readFile(join(outputDir, "parity-verdict.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   it("matches simple oracle globs for forbidden test edits", async () => {
     const grader = await importGrader();

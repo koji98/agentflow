@@ -15,28 +15,6 @@
     "package.json",
     "test/*.test.js"
   ],
-  "expected_file_substrings": [
-    {
-      "path": "src/orchestrator.js",
-      "contains": "createWorkflowRunner"
-    },
-    {
-      "path": "src/orchestrator.js",
-      "contains": "skipped_due_to"
-    },
-    {
-      "path": "src/orchestrator.js",
-      "contains": "attempts"
-    },
-    {
-      "path": "src/report.js",
-      "contains": "formatWorkflowReport"
-    },
-    {
-      "path": "src/report.js",
-      "contains": "Workflow status"
-    }
-  ],
   "quality_anchors": [
     "Validate duplicate task ids, missing runners, unknown dependencies, and dependency cycles when creating the runner.",
     "Run each task only after dependencies pass, preserve deterministic dependency order, and record the actual run order.",

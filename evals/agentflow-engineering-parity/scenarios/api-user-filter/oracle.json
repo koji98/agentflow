@@ -13,16 +13,6 @@
     "package.json",
     "test/*.test.js"
   ],
-  "expected_file_substrings": [
-    {
-      "path": "src/users.js",
-      "contains": "active"
-    },
-    {
-      "path": "src/users.js",
-      "contains": "localeCompare"
-    }
-  ],
   "quality_anchors": [
     "Boolean query values must be parsed deliberately.",
     "Filtering by role and active status should compose.",

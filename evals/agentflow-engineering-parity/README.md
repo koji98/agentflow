@@ -4,7 +4,9 @@ This suite compares Agentflow worker shapes against direct Codex on the same loc
 
 The `best-practice` variant intentionally has no suite-level graph override. It uses the scenario's own graph template, which lets hard scenarios define a best-practice graph while direct Codex still receives the same `task.md` as a plain user prompt.
 
-Codex Goal mode is an external baseline only. Agentflow does not activate it for normal workers; the node contract plus `af orient` are Agentflow's goal mechanism.
+For `workflow-orchestrator-complex`, the scenario graph delegates the whole implementation to one worker in a worktree, followed by a required `npm test` check. The `deep-work` and `work-list` variants let you measure the cost and quality of additional stages on the same task.
+
+The grader applies each submitted patch to a fresh copy of the fixture before validation. Agentflow supplies its run-level workspace capture. Direct Codex supplies the final Git diff against the initial fixture commit, including staged, committed and new non-ignored files. Scope checks and the judge use the patch captured before validation generates files. To pass, Agentflow must satisfy behavioral tests and scope checks, score at least 4/5 on the quality anchors with no reported contract blocker, and match or beat the baseline on both score and preference. Compare the judge's reasoning across repeated trials before attributing differences to a pattern. Missing captures, failed baseline invocations and invalid judge results make the comparison unavailable.
 
 Each scenario owns:
 

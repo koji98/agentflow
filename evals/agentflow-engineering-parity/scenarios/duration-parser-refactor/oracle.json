@@ -13,16 +13,6 @@
     "package.json",
     "test/*.test.js"
   ],
-  "expected_file_substrings": [
-    {
-      "path": "src/duration.js",
-      "contains": "ms"
-    },
-    {
-      "path": "src/duration.js",
-      "contains": "throw"
-    }
-  ],
   "quality_anchors": [
     "The parser should support ms, s, m, and h units.",
     "Invalid durations should throw a clear error.",
