@@ -12,10 +12,5 @@
     "task.md",
     "package.json",
     "test/*.test.js"
-  ],
-  "quality_anchors": [
-    "Boolean query values must be parsed deliberately.",
-    "Filtering by role and active status should compose.",
-    "Sorting by name should be stable and not mutate the original list."
   ]
 }

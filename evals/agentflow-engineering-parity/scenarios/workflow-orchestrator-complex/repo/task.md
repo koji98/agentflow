@@ -8,7 +8,7 @@ Validation command: `npm test`
 
 - Implement `createWorkflowRunner(definition, runners)` in `src/orchestrator.js`.
 - Implement `formatWorkflowReport(result)` in `src/report.js`.
-- Do not change `task.md`, `package.json`, or tests.
+- Limit edits to these two source files.
 
 ## Workflow Definition
 
@@ -55,9 +55,9 @@ The final result should include:
 - a line containing `Workflow status: <status>`;
 - a line containing `Run order: <ids>` where ids are joined by ` -> `, or `none` when no tasks ran;
 - a table with task id, status, attempts, and detail;
-- failed task details should include the error message;
+- failed task details should convey the complete error message.
 - task IDs and errors containing Markdown punctuation should remain legible as literal text when rendered;
-- skipped task details should include the dependency ids that caused the skip.
+- distinct task IDs must remain distinguishable throughout the rendered report. A reader must be able to identify exactly which dependencies caused each skip.
 
 ## Suggested Work Order
 

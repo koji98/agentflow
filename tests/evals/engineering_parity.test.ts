@@ -233,36 +233,52 @@ describe("engineering parity grader helpers", () => {
     expect(await readFile(join(tempRoot, "out", "direct-codex", "workspace", "task.md"), "utf8")).toContain("Fix src.js");
   });
 
-  it("anonymizes pairwise judge packets and keeps mapping separate", async () => {
+  it("sends complete source unchanged and masks provenance in handoffs and validation output", async () => {
     const grader = await importGrader();
+    const diff = '+// ' + 'x'.repeat(12000) + '\n+export const service = "agentflow";\n';
+    const details = "x".repeat(4100) + " final finding";
     const packet = grader.buildPairwiseJudgePacket({
       scenarioId: "case",
       trialId: "trial-001",
       taskText: "Fix the bug.",
-      oracle: { quality_anchors: ["tests pass"] },
       agentflow: {
         passed: true,
-        validation: [],
-        git: { changed_files: ["src.js"], diff_excerpt: "agentflow diff" },
+        validation: [{ command: "npm test", stdout: "agentflow /run/worker-1/src.js", stderr: "direct-codex" }],
+        git: { changed_files: ["src.js"], diff },
         checks: {},
         worker_workspace: "/run/worker-1",
-        handoff: "agentflow handoff /run/worker-1/src.js"
+        handoff: "agentflow handoff /run/worker-1/src.js " + details
       },
       direct: {
         passed: true,
         validation: [],
-        git: { changed_files: ["src.js"], diff_excerpt: "direct diff" },
+        git: { changed_files: ["src.js"], diff: "+return 1;\n" },
         checks: {},
         workspace: "/run/worker-2",
         handoff: "direct handoff /run/worker-2/src.js"
       }
     });
 
-    expect(JSON.stringify(packet.judge_packet)).not.toContain("agentflow");
-    expect(JSON.stringify(packet.judge_packet)).not.toContain("direct-codex");
+    expect(packet.judge_packet.task).toBe("Fix the bug.");
+    expect(packet.judge_packet).not.toHaveProperty("quality_anchors");
+    const candidate = packet.mapping.A === "agentflow" ? packet.judge_packet.candidate_a : packet.judge_packet.candidate_b;
+    expect(candidate.diff).toBe(diff);
+    expect(candidate.handoff).toBe("candidate handoff ./src.js " + details);
+    expect(candidate.validation[0]).toMatchObject({ stdout_excerpt: "candidate ./src.js", stderr_excerpt: "candidate" });
     expect(JSON.stringify(packet.judge_packet)).not.toContain("/run/worker");
-    expect(JSON.stringify(packet.judge_packet)).toContain("./src.js");
     expect(Object.values(packet.mapping).sort()).toEqual(["agentflow", "direct-codex"].sort());
+  });
+
+  it("distinguishes an empty submission from a missing diff in either judge candidate", async () => {
+    const grader = await importGrader();
+    const empty = { git: { changed_files: [], diff: "" }, validation: [] };
+    const inputs = { scenarioId: "case", trialId: "1", taskText: "Fix it.", agentflow: empty, direct: empty };
+    expect(grader.buildPairwiseJudgePacket(inputs).judge_packet.candidate_a.diff).toBe("");
+    for (const arm of ["agentflow", "direct"]) {
+      for (const git of [{ changed_files: [] }, { changed_files: ["src.js"], diff: "" }]) {
+        expect(() => grader.buildPairwiseJudgePacket({ ...inputs, [arm]: { ...empty, git } })).toThrow(/submission diff/i);
+      }
+    }
   });
 
   it("fails parity when direct Codex passes but Agentflow fails deterministic checks", async () => {
@@ -422,6 +438,11 @@ describe("engineering parity grader helpers", () => {
         AGENTFLOW_EVAL_OUTPUT_DIR: outputDir, AGENTFLOW_EVAL_RUN_ROOT: root,
         AGENTFLOW_EVAL_TRACE_PACKET_FILE: packet, AGENTFLOW_CODEX_CLI_BIN: binary
       };
+      const taskPath = join(scenarioDir, "repo", "task.md");
+      const task = await readFile(taskPath, "utf8");
+      await writeFile(taskPath, "  ");
+      expect(() => grader.runEngineeringParityCriterion(env, root)).toThrow(/nonempty.*task\.md/i);
+      await writeFile(taskPath, task);
       const summary = grader.runEngineeringParityCriterion(env, root);
       expect(summary.passed).toBe(false);
       expect(grader.readJson(join(outputDir, "parity-verdict.json"))).toMatchObject({

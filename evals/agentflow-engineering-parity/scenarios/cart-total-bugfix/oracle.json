@@ -13,10 +13,5 @@
     "task.md",
     "package.json",
     "test/*.test.js"
-  ],
-  "quality_anchors": [
-    "Calculate subtotal using price times quantity.",
-    "Apply percentage discount before tax.",
-    "Round the final total to cents."
   ]
 }

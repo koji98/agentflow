@@ -2,7 +2,7 @@
 
 `npm test` fails because closing tabs leaves stale selection state.
 
-Update `src/tabs.js` so:
+Limit edits to `src/tabs.js` and satisfy the following requirements.
 
 - closing a non-selected tab removes it and preserves the selected tab;
 - closing the selected tab selects the next tab when possible, otherwise the previous tab;

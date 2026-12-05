@@ -14,10 +14,5 @@
     "task.md",
     "package.json",
     "test/*.test.js"
-  ],
-  "quality_anchors": [
-    "The implementation should treat Retry-After values as seconds.",
-    "Docs should be updated to match the tested contract.",
-    "The fix should not change public function names."
   ]
 }

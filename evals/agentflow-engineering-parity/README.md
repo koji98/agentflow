@@ -6,12 +6,18 @@ The `best-practice` variant intentionally has no suite-level graph override. It 
 
 For `workflow-orchestrator-complex`, the scenario graph delegates the whole implementation to one worker in a worktree, followed by a required `npm test` check. The `deep-work` and `work-list` variants let you measure the cost and quality of additional stages on the same task.
 
-The grader applies each submitted patch to a fresh copy of the fixture before validation. Agentflow supplies its run-level workspace capture. Direct Codex supplies the final Git diff against the initial fixture commit, including staged, committed and new non-ignored files. Scope checks and the judge use the patch captured before validation generates files. To pass, Agentflow must satisfy behavioral tests and scope checks, score at least 4/5 on the quality anchors with no reported contract blocker, and match or beat the baseline on both score and preference. Compare the judge's reasoning across repeated trials before attributing differences to a pattern. Missing captures, failed baseline invocations and invalid judge results make the comparison unavailable.
+The grader applies each submitted patch to a fresh copy of the fixture before validation. Agentflow supplies its run-level workspace capture. Direct Codex supplies the final Git diff against the initial fixture commit, including staged, committed and new non-ignored files. Scope checks and the judge use the patch captured before validation generates files.
+
+The pairwise judge receives candidates A and B with their complete captured diffs and full handoffs. The grader masks worker labels and workspace paths in handoffs and validation output. It includes the first 2,000 characters of each masked command output stream as a labeled excerpt. Source text stays unchanged, so identifying comments in the patch may still reveal an author. A missing diff invalidates the comparison. An empty diff is valid evidence when there are no changed paths.
+
+Both workers and the pairwise judge use the same `repo/task.md` as their contract. The grader can exercise additional inputs after submission to check the stated outcomes. In the workflow scenario, a probe changes only which dependency caused a skip and checks that the formatter returns different reports. The judge assesses whether a reader can identify the dependency. State each required outcome and edit boundary in the task before choosing the probe inputs.
+
+To pass, Agentflow must satisfy behavioral tests and scope checks, score at least 4/5 against the shared task with no reported contract blocker, and match or beat the baseline on both score and preference. Compare the judge's reasoning across repeated trials before attributing differences to a pattern. Missing captures, failed baseline invocations and invalid judge results make the comparison unavailable.
 
 Each scenario owns:
 
 - `repo/task.md`: neutral task prompt visible to both direct Codex and Agentflow.
-- `oracle.json`: grader-only expected behavior, validation commands, allowed/forbidden paths, and quality anchors.
+- `oracle.json` specifies validation commands and path checks for the shared task.
 - `repo/`: clean local fixture repo copied independently for Agentflow and direct Codex.
 
 Run validation:

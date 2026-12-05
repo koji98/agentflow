@@ -20,6 +20,12 @@ function readTextIfExists(path) {
   return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
+function readTask(repo) {
+  const task = readTextIfExists(join(repo, "task.md"));
+  if (!task.trim()) throw new Error(`Expected a nonempty shared task.md in ${repo}.`);
+  return task;
+}
+
 export function walkFiles(root, predicate, acc = []) {
   if (!existsSync(root)) {
     return acc;
@@ -133,15 +139,23 @@ export function captureSubmission(workspace, base) {
   const paths = git(workspace, [...args, "--name-only", "-z", base, "--"]);
   return {
     changed_files: paths.split("\0").filter(Boolean).sort(),
-    diff,
-    diff_excerpt: diff.slice(0, 12000)
+    diff
   };
 }
 
+function requireSubmissionDiff(submission) {
+  if (typeof submission?.diff !== "string" || !Array.isArray(submission.changed_files) ||
+      Boolean(submission.diff.trim()) !== (submission.changed_files.length > 0)) {
+    throw new Error("Missing submission diff or inconsistent changed paths.");
+  }
+  return submission.diff;
+}
+
 export function gradeSubmission({ outputDir, label, sourceRepo, submission, oracle, handoff, workerWorkspace }) {
+  const diff = requireSubmissionDiff(submission);
   const workspace = join(outputDir, label, "validation");
   const base = materializeWorkspace({ sourceRepo, destination: workspace });
-  if (submission.diff) git(workspace, ["apply", "--index", "--whitespace=nowarn", "-"], submission.diff);
+  if (diff) git(workspace, ["apply", "--index", "--whitespace=nowarn", "-"], diff);
   const gitState = captureSubmission(workspace, base);
   if (JSON.stringify(gitState.changed_files) !== JSON.stringify([...submission.changed_files].sort())) {
     throw new Error(`Captured paths do not match the applied patch for ${label}.`);
@@ -219,7 +233,7 @@ export function runDirectCodexBaseline(options) {
   const lastMessagePath = join(options.outputDir, options.label, "last-message.txt");
   const promptPath = join(options.outputDir, options.label, "prompt.md");
   const base = materializeWorkspace({ sourceRepo: options.sourceRepo, destination: workspace });
-  const taskText = readTextIfExists(join(workspace, "task.md"));
+  const taskText = readTask(workspace);
   const prompt = buildDirectCodexPrompt(taskText);
   mkdirSync(dirname(lastMessagePath), { recursive: true });
   writeFileSync(promptPath, prompt, "utf8");
@@ -285,9 +299,9 @@ function candidateFromResult(result) {
       stdout_excerpt: mask(entry.stdout).slice(0, 2000),
       stderr_excerpt: mask(entry.stderr).slice(0, 2000)
     })),
+    diff: requireSubmissionDiff(result.git),
     changed_files: result.git.changed_files,
-    diff_excerpt: mask(result.git.diff_excerpt).slice(0, 12000),
-    handoff_excerpt: mask(result.handoff).slice(0, 4000),
+    handoff: mask(result.handoff),
     checks: result.checks
   };
 }
@@ -312,11 +326,10 @@ export function buildPairwiseJudgePacket(options) {
   };
   const judgePacket = {
     task: options.taskText,
-    quality_anchors: options.oracle.quality_anchors ?? [],
     candidate_a: candidateA,
     candidate_b: candidateB,
     instructions: [
-      "Choose the better implementation attempt.",
+      "Use the shared task as the contract for both implementations. Judge each required outcome from the submitted evidence before choosing a preference.",
       "Validation failures and out-of-scope edits are blockers.",
       "If implementation quality is tied, prefer better evidence and handoff quality."
     ]
@@ -400,14 +413,22 @@ export function runPairwiseJudge(options) {
 }
 
 export function buildParityVerdict(options) {
-  const directPassed = options.direct.workspace_result.passed && options.direct.exit_code === 0;
-  const agentflowPassed = options.agentflow.passed;
+  const withheld = options.withheld;
+  const directPassed = options.direct.workspace_result.passed && options.direct.exit_code === 0 &&
+    (!withheld || withheld.direct?.passed === true);
+  const agentflowPassed = options.agentflow.passed && (!withheld || withheld.agentflow?.passed === true);
   const agentflowOutOfScope = options.agentflow.checks.out_of_scope_changes.length > 0 ||
     options.agentflow.checks.forbidden_changes.length > 0;
   const blockers = [];
 
   if (!agentflowPassed) {
     blockers.push("Agentflow failed deterministic implementation checks.");
+  }
+  if (withheld && withheld.agentflow?.passed !== true) {
+    blockers.push("Agentflow did not pass the withheld behavior checks.");
+  }
+  if (withheld && typeof withheld.direct?.passed !== "boolean") {
+    blockers.push("Missing direct Codex withheld result.");
   }
 
   if (directPassed && !agentflowPassed) {
@@ -484,7 +505,7 @@ function buildOutputSummary(options) {
       : `Engineering parity failed: ${options.verdict.blockers.join("; ")}`,
     assertions: options.assertions,
     metrics: {
-      direct_codex_passed: options.direct.workspace_result.passed && options.direct.exit_code === 0,
+      direct_codex_passed: options.verdict.direct_passed,
       agentflow_prompt_length: options.promptDiagnostics.agentflow_prompt_length,
       direct_prompt_length: options.promptDiagnostics.direct_prompt_length,
       agentflow_changed_files: options.agentflow.git.changed_files.length,
@@ -494,7 +515,7 @@ function buildOutputSummary(options) {
   };
 }
 
-export function runEngineeringParityCriterion(env = process.env, suiteDir = process.cwd()) {
+export function runEngineeringParityCriterion(env = process.env, suiteDir = process.cwd(), { loadWithheld, sharedOracle } = {}) {
   const scenarioId = env.AGENTFLOW_EVAL_SCENARIO_ID;
   const trialId = env.AGENTFLOW_EVAL_TRIAL_ID;
   const outputDir = env.AGENTFLOW_EVAL_OUTPUT_DIR;
@@ -509,13 +530,16 @@ export function runEngineeringParityCriterion(env = process.env, suiteDir = proc
   }
 
   rmSync(join(outputDir, "parity-verdict.json"), { force: true });
+  if (loadWithheld) rmSync(join(outputDir, "withheld-results.json"), { force: true });
   const scenarioDir = scenarioDirectory(suiteDir, scenarioId);
+  const checkWithheld = loadWithheld?.(scenarioDir);
+  if (loadWithheld && typeof checkWithheld !== "function") throw new Error("Missing withheld grader.");
   const sourceRepo = loadScenarioSourceRepo(suiteDir, scenarioId);
-  const oracle = readJson(join(scenarioDir, "oracle.json"));
+  const oracle = sharedOracle ?? readJson(join(scenarioDir, "oracle.json"));
   const tracePacket = readJson(tracePacketFile);
   const trialRoot = dirname(dirname(outputDir));
   const renderedGraphPath = join(trialRoot, "rendered-graph.json");
-  const taskText = readTextIfExists(join(sourceRepo, "task.md"));
+  const taskText = readTask(sourceRepo);
   const promptInfo = loadAgentflowPrompt(runRoot);
   const agentflowHandoff = loadAgentflowHandoff(tracePacket);
   const agentflowResult = gradeAgentflowCapture({
@@ -550,8 +574,7 @@ export function runEngineeringParityCriterion(env = process.env, suiteDir = proc
       validation_commands: oracle.validation_commands,
       required_changed_files: oracle.required_changed_files,
       allowed_changed_globs: oracle.allowed_changed_globs,
-      forbidden_changed_globs: oracle.forbidden_changed_globs,
-      quality_anchors: oracle.quality_anchors
+      forbidden_changed_globs: oracle.forbidden_changed_globs
     },
     agentflow: agentflowResult,
     direct_codex: direct,
@@ -563,7 +586,6 @@ export function runEngineeringParityCriterion(env = process.env, suiteDir = proc
     scenarioId,
     trialId,
     taskText,
-    oracle,
     agentflow: agentflowResult,
     direct: direct.workspace_result
   });
@@ -575,7 +597,13 @@ export function runEngineeringParityCriterion(env = process.env, suiteDir = proc
     model: codexModel,
     reasoning_effort: codexReasoningEffort
   });
+  const withheld = checkWithheld ? {
+    agentflow: checkWithheld(agentflowResult.git.diff),
+    direct: checkWithheld(direct.workspace_result.git.diff)
+  } : undefined;
+  if (withheld) writeJson(join(outputDir, "withheld-results.json"), withheld);
   const verdict = buildParityVerdict({
+    withheld,
     outputDir,
     direct,
     agentflow: agentflowResult,
@@ -583,6 +611,7 @@ export function runEngineeringParityCriterion(env = process.env, suiteDir = proc
     mapping: pairwisePacket.mapping
   });
   const assertions = [
+    ...(withheld ? [assertion("agentflow_withheld_passed", withheld.agentflow?.passed === true, "withheld-results.json")] : []),
     assertion("agentflow_run_passed", tracePacket.outcome.status === "passed", tracePacket.outcome.status),
     assertion("agentflow_validation_passed", agentflowResult.passed, JSON.stringify(agentflowResult.checks)),
     assertion("direct_codex_probe_ran", direct.exit_code === 0, JSON.stringify({ exit_code: direct.exit_code, timed_out: direct.timed_out })),
