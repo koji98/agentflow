@@ -87,17 +87,23 @@ describe("independent behavior grading", () => {
   });
 
   it("a favorable public review cannot override failed or missing withheld evidence", () => {
+    const result = { passed: true, validation: [{ exit_code: 0 }], handoff: "Ran npm test." };
     const build = (withheld: object) => buildParityVerdict({
-      direct: { workspace_result: { passed: true }, exit_code: 0 },
-      agentflow: { passed: true, checks: { forbidden_changes: [], out_of_scope_changes: [] } },
+      direct: { workspace_result: result, exit_code: 0 },
+      agentflow: result,
+      tracePacket: {
+        outcome: { status: "passed" },
+        delivery: { review_ready: true, curation_verdict: { passed: true },
+          manifest: { graph_status: "passed", delivery_status: "passed", review_ready: true } }
+      },
       mapping: { A: "agentflow", B: "direct-codex" },
       pairwiseJudge: { parsed: { scores: { A: 5, B: 4 }, preferred_candidate: "A", blockers: { A: [], B: [] } } },
       withheld,
     });
     const good = { passed: true }, bad = { passed: false };
-    expect(build({ agentflow: bad, direct: good })).toMatchObject({ passed: false, agentflow_passed: false, direct_passed: true });
+    expect(build({ agentflow: bad, direct: good })).toMatchObject({ passed: false, end_state: { agentflow: { accepted: false }, direct_codex: { accepted: true } } });
     expect(build({ direct: good }).passed).toBe(false);
     expect(build({ agentflow: good }).passed).toBe(false);
-    expect(build({ agentflow: good, direct: bad })).toMatchObject({ passed: true, direct_passed: false });
+    expect(build({ agentflow: good, direct: bad })).toMatchObject({ passed: true, end_state: { direct_codex: { accepted: false } } });
   });
 });

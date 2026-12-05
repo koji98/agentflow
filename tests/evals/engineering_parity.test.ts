@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -281,69 +282,86 @@ describe("engineering parity grader helpers", () => {
     }
   });
 
-  it("fails parity when direct Codex passes but Agentflow fails deterministic checks", async () => {
+  it.each([
+    { change: {}, accepted: true, parity: true },
+    { change: { preferred: "B" }, accepted: true, parity: false },
+    { change: { checks: false }, accepted: false, parity: false },
+    { change: { score: 3 }, accepted: false, parity: false },
+    { change: { findings: ["A required input is discarded."] }, accepted: false, parity: false },
+    { change: { status: "failed" }, accepted: false, parity: false },
+    { change: { ready: false }, accepted: false, parity: false },
+    { change: { stateReady: false }, accepted: false, parity: false },
+    { change: { curation: false }, accepted: false, parity: false },
+    { change: { handoff: " " }, accepted: false, parity: false }
+  ])("separates a correct delivered result from relative preference ($change)", async ({ change, accepted, parity }) => {
     const grader = await importGrader();
-    const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-engineering-parity-verdict-"));
+    const c = {
+      status: "passed", ready: true, stateReady: true, curation: true, checks: true, handoff: "Ran npm test.",
+      score: 4, findings: [], preferred: "tie", ...change
+    };
+    const result = { passed: true, validation: [{ exit_code: 0 }], handoff: "Ran npm test." };
     const verdict = grader.buildParityVerdict({
-      outputDir: tempRoot,
-      direct: {
-        exit_code: 0,
-        workspace_result: { passed: true }
+      tracePacket: {
+        outcome: { status: c.status },
+        delivery: { review_ready: c.stateReady, curation_verdict: { passed: c.curation },
+          manifest: { graph_status: c.status, delivery_status: "passed", review_ready: c.ready } }
       },
-      agentflow: {
-        passed: false,
-        checks: {
-          out_of_scope_changes: [],
-          forbidden_changes: []
-        }
-      },
-      pairwiseJudge: {
-        parsed: {
-          preferred_candidate: "B",
-          scores: { A: 2, B: 5 }, blockers: { A: [], B: [] }
-        }
-      },
-      mapping: {
-        A: "agentflow",
-        B: "direct-codex"
-      }
-    });
-
-    expect(verdict.passed).toBe(false);
-    expect(verdict.blockers).toContain("Direct Codex passed deterministic checks while Agentflow did not.");
-  });
-
-  it("respects the judge preference even when its scores tie", async () => {
-    const grader = await importGrader();
-    const verdict = grader.buildParityVerdict({
-      outputDir: await mkdtemp(join(tmpdir(), "agentflow-parity-preference-")),
-      direct: { exit_code: 0, workspace_result: { passed: true } },
-      agentflow: { passed: true, checks: { out_of_scope_changes: [], forbidden_changes: [] } },
-      pairwiseJudge: { parsed: { preferred_candidate: "B", scores: { A: 5, B: 5 }, blockers: { A: [], B: [] } } },
+      agentflow: { ...result, passed: c.checks, handoff: c.handoff },
+      direct: { exit_code: 0, workspace_result: result },
+      pairwiseJudge: { parsed: {
+        preferred_candidate: c.preferred, scores: { A: c.score, B: 4 },
+        blockers: { A: c.findings, B: [] }
+      } },
       mapping: { A: "agentflow", B: "direct-codex" }
     });
-    expect(verdict.passed).toBe(false);
+    expect(verdict.end_state.agentflow.accepted).toBe(accepted);
+    expect(verdict.end_state.direct_codex.accepted).toBe(true);
+    expect(verdict.passed).toBe(parity);
   });
 
-  it.each([
-    { score: 2, issues: [], expected: false },
-    { score: 4, issues: ["Both implementations discard a required input."], expected: false },
-    { score: 4, issues: [], expected: true }
-  ])("distinguishes implementation quality from a relative tie ($score, $issues)", async ({ score, issues, expected }) => {
+  it("keeps a weak direct submission distinct from an unavailable baseline with reversed labels", async () => {
     const grader = await importGrader();
-    const outputDir = await mkdtemp(join(tmpdir(), "agentflow-parity-quality-"));
+    const result = { passed: true, validation: [{ exit_code: 0 }], handoff: "Validated." };
+    const evaluate = (timed_out: boolean) => grader.buildParityVerdict({
+      agentflow: result,
+      direct: { exit_code: 0, timed_out, workspace_result: result },
+      tracePacket: { outcome: { status: "passed" }, delivery: { review_ready: true, curation_verdict: { passed: true },
+        manifest: { graph_status: "passed", delivery_status: "passed", review_ready: true } } },
+      mapping: { A: "direct-codex", B: "agentflow" },
+      pairwiseJudge: { parsed: { preferred_candidate: "B", scores: { A: 3, B: 5 }, blockers: { A: ["Missing a required result."], B: [] } } }
+    });
+    expect(evaluate(false)).toMatchObject({ passed: true, end_state: { agentflow: { accepted: true }, direct_codex: { accepted: false } } });
+    expect(evaluate(true)).toMatchObject({ passed: false, blockers: ["Direct Codex did not complete successfully."] });
+  });
+
+  it("uses the complete handoff selected in delivery and verifies its digest", async () => {
+    const grader = await importGrader();
+    const root = await mkdtemp(join(tmpdir(), "parity-delivered-"));
     try {
-      const verdict = grader.buildParityVerdict({
-        outputDir,
-        direct: { exit_code: 0, workspace_result: { passed: true } },
-        agentflow: { passed: true, checks: { out_of_scope_changes: [], forbidden_changes: [] } },
-        pairwiseJudge: { parsed: { preferred_candidate: "tie", scores: { A: score, B: score }, blockers: { A: issues, B: issues } } },
-        mapping: { A: "direct-codex", B: "agentflow" }
-      });
-      expect(verdict.pairwise.passed).toBe(true);
-      expect(verdict.passed).toBe(expected);
+      const artifact = join(root, "handoff.md"), source = join(root, "delivery-source.json");
+      const handoff = "Validation detail. ".repeat(500) + "Outstanding issue in the final paragraph.";
+      await writeFile(artifact, handoff);
+      const record = { name: "handoff", absolute_path: artifact, sha256: createHash("sha256").update(handoff).digest("hex") };
+      const manifest = { run_id: "case", evidence_files: { delivery_source: source } };
+      const read = (m = manifest, runRoot = root) => grader.readDeliveredHandoff({ run_root: root, delivery: { manifest: m } }, runRoot);
+      const deliver = (records: typeof record[]) => writeFile(source, JSON.stringify({
+        run: { run_id: "case" }, final_declared_artifacts: records, superseded_declared_artifacts: [record]
+      }));
+      await deliver([]);
+      expect(read()).toBe("");
+      await deliver([record, record]);
+      expect(() => read()).toThrow(/ambiguous/i);
+      await deliver([record]);
+      expect(read()).toBe(handoff);
+      expect(() => read({ ...manifest, run_id: "another" })).toThrow(/run/i);
+      const other = join(root, "nested");
+      await mkdir(other);
+      expect(() => read(manifest, other)).toThrow(/different run root/i);
+      expect(() => grader.readDeliveredHandoff({ run_root: other, delivery: { manifest } }, other)).toThrow(/outside the run root/i);
+      await writeFile(artifact, handoff.replace("issue", "check"));
+      expect(() => read()).toThrow(/digest/i);
     } finally {
-      await rm(outputDir, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true });
     }
   });
 
@@ -426,7 +444,7 @@ describe("engineering parity grader helpers", () => {
       await writeFile(diff_file, "--- a/src.js\n+++ b/src.js\n@@ -1 +1 @@\n-broken\n+fixed\n");
       await writeFile(join(root, "state.json"), JSON.stringify({ workspace_change_artifacts: { main: { diff_file, changed_files: ["src.js"] } } }));
       const packet = join(root, "trace.json");
-      await writeFile(packet, JSON.stringify({ outcome: { status: "failed" }, artifacts: [] }));
+      await writeFile(packet, JSON.stringify({ run_root: root, outcome: { status: "failed" }, artifacts: [] }));
       const binary = await writeFakeCodex(root);
       const script = await readFile(binary, "utf8");
       const judge = { scores: { A: 5, B: 5 }, preferred_candidate: "tie", rationale: "Both patches fix src.js.", blockers: { A: [], B: [] } };
@@ -446,7 +464,7 @@ describe("engineering parity grader helpers", () => {
       const summary = grader.runEngineeringParityCriterion(env, root);
       expect(summary.passed).toBe(false);
       expect(grader.readJson(join(outputDir, "parity-verdict.json"))).toMatchObject({
-        passed: false, pairwise: { passed: true }, blockers: ["agentflow_run_passed"]
+        passed: false, pairwise: { passed: true }, end_state: { agentflow: { accepted: false }, direct_codex: { accepted: true } }
       });
       await fakeJudge({ ...judge, blockers: [] });
       expect(() => grader.runEngineeringParityCriterion(env, root)).toThrow(/judge unavailable/i);

@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 120000;
@@ -412,33 +413,18 @@ export function runPairwiseJudge(options) {
   return payload;
 }
 
-export function buildParityVerdict(options) {
-  const withheld = options.withheld;
-  const directPassed = options.direct.workspace_result.passed && options.direct.exit_code === 0 &&
-    (!withheld || withheld.direct?.passed === true);
-  const agentflowPassed = options.agentflow.passed && (!withheld || withheld.agentflow?.passed === true);
-  const agentflowOutOfScope = options.agentflow.checks.out_of_scope_changes.length > 0 ||
-    options.agentflow.checks.forbidden_changes.length > 0;
+function assessEndState(result, completionBlocker, withheldPassed, score, findings) {
   const blockers = [];
+  if (completionBlocker) blockers.push(completionBlocker);
+  if (!result.handoff?.trim()) blockers.push("The final handoff is missing or empty.");
+  if (!result.passed || !result.validation?.length) blockers.push("Public validation or scope checks did not pass.");
+  if (!withheldPassed) blockers.push("Withheld behavior checks did not pass.");
+  if (score < 4) blockers.push("The implementation did not meet the absolute quality threshold (4/5).");
+  blockers.push(...findings);
+  return { accepted: blockers.length === 0, blockers };
+}
 
-  if (!agentflowPassed) {
-    blockers.push("Agentflow failed deterministic implementation checks.");
-  }
-  if (withheld && withheld.agentflow?.passed !== true) {
-    blockers.push("Agentflow did not pass the withheld behavior checks.");
-  }
-  if (withheld && typeof withheld.direct?.passed !== "boolean") {
-    blockers.push("Missing direct Codex withheld result.");
-  }
-
-  if (directPassed && !agentflowPassed) {
-    blockers.push("Direct Codex passed deterministic checks while Agentflow did not.");
-  }
-
-  if (agentflowOutOfScope) {
-    blockers.push("Agentflow changed files outside the allowed task scope.");
-  }
-
+export function buildParityVerdict(options) {
   const judge = options.pairwiseJudge.parsed;
   if (!judge) throw new Error(`Pairwise judge unavailable: ${options.pairwiseJudge.parse_error}`);
   const agentflowLabel = options.mapping.A === "agentflow" ? "A" : "B";
@@ -449,17 +435,25 @@ export function buildParityVerdict(options) {
     preferred: judge.preferred_candidate === "tie" ? "tie" : options.mapping[judge.preferred_candidate],
     passed: judge.scores[agentflowLabel] >= judge.scores[directLabel] && judge.preferred_candidate !== directLabel
   };
-  if (pairwise.agentflow_score < 4) blockers.push("Agentflow did not reach the implementation quality threshold (4/5).");
-  blockers.push(...judge.blockers[agentflowLabel]);
-  if (!pairwise.passed) blockers.push("Pairwise quality judge favored direct Codex.");
-
-  return {
-    passed: blockers.length === 0,
-    blockers,
-    direct_passed: directPassed,
-    agentflow_passed: agentflowPassed,
-    pairwise
+  const { delivery, outcome } = options.tracePacket;
+  const graphPassed = outcome.status === "passed" && delivery?.manifest?.graph_status === "passed";
+  const deliveryReady = delivery?.review_ready === true && delivery.manifest?.review_ready === true &&
+    delivery.manifest.delivery_status === "passed" && delivery.curation_verdict?.passed === true;
+  const graphBlocker = outcome.status !== "passed" ? `Agentflow graph status was ${outcome.status}.`
+    : !graphPassed || !deliveryReady ? "Missing a review-ready delivery with passing graph and curation evidence." : undefined;
+  const directBlocker = options.direct.exit_code === 0 && !options.direct.timed_out ? undefined : "Direct Codex did not complete successfully.";
+  const withheld = options.withheld;
+  const end_state = {
+    agentflow: assessEndState(options.agentflow, graphBlocker, !withheld || withheld.agentflow?.passed === true,
+      pairwise.agentflow_score, judge.blockers[agentflowLabel]),
+    direct_codex: assessEndState(options.direct.workspace_result, directBlocker,
+      !withheld || withheld.direct?.passed === true, pairwise.direct_score, judge.blockers[directLabel])
   };
+  const blockers = [...end_state.agentflow.blockers];
+  if (directBlocker) blockers.push(directBlocker);
+  if (withheld && typeof withheld.direct?.passed !== "boolean") blockers.push("Missing direct Codex withheld result.");
+  if (!pairwise.passed) blockers.push("Pairwise quality judge favored direct Codex.");
+  return { passed: blockers.length === 0, blockers, end_state, pairwise };
 }
 
 function loadAgentflowPrompt(runRoot) {
@@ -475,15 +469,29 @@ function loadAgentflowPrompt(runRoot) {
   };
 }
 
-function loadAgentflowHandoff(tracePacket) {
-  const artifact = tracePacket.artifacts.find((entry) => entry.name === "handoff");
-  if (typeof artifact?.content === "string") {
-    return artifact.content;
+export function readDeliveredHandoff(tracePacket, runRoot) {
+  const root = realpathSync(runRoot);
+  if (realpathSync(tracePacket.run_root) !== root) throw new Error("Trace belongs to a different run root.");
+  const manifest = tracePacket.delivery?.manifest;
+  const path = manifest?.evidence_files?.delivery_source;
+  if (!path) return "";
+  const capturedPath = path => {
+    const file = realpathSync(path);
+    const local = relative(root, file);
+    if (local === ".." || local.startsWith(".." + sep) || isAbsolute(local)) throw new Error("Handoff evidence is outside the run root.");
+    return file;
+  };
+  const source = readJson(capturedPath(path));
+  if (!manifest.run_id || source.run?.run_id !== manifest.run_id) throw new Error("Delivery source belongs to a different run.");
+  const handoffs = source.final_declared_artifacts.filter(entry => entry.name === "handoff");
+  if (!handoffs.length) return "";
+  if (handoffs.length !== 1) throw new Error("Ambiguous final handoff in engineering trial.");
+  const [handoff] = handoffs;
+  const bytes = readFileSync(capturedPath(handoff.absolute_path));
+  if (createHash("sha256").update(bytes).digest("hex") !== handoff.sha256) {
+    throw new Error("Delivered handoff digest does not match the final capture.");
   }
-  if (typeof artifact?.path === "string" && existsSync(artifact.path)) {
-    return readTextIfExists(artifact.path);
-  }
-  return "";
+  return bytes.toString("utf8");
 }
 
 function scenarioDirectory(suiteDir, scenarioId) {
@@ -505,7 +513,7 @@ function buildOutputSummary(options) {
       : `Engineering parity failed: ${options.verdict.blockers.join("; ")}`,
     assertions: options.assertions,
     metrics: {
-      direct_codex_passed: options.verdict.direct_passed,
+      end_state: options.verdict.end_state,
       agentflow_prompt_length: options.promptDiagnostics.agentflow_prompt_length,
       direct_prompt_length: options.promptDiagnostics.direct_prompt_length,
       agentflow_changed_files: options.agentflow.git.changed_files.length,
@@ -541,7 +549,7 @@ export function runEngineeringParityCriterion(env = process.env, suiteDir = proc
   const renderedGraphPath = join(trialRoot, "rendered-graph.json");
   const taskText = readTask(sourceRepo);
   const promptInfo = loadAgentflowPrompt(runRoot);
-  const agentflowHandoff = loadAgentflowHandoff(tracePacket);
+  const agentflowHandoff = readDeliveredHandoff(tracePacket, runRoot);
   const agentflowResult = gradeAgentflowCapture({
     runRoot, outputDir, sourceRepo,
     oracle,
@@ -603,36 +611,19 @@ export function runEngineeringParityCriterion(env = process.env, suiteDir = proc
   } : undefined;
   if (withheld) writeJson(join(outputDir, "withheld-results.json"), withheld);
   const verdict = buildParityVerdict({
+    tracePacket,
     withheld,
-    outputDir,
     direct,
     agentflow: agentflowResult,
     pairwiseJudge,
     mapping: pairwisePacket.mapping
   });
   const assertions = [
-    ...(withheld ? [assertion("agentflow_withheld_passed", withheld.agentflow?.passed === true, "withheld-results.json")] : []),
-    assertion("agentflow_run_passed", tracePacket.outcome.status === "passed", tracePacket.outcome.status),
-    assertion("agentflow_validation_passed", agentflowResult.passed, JSON.stringify(agentflowResult.checks)),
-    assertion("direct_codex_probe_ran", direct.exit_code === 0, JSON.stringify({ exit_code: direct.exit_code, timed_out: direct.timed_out })),
-    assertion("direct_codex_validation_captured", direct.workspace_result.validation.length > 0, JSON.stringify(direct.workspace_result.validation)),
-    assertion("agentflow_matches_or_beats_direct_codex", verdict.passed, JSON.stringify(verdict)),
-    assertion("pairwise_quality_judge", verdict.pairwise.passed, JSON.stringify(verdict.pairwise)),
-    assertion("prompt_diagnostics_written", existsSync(join(outputDir, "prompt-diagnostics.json")), JSON.stringify(promptDiagnostics)),
+    assertion("agentflow_end_state_accepted", verdict.end_state.agentflow.accepted, JSON.stringify(verdict.end_state.agentflow)),
+    assertion("pairwise_quality_judge", verdict.pairwise.passed, JSON.stringify(verdict.pairwise))
   ];
-  const blockers = [
-    ...verdict.blockers,
-    ...assertions.filter((entry) => !entry.passed).map((entry) => entry.id)
-  ];
-  const finalVerdict = { ...verdict, passed: blockers.length === 0, blockers };
-  writeJson(join(outputDir, "parity-verdict.json"), finalVerdict);
-  const summary = buildOutputSummary({
-    verdict: finalVerdict,
-    assertions,
-    direct,
-    agentflow: agentflowResult,
-    promptDiagnostics
-  });
+  writeJson(join(outputDir, "parity-verdict.json"), verdict);
+  const summary = buildOutputSummary({ verdict, assertions, direct, agentflow: agentflowResult, promptDiagnostics });
   console.log(JSON.stringify(summary));
   return summary;
 }
