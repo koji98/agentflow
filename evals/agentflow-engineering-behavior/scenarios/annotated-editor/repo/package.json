@@ -1,0 +1,8 @@
+{
+  "name": "annotated-editor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

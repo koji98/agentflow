@@ -52,6 +52,7 @@ Use this skill for `agentflow eval`. Use `agentflow-authoring` for graph authori
 - A trial is scenario x variant x run number. Use repeated trials when model variance matters.
 - Expected `paused` outcomes require a typed runtime authority request, such as a missing credential or planned checkpoint. Graph-contract, policy, scope, or underspecified-intent gaps should normally be expected `failed` outcomes with evidence.
 - Required deterministic criteria override quality scores.
+- Give workers and judges the same requirements. Describe each distinct outcome the user needs in the shared task. Keep probe inputs private when useful, and tie each expected result to a stated outcome or an established repository contract.
 - Verifier, judge, parser, harness, or tool substrate failures must be reported separately from product correctness so they route to infrastructure/recovery fixes.
 - Agentflow is generic. Do not tune prompts, graphs, or rubrics to satisfy one eval's hidden expectation if the change would make ordinary user workflows worse.
 - Capability suites should include difficult tasks and may start below 100%. Regression suites should target near-100% pass rates for behavior that must not drift.

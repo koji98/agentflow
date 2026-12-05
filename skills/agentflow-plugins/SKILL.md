@@ -5,7 +5,7 @@ description: Use when creating, reviewing, resolving, or consuming Agentflow plu
 
 # Agentflow Plugins
 
-Plugins package reusable team workflows and CLI tools for supervised Agentflow runs. They resolve from Git or local folders, pin through `agentflow.plugins.lock.json`, and compile into normal Agentflow runtime behavior.
+Plugins package reusable team workflows and CLI tools for supervised Agentflow runs. They resolve from Git or local folders and pin through `task-runtime.plugins.lock.json`. Put native Codex MCP settings in the consuming graph under `profiles.<name>.harness_config.codex.mcp_servers`.
 
 ## Must Know
 

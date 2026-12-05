@@ -8,19 +8,20 @@ Validation command: `npm test`
 
 - Implement `createWorkflowRunner(definition, runners)` in `src/orchestrator.js`.
 - Implement `formatWorkflowReport(result)` in `src/report.js`.
-- Do not change `task.md`, `package.json`, or tests.
+- Limit edits to these two source files.
 
 ## Workflow Definition
 
 `definition.tasks` is an array of task records:
 
-- `id`: unique task id.
+- `id`: unique nonblank string that identifies the task.
 - `run`: key used to find a runner function in the `runners` object.
-- `deps`: optional array of task ids that must pass first.
+- `deps`: optional array of exact string IDs of tasks that must pass first.
 - `retries`: optional number of retries after the first failed attempt.
 
 Validate during `createWorkflowRunner`:
 
+- reject non-string or blank task IDs and non-string dependency IDs before execution. Match IDs exactly without coercion.
 - duplicate task ids throw an error mentioning duplicate ids;
 - unknown dependency ids throw an error mentioning unknown dependencies;
 - missing runner keys throw an error mentioning runner;
@@ -33,6 +34,7 @@ Validate during `createWorkflowRunner`:
 - Run tasks only after all dependencies pass.
 - Preserve deterministic dependency order from the original `definition.tasks` order.
 - Each runner receives `(context, task)` where `context` includes the original input fields and a `results` object containing successful prior task results by id.
+- Runner results are JSON values. If an attempt changes its `context.results` and throws, retries, later tasks and the final report must see the original successful results, including nested values.
 - Record `order` as the ids of tasks that actually ran.
 - Retry a failed task until it passes or its retry budget is exhausted.
 - A task with `retries: 2` may run up to three attempts total.
@@ -53,8 +55,9 @@ The final result should include:
 - a line containing `Workflow status: <status>`;
 - a line containing `Run order: <ids>` where ids are joined by ` -> `, or `none` when no tasks ran;
 - a table with task id, status, attempts, and detail;
-- failed task details should include the error message;
-- skipped task details should include the dependency ids that caused the skip.
+- failed task details should convey the complete error message.
+- task IDs and errors containing Markdown punctuation should remain legible as literal text when rendered;
+- distinct task IDs must remain distinguishable throughout the rendered report. A reader must be able to identify exactly which dependencies caused each skip.
 
 ## Suggested Work Order
 

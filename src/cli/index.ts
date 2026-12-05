@@ -126,7 +126,7 @@ const starterGraph = {
   },
   defaults: { workspace_backend: "worktree" },
   profiles: {
-    default: { harness: "codex-cli", sandbox: "workspace-write" },
+    default: { harness: "codex-cli", sandbox: "read-only" },
     supervisor: { harness: "codex-cli", sandbox: "read-only" }
   },
   supervision: { profile: "supervisor", max_total_interventions: 2 },
@@ -138,7 +138,7 @@ const starterGraph = {
         type: "agent",
         id: "survey",
         intent: {
-          goal: "Read the contributor instructions and verify setup and test commands against the repository.",
+          goal: "Return a Markdown contributor guide in your final response. Verify setup and test instructions against the repository files.",
           acceptance_criteria: ["Cite the file supporting each command and flag any missing or conflicting instructions."]
         },
         support: {
@@ -149,21 +149,7 @@ const starterGraph = {
             what: "The project's introduction and advertised setup steps.",
             why: "Compare the documented entry points with the commands the repository actually provides."
           }]
-        },
-        artifacts: {
-          guide: { from: "output_dir", path: "contributor-guide.md", description: "A Markdown guide with evidence-backed commands and documentation gaps." }
         }
-      },
-      {
-        type: "check",
-        id: "tracked_files_unchanged",
-        intent: {
-          goal: "Confirm that the survey preserved tracked repository files.",
-          acceptance_criteria: ["Tracked files in the survey worktree match HEAD."]
-        },
-        check_kind: "deterministic",
-        command: "git",
-        args: ["diff", "--exit-code", "HEAD", "--"]
       }
     ]
   }

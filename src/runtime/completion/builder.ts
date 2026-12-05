@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { access, readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
 
+import { withFileLock } from "../../artifacts/file_lock.js";
+import { writeJson } from "../../artifacts/json.js";
 import { resolveSubpathWithinRoot } from "../../path_rules.js";
 import {
   resolveExecutionArtifactsDirectory,
@@ -36,8 +38,7 @@ import {
   type OperatorObservation,
   type RuntimeLogEntry,
   type RuntimeMilestone,
-  type RuntimeMilestoneLogEntry,
-  type RuntimeMilestoneState
+  type RuntimeMilestoneLogEntry
 } from "./types.js";
 
 interface ArtifactInspection {
@@ -406,7 +407,8 @@ function normalizeMilestoneLog(value: unknown): RuntimeMilestoneLogEntry | undef
   const kind = hasMilestoneLogKind(hasOwnString(value, "kind"));
   const summary = hasOwnString(value, "summary");
   const logId = hasOwnString(value, "log_id");
-  if (!kind || !summary || !logId) {
+  const createdAt = hasOwnString(value, "created_at");
+  if (!kind || !summary || !logId || !createdAt || !Number.isFinite(Date.parse(createdAt))) {
     return undefined;
   }
   const evidence = hasOwnString(value, "evidence");
@@ -419,7 +421,7 @@ function normalizeMilestoneLog(value: unknown): RuntimeMilestoneLogEntry | undef
     ...(evidence ? { evidence } : {}),
     ...(command ? { command } : {}),
     ...(result ? { result } : {}),
-    created_at: hasOwnString(value, "created_at") ?? new Date().toISOString()
+    created_at: createdAt
   };
 }
 
@@ -472,29 +474,25 @@ function normalizeMilestone(value: unknown): RuntimeMilestone | undefined {
   return milestone;
 }
 
-async function readMilestones(options: BuildCompletionPacketOptions): Promise<RuntimeMilestone[]> {
-  let raw: string;
-  try {
-    raw = await readFile(milestonePath(options.runRoot, options.attempt.execution_id, options.runtimeDir), "utf8");
-  } catch {
-    return [];
-  }
+export function normalizeExecutionMilestones(value: unknown, executionId: string): RuntimeMilestone[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap(entry => {
+    const milestone = normalizeMilestone(entry);
+    return milestone?.execution_id === executionId ? [milestone] : [];
+  });
+}
+
+export async function readExecutionMilestones(runRoot: string, executionId: string, runtimeDir?: string): Promise<RuntimeMilestone[] | undefined> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(await readFile(milestonePath(runRoot, executionId, runtimeDir), "utf8"));
   } catch {
-    return [];
+    return undefined;
   }
-  if (!isRecord(parsed) || parsed.version !== "1" || parsed.execution_id !== options.attempt.execution_id) {
-    return [];
+  if (!isRecord(parsed) || parsed.version !== "1" || parsed.execution_id !== executionId) {
+    return undefined;
   }
-  const state = parsed as Partial<RuntimeMilestoneState>;
-  return Array.isArray(state.milestones)
-    ? state.milestones.flatMap((entry) => {
-        const normalized = normalizeMilestone(entry);
-        return normalized ? [normalized] : [];
-      })
-    : [];
+  return normalizeExecutionMilestones(parsed.milestones, executionId);
 }
 
 async function orientationSummary(options: BuildCompletionPacketOptions): Promise<CompletionOrientationSummary> {
@@ -1104,7 +1102,7 @@ export async function buildCompletionPacket(options: BuildCompletionPacketOption
 
   const logs = await readRuntimeLogs(options.runRoot, options.attempt.execution_id, options.runtimeDir);
   const orientation = await orientationSummary(options);
-  const milestones = milestoneSummary(await readMilestones(options));
+  const milestones = milestoneSummary(await readExecutionMilestones(options.runRoot, options.attempt.execution_id, options.runtimeDir) ?? []);
   const activeBlockers = logs.filter((log) =>
     log.type === "finding" &&
     (log.finding_kind === "blocker" || log.blocking === true)
@@ -1182,8 +1180,18 @@ export async function buildCompletionPacket(options: BuildCompletionPacketOption
   };
 }
 
-export async function persistCompletionPacket(packet: CompletionPacket): Promise<string> {
-  await mkdir(dirname(packet.packet_path), { recursive: true });
-  await writeFile(packet.packet_path, `${JSON.stringify(packet, null, 2)}\n`, "utf8");
-  return packet.packet_path;
+export function withCompletionLock<T>(executionDir: string, operation: () => Promise<T>): Promise<T> {
+  return withFileLock(`${completionPacketPath(executionDir)}.lock`, operation);
+}
+
+export async function finalizeCompletionPacket(
+  options: BuildCompletionPacketOptions,
+  transform?: (packet: CompletionPacket) => CompletionPacket
+): Promise<CompletionPacket> {
+  return withCompletionLock(options.attempt.execution_dir, async () => {
+    const packet = await buildCompletionPacket(options);
+    const final = transform ? transform(packet) : packet;
+    await writeJson(final.packet_path, final);
+    return final;
+  });
 }

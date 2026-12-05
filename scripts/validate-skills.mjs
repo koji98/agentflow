@@ -26,8 +26,7 @@ const requiredSkillReferences = {
   ],
   "agentflow-intake": [
     "workflow-brief.md",
-    "assurance-profiles.md",
-    "grill-questions.md"
+    "assurance-profiles.md"
   ],
   "agentflow-operations": [
     "validation-launch-resume.md",
@@ -167,19 +166,6 @@ const runtimeProseRequiredPhrases = [
   "context `what` / `why`",
   "artifact `description`"
 ];
-const intakeGrillRequiredPhrases = {
-  "skills/agentflow-intake/SKILL.md": [
-    "at most 3 rounds",
-    "at most 10 questions per round",
-    "Do not exceed 30 total grill questions"
-  ],
-  "skills/agentflow-intake/references/grill-questions.md": [
-    "## Bounded Grill-Me Protocol",
-    "Run at most 3 rounds",
-    "Ask at most 10 questions per round",
-    "Stop early when the workflow brief is coherent enough for authoring"
-  ]
-};
 const graphSemanticsRequiredPhrases = {
   "skills/agentflow-authoring/references/runtime-prose-field-guide.md": [
     "graph-construction semantics never belong in prompt-facing graph fields",
@@ -459,29 +445,6 @@ async function validateSkills() {
     missingConstraintGuidance.length === 0
       ? 'Authoring and review guidance requires graph and node constraints to start with "Do not".'
       : `Missing Do not constraint guidance in: ${missingConstraintGuidance.join(", ")}`
-  );
-
-  const missingIntakeGrillGuidance = [];
-
-  for (const [file, phrases] of Object.entries(intakeGrillRequiredPhrases)) {
-    if (!await fileExists(file)) {
-      missingIntakeGrillGuidance.push(file);
-      continue;
-    }
-    const text = await readText(file);
-    for (const phrase of phrases) {
-      if (!text.includes(phrase)) {
-        missingIntakeGrillGuidance.push(`${file}: ${phrase}`);
-      }
-    }
-  }
-
-  record(
-    "bounded intake grill protocol",
-    missingIntakeGrillGuidance.length === 0,
-    missingIntakeGrillGuidance.length === 0
-      ? "Intake guidance requires at most 3 grill rounds of at most 10 questions and stops early when aligned."
-      : `Missing bounded intake grill guidance: ${missingIntakeGrillGuidance.join("; ")}`
   );
 
   const missingGraphSemanticsGuidance = [];

@@ -476,6 +476,16 @@ export function classifyNodeFailure(input: {
   }
 
   const runtimeFailureCode = readRuntimeFailureCode(input);
+  if (runtimeFailureCode === "verification_substrate_failure" && input.attempt.metadata?.outcome_verification) {
+    return classifyResult({
+      class: "diagnostic_needed",
+      summary: "The outcome verifier exhausted its retries on the completed worker evidence.",
+      retryable: false,
+      recommended_action: "fail",
+      gather_plan: noGatherPlan(),
+      evidence: { ...evidence, verification_substrate_failure: true }
+    });
+  }
   if (runtimeFailureCode) {
     return classifyRuntimeFailureCode({
       code: runtimeFailureCode,

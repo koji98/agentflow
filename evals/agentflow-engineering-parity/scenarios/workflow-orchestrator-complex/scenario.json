@@ -22,12 +22,12 @@
       "Agentflow underperforms the direct Codex baseline on deterministic or quality evidence",
       "Agentflow prompt surfaces leak graph mechanics or add avoidable context noise"
     ],
-    "tweak_signal": "Inspect Agentflow versus direct Codex deltas, final validation behavior, item-level evidence, prompt diagnostics, scope control, and handoff quality before changing prompt packs or managed-pattern behavior."
+    "tweak_signal": "Inspect Agentflow versus direct Codex deltas, final validation behavior, worker evidence, prompt diagnostics, scope control, and handoff quality before changing prompt packs or managed-pattern behavior."
   },
   "workflow": {
     "graph_template": "graph.template.json",
     "harness": "codex-cli",
-    "workspace_backend": "inplace"
+    "workspace_backend": "worktree"
   },
   "environment": {
     "repo": "repo",

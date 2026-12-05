@@ -1249,7 +1249,7 @@ describe("runtime pattern_work_list", () => {
     expect(firstItemPrompt).toContain('"passed": ["<short evidence string>"]');
     expect(firstItemPrompt).toContain('"failed_then_fixed": []');
     expect(firstItemPrompt).toContain("Use failed_then_fixed, not fixed.");
-    expect(firstItemPrompt).toContain("add/edit tests only when the task asks or repo contract expects them");
+    expect(firstItemPrompt).toContain("Keep changes within its scope.");
     expect(firstItemPrompt).toContain("Do not use field item_id.");
     const publishAttempt = attempts.find((attempt) => attempt.authored_id === "deliver");
     const workItems = JSON.parse(await readFile(publishAttempt!.artifacts.work_items, "utf8")) as {

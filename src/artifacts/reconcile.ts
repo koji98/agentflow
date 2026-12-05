@@ -275,6 +275,15 @@ function needsRunRecordRepair(
   );
 }
 
+export async function readCurrentRunRecord(runRoot: string): Promise<RunRecord> {
+  const record = await readRunRecord(runRoot);
+  if (isTerminalRunStatus(record.status) || await isRecordedRunOwnerActive(record) !== false) {
+    return record;
+  }
+  await reconcileRunArtifacts(runRoot);
+  return readRunRecord(runRoot);
+}
+
 export async function reconcileRunArtifacts(runRoot: string, lock?: RunWriteLock): Promise<void> {
   lock?.assertHeldFor(runRoot);
   const paths = resolveRunArtifactPaths(runRoot);

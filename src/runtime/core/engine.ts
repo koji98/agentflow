@@ -34,6 +34,7 @@ import {
   resolveExecutionRuntimeVerifierPath,
   resolveInterventionDirectory
 } from "../../artifacts/paths.js";
+import { hasUsableCapturedAgentResponse, missingAgentResponseMessage } from "../attempt_evidence.js";
 import { renderRunSummary } from "../delivery/summary.js";
 import { writeDeliveryPackage, type DeliveryPackageManifest } from "../delivery/package.js";
 import {
@@ -105,8 +106,7 @@ import {
   type RuntimeFailureCode
 } from "../failure.js";
 import {
-  buildCompletionPacket,
-  persistCompletionPacket,
+  finalizeCompletionPacket,
   type CompletionManagedSummary,
   type CompletionPacket
 } from "../completion/index.js";
@@ -156,6 +156,7 @@ import {
 } from "../supervisor/recovery_runtime.js";
 
 export interface RuntimeNodeExecutionResult {
+  toolReceipts?: HarnessResult["toolReceipts"];
   status: "passed" | "failed" | "canceled";
   outcome?: GraphOutcome;
   result: unknown;
@@ -287,7 +288,6 @@ interface ArtifactRepairMetadata {
   missing_artifacts: string[];
 }
 
-const missingAgentResponseMessage = "No final response was captured from the agent harness.";
 
 class ArtifactMaterializationError extends Error {
   readonly repair_metadata: ArtifactRepairMetadata | undefined;
@@ -585,6 +585,12 @@ function computeReadyDeps(
   node: CompiledExecutableNode,
   iterationIndex?: number
 ): string[] | undefined {
+  // Passed intermediate steps can satisfy the graph edges while a scheduled repair is still running.
+  for (const repair of Object.values(session.supervisor.active_recovery_envelopes)) {
+    if (repair.symptom_compiled_id !== node.compiled_id || repair.compiled_id === node.compiled_id) continue;
+    const status = session.node_statuses.get(repair.compiled_id);
+    if (status === "pending" || status === "ready" || status === "running") return undefined;
+  }
   const incomingEdges = getIncomingEdges(topology, node.compiled_id);
 
   if (incomingEdges.length === 0) {
@@ -3069,6 +3075,7 @@ async function defaultAgentExecutor(
       metadata
     },
     stdout: harnessResult.stdout,
+    toolReceipts: harnessResult.toolReceipts,
     stderr: harnessResult.stderr,
     agent_response: harnessResult.transcript?.last_message ?? harnessResult.stdout ?? "",
     metadata
@@ -3293,23 +3300,6 @@ async function copyManagedArtifactForwards(options: {
   }
 }
 
-async function hasUsableCapturedAgentResponse(
-  automaticArtifacts: Record<string, string>
-): Promise<boolean> {
-  const agentResponsePath = automaticArtifacts.agent_response;
-  if (!agentResponsePath) {
-    return false;
-  }
-
-  try {
-    const agentResponse = await readFile(agentResponsePath, "utf8");
-    const trimmedResponse = agentResponse.trim();
-    return trimmedResponse.length > 0 && trimmedResponse !== missingAgentResponseMessage;
-  } catch {
-    return false;
-  }
-}
-
 async function materializeDeclaredArtifactsWithRepair(options: {
   node: CompiledExecutableNode;
   attempt: RuntimeNodeAttempt;
@@ -3353,7 +3343,7 @@ async function materializeDeclaredArtifactsWithRepair(options: {
       throw error;
     }
 
-    if (!(await hasUsableCapturedAgentResponse(options.automaticArtifacts))) {
+    if (!(await hasUsableCapturedAgentResponse(options.automaticArtifacts.agent_response))) {
       throw new ArtifactMaterializationError(
         `Agent harness produced no final response while required declared artifacts are missing: ${missingArtifacts.map((artifact) => `${artifact.name} at ${artifact.path}`).join(", ")}. This is a harness/no-op failure, not an artifact repair candidate.`,
         {
@@ -3677,7 +3667,7 @@ async function buildAndPersistAttemptCompletionPacket(options: {
     attempt: packetAttempt,
     artifacts: options.artifacts
   });
-  const packet = await buildCompletionPacket({
+  return finalizeCompletionPacket({
     runRoot: options.runRoot,
     node: options.node,
     attempt: packetAttempt,
@@ -3688,8 +3678,6 @@ async function buildAndPersistAttemptCompletionPacket(options: {
     ...(managed ? { managed } : {}),
     ...(options.supervisorRecoveryEnvelope ? { supervisorRecoveryEnvelope: options.supervisorRecoveryEnvelope } : {})
   });
-  await persistCompletionPacket(packet);
-  return packet;
 }
 
 async function executeNode(
@@ -3805,6 +3793,7 @@ async function executeNode(
       };
     }
     const guidance = session.supervisor.operator_guidance?.compiled_id === node.compiled_id ? session.supervisor.operator_guidance : undefined;
+    const interruptedAttempt = session.interrupted_attempts?.get(node.compiled_id);
     context = await resolveExecutionContext({
       compiled_graph: session.graph,
       node,
@@ -3814,9 +3803,11 @@ async function executeNode(
       repo_workspaces: executionRepoWorkspaces,
       attempts: session.attempts,
       ...(guidance ? { operator_guidance: guidance } : {}),
+      ...(interruptedAttempt ? { interrupted_attempt: interruptedAttempt } : {}),
       ...(activeRecoveryEnvelope ? { recovery_envelope: activeRecoveryEnvelope } : {})
     });
 
+    session.interrupted_attempts?.delete(node.compiled_id);
     if (guidance) delete session.supervisor.operator_guidance;
 
     await copyManagedArtifactForwards({
@@ -4076,6 +4067,13 @@ async function executeNode(
       && !materialized.canceled
       && !usedCustomAgentExecutor
     ) {
+      const verifierEventContext = {
+        compiled_id: node.compiled_id,
+        execution_id: attempt.execution_id,
+        repeat_scope_id: attempt.repeat_scope_id,
+        iteration_index: attempt.iteration_index,
+        attempt_index: attempt.attempt_index
+      };
       await emitEvent(
         session,
         writer,
@@ -4086,17 +4084,12 @@ async function executeNode(
         {
           verifier_kind: "outcome"
         },
-        {
-          compiled_id: node.compiled_id,
-          execution_id: attempt.execution_id,
-          repeat_scope_id: attempt.repeat_scope_id,
-          iteration_index: attempt.iteration_index,
-          attempt_index: attempt.attempt_index
-        }
+        verifierEventContext
       );
       const supervisorHarness = resolveSupervisorHarness(session, node, options.harnesses);
       const harnessName = supervisorHarness.harnessName;
       const verifierHarness = supervisorHarness.harness;
+      let verificationError: string | undefined;
 
       if (!verifierHarness) {
         const message = `Outcome verification requires harness "${harnessName ?? "unknown"}" but it is not available.`;
@@ -4135,6 +4128,11 @@ async function executeNode(
       } else {
         const contextManifestText = await readContextManifestContent(context.manifest_path);
         outcomeVerification = await runOutcomeVerification({
+          toolReceipts: result.toolReceipts,
+          onRetry: async retry => {
+            await emitEvent(session, writer, runOwner, events, options.on_event, "verification.retry",
+              { verifier_kind: "outcome", ...retry }, verifierEventContext);
+          },
           graph: session.graph,
           node: node as CompiledAgentNode,
           attempt,
@@ -4153,6 +4151,11 @@ async function executeNode(
           baseEnv: options.environment ?? process.env,
           ...(signal ? { signal } : {}),
           runtimeDir: join(options.run_root, "runtime")
+        }).catch((error: unknown) => {
+          // The worker has completed. Keep its result and artifacts when
+          // preparing or recording the verdict fails.
+          verificationError = `Outcome verification did not finish: ${error instanceof Error ? error.message : String(error)}`;
+          return undefined;
         });
       }
 
@@ -4165,19 +4168,13 @@ async function executeNode(
         "verification.completed",
         {
           verifier_kind: "outcome",
-          passed: outcomeVerification.passed,
-          summary: outcomeVerification.summary
+          passed: outcomeVerification?.passed ?? false,
+          summary: outcomeVerification?.summary ?? verificationError
         },
-        {
-          compiled_id: node.compiled_id,
-          execution_id: attempt.execution_id,
-          repeat_scope_id: attempt.repeat_scope_id,
-          iteration_index: attempt.iteration_index,
-          attempt_index: attempt.attempt_index
-        }
+        verifierEventContext
       );
 
-      await emitEvent(
+      if (outcomeVerification) await emitEvent(
         session,
         writer,
         runOwner,
@@ -4193,28 +4190,14 @@ async function executeNode(
           parse_status: outcomeVerification.verifier_metadata.parse_status,
           duration_ms: outcomeVerification.verifier_metadata.duration_ms
         },
-        {
-          compiled_id: node.compiled_id,
-          execution_id: attempt.execution_id,
-          repeat_scope_id: attempt.repeat_scope_id,
-          iteration_index: attempt.iteration_index,
-          attempt_index: attempt.attempt_index
-        }
+        verifierEventContext
       );
 
-      if (!outcomeVerification.passed) {
-        const verifierFailureCode: RuntimeFailureCode | undefined =
-          outcomeVerification.verifier_metadata.failure_code ??
-          (outcomeVerification.blockers.some((blocker) => blocker.category === "verifier_unavailable")
-            ? "verifier_unavailable"
-            : undefined);
-        const verifierPayload = {
-          passed: false,
-          summary: outcomeVerification.summary,
-          blockers: outcomeVerification.blockers,
-          findings: outcomeVerification.findings,
-          verifier_metadata: outcomeVerification.verifier_metadata
-        };
+      if (signal?.aborted || outcomeVerification?.verifier_metadata.canceled) {
+        result = { ...result, status: "canceled" };
+        delete result.outcome;
+      } else if (!outcomeVerification?.passed) {
+        const verifierFailureCode = outcomeVerification ? outcomeVerification.verifier_metadata.failure_code : "verifier_unavailable";
         const previousResult = isRecord(result.result) ? result.result : {};
         result = {
           ...result,
@@ -4222,12 +4205,15 @@ async function executeNode(
           outcome: "failed",
           metadata: {
             ...(result.metadata ?? {}),
-            ...(verifierFailureCode ? { failure_code: verifierFailureCode } : {})
+            ...(verificationError ? { error: verificationError } : {}),
+            ...(verifierFailureCode ? { failure_code: verifierFailureCode } : {}),
+            ...(outcomeVerification?.verifier_metadata.authority_requests
+              ? { authority_requests: outcomeVerification.verifier_metadata.authority_requests } : {})
           },
           result: {
             ...previousResult,
             ...(verifierFailureCode ? { failure_code: verifierFailureCode } : {}),
-            outcome_verification: verifierPayload
+            ...(outcomeVerification ? { outcome_verification: outcomeVerification } : { error: verificationError })
           }
         };
       }
@@ -4952,6 +4938,7 @@ async function finalizeRun(
     });
     deliveryManifest = await writeDeliveryPackage({
       run_root: writer.run_root,
+      ...(deliveryOptions.signal ? { signal: deliveryOptions.signal } : {}),
       graph: session.graph,
       state,
       attempts,
@@ -5354,6 +5341,10 @@ async function executeRunLoop(
       outcome
     });
 
+    // A sibling may finish while the scheduler is draining a stopped run.
+    const statusAtCompletion = session.status;
+    if (statusAtCompletion !== "running") continue;
+
     if (outcome === "passed") {
       const recoveryChain = session.supervisor.active_recovery_chains[node.compiled_id];
       if (recoveryChain) {
@@ -5396,7 +5387,9 @@ async function executeRunLoop(
     const repeatScopeId = node.repeat_scope_id;
     const repeatScope = repeatScopeId ? session.repeat_scopes.get(repeatScopeId) : undefined;
 
-    if (repeatScope && repeatScopeId && attempt.iteration_index !== undefined) {
+    const verifierFailed = attempt.metadata.failure_code === "verifier_unavailable" ||
+      (attempt.metadata.outcome_verification !== undefined && attempt.metadata.failure_code === "verification_substrate_failure");
+    if (!verifierFailed && repeatScope && repeatScopeId && attempt.iteration_index !== undefined) {
       const until = node.compiled_id === repeatScope.until_compiled_id;
       const bodyFailed = !until && outcome === "failed" && !hasFailureContinuation(topology, node)
         && !hasActiveExecutionInRepeatIteration(activeExecutions, repeatScopeId, attempt.iteration_index);
@@ -5469,7 +5462,7 @@ async function executeRunLoop(
       }
     }
 
-    if (outcome === "failed" && !hasFailureContinuation(topology, node)) {
+    if (outcome === "failed" && (verifierFailed || !hasFailureContinuation(topology, node))) {
       const retried = await handleFailedNodeWithSupervisor({
         runOptions: options,
         session,

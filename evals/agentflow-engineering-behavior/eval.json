@@ -1,0 +1,50 @@
+{
+  "version": "1",
+  "suite_id": "agentflow-engineering-behavior",
+  "objective": "Compare supervised and direct implementations on frozen local engineering contracts with independent behavioral checks.",
+  "default_trials": 1,
+  "scenarios": [
+    "scenarios/stock-holds/scenario.json",
+    "scenarios/csv-stream/scenario.json",
+    "scenarios/search-pager/scenario.json",
+    "scenarios/annotated-editor/scenario.json",
+    "scenarios/telemetry-reassembly/scenario.json"
+  ],
+  "variants": [
+    "supervised.json"
+  ],
+  "criteria": [
+    {
+      "id": "outcome",
+      "kind": "outcome",
+      "required": true
+    },
+    {
+      "id": "artifact",
+      "kind": "artifact",
+      "required": true
+    },
+    {
+      "id": "workspace",
+      "kind": "workspace",
+      "required": true
+    },
+    {
+      "id": "delivery",
+      "kind": "delivery",
+      "required": true
+    },
+    {
+      "id": "engineering-parity",
+      "kind": "custom_script",
+      "command": "node grade.mjs",
+      "required": true,
+      "timeout_sec": 1800
+    }
+  ],
+  "thresholds": {
+    "pass_rate": 1,
+    "max_blocker_rate": 0,
+    "min_average_score": 4
+  }
+}

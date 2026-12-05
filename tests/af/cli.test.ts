@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -66,6 +67,13 @@ async function createRuntime(tempRoot: string, artifacts: Record<string, Artifac
         description: "Durable handoff."
     }
 }, metadataOverrides: Record<string, unknown> = {}): Promise<TestRuntimePaths> {
+    // Brokered fixtures install their own routing after creating the local runtime.
+    delete process.env.AGENTFLOW_AF_BROKER_DIR;
+    delete process.env.AGENTFLOW_AF_BROKER_CHILD;
+    delete process.env.AGENTFLOW_AF_RUNNER;
+    delete process.env.AGENTFLOW_AF_CLI;
+    delete process.env.AGENTFLOW_SPAWN_MODE;
+    delete process.env.AGENTFLOW_INTERNAL_HELPER_RUN;
     const root = join(tempRoot, "run");
     const runtimeDir = join(root, "runtime");
     const workspace = join(tempRoot, "workspace");
@@ -223,6 +231,19 @@ describe("af runtime CLI", () => {
         expect(completeCheck.exitCode).toBe(0);
         expect(completeCheck.stdout).toContain("af complete check");
     });
+    it("rejects changes once the runtime has finalized the attempt", async () => {
+        const runtime = await createRuntime(tempRoot);
+        process.env.AGENTFLOW_RUNTIME_METADATA = runtime.metadata;
+        const packetPath = join(dirname(runtime.output), "runtime", "completion-packet.json");
+        const finalPacket = JSON.stringify({ ready_for_verification: true });
+        await writeFile(packetPath, finalPacket);
+        await expect(withStdin("changed", () => executeAfCli(["artifact", "write", "handoff"])))
+            .rejects.toThrow("finalized the attempt");
+        await expect(executeAfCli(["milestone", "add", "--title", "Late edit", "--goal", "Change state"]))
+            .rejects.toThrow("finalized the attempt");
+        await executeAfCli(["complete", "check"]);
+        expect(await readFile(packetPath, "utf8")).toBe(finalPacket);
+    });
     it("exposes orient, milestone, completion, and stdin artifact commands through runtime metadata", async () => {
         const runtime = await createRuntime(tempRoot);
         process.env.AGENTFLOW_RUNTIME_METADATA = runtime.metadata;
@@ -312,16 +333,16 @@ describe("af runtime CLI", () => {
             completion_status: "ready_for_verification",
             ready_for_verification: true
         }));
+        const packetPath = join(dirname(runtime.output), "runtime", "completion-packet.json");
+        await expect(readFile(packetPath)).rejects.toMatchObject({ code: "ENOENT" });
         await expect(withStdin("late rewrite\n", () => executeAfCli(["artifact", "write", "handoff"])))
-            .rejects.toThrow("cannot run after af complete check reported ready_for_verification");
+            .resolves.toMatchObject({ exitCode: 0 });
         await expect(executeAfCli([
-            "milestone",
-            "add",
-            "--title",
-            "Late milestone",
-            "--goal",
-            "This should not mutate state after completion is ready."
-        ])).rejects.toThrow("cannot run after af complete check reported ready_for_verification");
+            "milestone", "log", "m1", "--kind", "validation", "--command", "npm run check",
+            "--result", "pass", "--summary", "Validated the corrected handoff after the first check."
+        ])).resolves.toMatchObject({ exitCode: 0 });
+        await expect(readFile(join(runtime.output, "handoff.md"), "utf8")).resolves.toBe("late rewrite\n");
+        expect((await executeAfCli(["complete", "check"])).exitCode).toBe(0);
         await appendOperatorObservation(runtime.root, createOperatorObservation({
             runId: "run-test",
             author: "human",
@@ -828,6 +849,7 @@ describe("af runtime CLI", () => {
                 do_not_redo: ["Do not rerun the entire implementation from scratch."],
                 required_next_action: "Repair the missing handoff artifact, then rerun completion.",
                 retry_directive: {
+                    repair_advice: "Check the existing parser against a second valid representation.",
                     summary: "The prior attempt completed the implementation but missed the handoff artifact.",
                     must_do: ["Write the missing handoff artifact."],
                     must_not_do: ["Do not rewrite validated source files."],
@@ -915,6 +937,7 @@ describe("af runtime CLI", () => {
         expect(orient.exitCode).toBe(0);
         expect(orient.stdout).toContain("Orientation mode: `recovery_focus`");
         expect(orient.stdout).toContain("## Retry Orientation");
+        expect(orient.stdout).toContain("### Investigator advice (optional)\nCheck the existing parser against a second valid representation.");
         expect(orient.stdout).toContain("This is a retry. The original task contract is unchanged.");
         expect(orient.stdout).toContain("Missing declared handoff artifact.");
         expect(orient.stdout).toContain("repair_artifacts");
@@ -1102,6 +1125,7 @@ describe("af runtime CLI", () => {
         await rm(brokerDir, { recursive: true, force: true });
     });
     it("preserves concurrent milestone logs and paired af tool logs", async () => {
+        process.env.AGENTFLOW_AF_BROKER_DIR = join(tempRoot, "enclosing-worker-broker");
         const runtime = await createRuntime(tempRoot);
         process.env.AGENTFLOW_RUNTIME_METADATA = runtime.metadata;
         await expect(executeAfCli([
@@ -1333,7 +1357,10 @@ describe("af runtime CLI", () => {
         ]);
         await expect(readFile(records[0]!.output_path!, "utf8")).resolves.toContain("# Task Orientation");
     });
-    it.each(["true", "false"])("spawns a helper with inherited network access %s and waits for its artifact", async (networkAccess) => {
+    it.each([
+        { networkAccess: "true", preview: true },
+        { networkAccess: "false", preview: false }
+    ])("finalizes the returned helper artifact with inherited network access $networkAccess (preview $preview)", async ({ networkAccess, preview }) => {
         const runtime = await createRuntime(tempRoot, undefined, { af_command_policy: "orchestrator" });
         const codexBin = join(tempRoot, "mock-codex.mjs");
         const argvPath = join(tempRoot, "helper-argv.json");
@@ -1347,7 +1374,8 @@ describe("af runtime CLI", () => {
             "const { milestone } = JSON.parse(execFileSync('af', ['milestone', 'add', '--title', 'Report', '--goal', 'Record findings']));",
             "execFileSync('af', ['milestone', 'complete', milestone.id, '--evidence', 'Recorded in helper-report.md']);",
             "execFileSync('af', ['artifact', 'write', 'helper-report.md'], { input: 'helper ok\\n' });",
-            "execFileSync('af', ['complete', 'check'], { stdio: 'inherit' });",
+            ...(preview ? ["execFileSync('af', ['complete', 'check'], { stdio: 'inherit' });"] : []),
+            "execFileSync('af', ['artifact', 'write', 'helper-report.md'], { input: 'helper ok after revision\\n' });",
             ""
         ].join("\n"));
         process.env.AGENTFLOW_RUNTIME_METADATA = runtime.metadata;
@@ -1389,7 +1417,12 @@ describe("af runtime CLI", () => {
         expect(argv).not.toContain("--add-dir");
         expect(argv).not.toContain("--sandbox");
         expect(spawned.agent.input_case_file).toBe(join(runtime.root, "case-file.json"));
-        await expect(readFile(spawned.artifact, "utf8")).resolves.toContain("helper ok");
+        await expect(readFile(spawned.artifact, "utf8")).resolves.toContain("helper ok after revision");
+        const packet = JSON.parse(await readFile(join(dirname(dirname(spawned.artifact)), "runtime", "completion-packet.json"), "utf8"));
+        expect(packet.ready_for_verification).toBe(true);
+        expect(packet.declared_artifacts).toContainEqual(expect.objectContaining({
+            sha256: createHash("sha256").update(await readFile(spawned.artifact)).digest("hex")
+        }));
         const helperPrompt = await readFile(spawned.agent.prompt_path!, "utf8");
         expect(helperPrompt).toContain("evidence mapper");
         expect(helperPrompt).toContain("Do not request human pause or approval");
@@ -1494,13 +1527,21 @@ describe("af runtime CLI", () => {
         expect(contextShow.exitCode).toBe(2);
         expect(contextShow.stdout).toContain("not allowed by the worker command policy");
     });
-    it.each([false, true])("fails a helper that skips its completion check (artifact present: %s)", async (artifactExists) => {
+    it.each(["missing artifact", "missing orientation", "late open milestone"])("fails incomplete helper output (%s)", async issue => {
+        const artifactExists = issue !== "missing artifact";
         const runtime = await createRuntime(tempRoot, undefined, { af_command_policy: "orchestrator" });
         const codexBin = join(tempRoot, "mock-codex-no-artifact.mjs");
         await writeExecutable(codexBin, [
             "#!/usr/bin/env node",
             "import { execFileSync } from 'node:child_process';",
             ...(artifactExists ? ["execFileSync('af', ['artifact', 'write', 'helper-report.md'], { input: 'Unchecked report.\\n' });"] : []),
+            ...(issue === "late open milestone" ? [
+                "execFileSync('af', ['orient']);",
+                "const { milestone } = JSON.parse(execFileSync('af', ['milestone', 'add', '--title', 'Report', '--goal', 'Record findings']));",
+                "execFileSync('af', ['milestone', 'complete', milestone.id, '--evidence', 'Report published']);",
+                "execFileSync('af', ['complete', 'check']);",
+                "execFileSync('af', ['milestone', 'add', '--title', 'Correction', '--goal', 'Check late finding']);"
+            ] : []),
             ""
         ].join("\n"));
         process.env.AGENTFLOW_RUNTIME_METADATA = runtime.metadata;
@@ -1510,7 +1551,7 @@ describe("af runtime CLI", () => {
             "--purpose",
             "verification",
             "--brief",
-            "Exit without writing the required helper artifact.",
+            "Exit with incomplete evidence.",
             "--artifact",
             "helper-report.md",
             "--wait",
@@ -1527,5 +1568,9 @@ describe("af runtime CLI", () => {
                 artifacts: artifactExists ? { "helper-report.md": expect.any(String) } : {}
             })
         }));
+        const { agent } = result.output as { agent: { output_dir: string } };
+        const packet = JSON.parse(await readFile(join(dirname(agent.output_dir), "runtime", "completion-packet.json"), "utf8"));
+        expect(packet.ready_for_verification).toBe(false);
+        if (issue === "late open milestone") expect(packet.milestones.active).toBe(1);
     });
 });

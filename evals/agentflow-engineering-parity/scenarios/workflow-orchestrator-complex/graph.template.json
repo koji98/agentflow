@@ -46,19 +46,17 @@
     "id": "root",
     "steps": [
       {
-        "type": "pattern_deep_work",
+        "type": "agent",
         "id": "orchestrator_delivery",
         "intent": {
-          "goal": "Read task.md, complete the requested workflow orchestrator and Markdown report implementation in the local fixture repository, run validation, and publish a concise handoff artifact.",
+          "goal": "Implement the workflow runner and report formatter specified in task.md. Publish a concise handoff after validation.",
           "acceptance_criteria": [
-            "The implementation satisfies task.md for validation, dependency ordering, retries, failure propagation, skipped dependents, and Markdown reporting.",
-            "The validation command `{{scenario.metadata.validation_command}}` passes.",
-            "The handoff artifact lists changed files, validation commands and results, completed behavior, and any remaining risks."
+            "Both exports satisfy task.md, including retry and failure propagation.",
+            "The handoff identifies the changed files, validation results, and remaining risks."
           ],
           "constraints": [
-            "Do not edit task.md, package.json, or test files.",
-            "Do not use network access.",
-            "Do not change public API names other than implementing the requested exports."
+            "Limit edits to src/orchestrator.js and src/report.js.",
+            "Do not use network access."
           ]
         },
         "runtime": {
@@ -72,20 +70,6 @@
               "path": "task.md",
               "what": "Detailed engineering task plan for the local fixture.",
               "why": "It defines the requested implementation behavior, validation command, and handoff requirements."
-            },
-            {
-              "name": "source_files",
-              "kind": "workspace_glob",
-              "path": "src/*.js",
-              "what": "Current source files for the workflow runner and Markdown report formatter.",
-              "why": "These are the only source files expected to change for the requested implementation."
-            },
-            {
-              "name": "acceptance_tests",
-              "kind": "workspace_glob",
-              "path": "test/*.test.js",
-              "what": "Executable acceptance tests for the orchestrator behavior.",
-              "why": "They define observable behavior for scheduling, retry, skipped tasks, validation errors, and report formatting."
             }
           ]
         },
@@ -95,35 +79,25 @@
             "path": "handoff.md",
             "description": "Concise engineering handoff with changed files, validation evidence, completed behavior, and remaining risks."
           }
-        },
-        "completion": {
-          "max_cycles": 3,
-          "pass_threshold": 0.9,
-          "criteria": [
-            {
-              "id": "validation",
-              "kind": "command",
-              "command": "{{scenario.metadata.validation_command}}",
-              "weight": 0.45,
-              "required": true
-            },
-            {
-              "id": "task_contract",
-              "kind": "rubric",
-              "target": "workspace",
-              "rubric": "The implementation satisfies task.md for workflow validation, dependency ordering, retry and failure semantics, skipped dependents, Markdown reporting, and scoped changes.",
-              "weight": 0.4,
-              "required": true
-            },
-            {
-              "id": "handoff",
-              "kind": "rubric",
-              "target": "artifact:handoff",
-              "rubric": "The handoff lists changed files, exact validation commands and results, completed behavior, and remaining risks or blockers without mentioning internal graph mechanics.",
-              "weight": 0.15
-            }
-          ]
         }
+      },
+      {
+        "type": "check",
+        "id": "validate",
+        "intent": {
+          "goal": "Run the acceptance tests against the delivered implementation.",
+          "acceptance_criteria": [
+            "The test suite passes."
+          ]
+        },
+        "runtime": {
+          "repo": "main"
+        },
+        "check_kind": "deterministic",
+        "command": "npm",
+        "args": [
+          "test"
+        ]
       }
     ]
   }

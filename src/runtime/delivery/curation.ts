@@ -189,22 +189,34 @@ export class DeliveryCurationSetupError extends Error {
   }
 }
 
+export class DeliveryCuratorResponseError extends Error {
+  constructor(readonly kind: "curator_canceled" | "invalid_curator_response", message: string) {
+    super(message);
+    this.name = "DeliveryCuratorResponseError";
+  }
+}
+
+const markdownLink = /\[([^\]]+)\]\(([^)]+)\)/gu;
+
 function markdownLinks(markdown: string): Array<{ label: string; target: string }> {
   const links: Array<{ label: string; target: string }> = [];
-  const pattern = /\[([^\]]+)\]\(([^)]+)\)/gu;
-  for (const match of markdown.matchAll(pattern)) {
+  for (const match of markdown.matchAll(markdownLink)) {
     links.push({ label: match[1] ?? "", target: match[2] ?? "" });
   }
   return links;
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
 function hasHeading(markdown: string, heading: string): boolean {
-  const escaped = heading.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const escaped = escapeRegex(heading);
   return new RegExp(`^#{1,3}\\s+${escaped}\\s*$`, "imu").test(markdown);
 }
 
 function sectionBody(markdown: string, heading: string): string {
-  const escaped = heading.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const escaped = escapeRegex(heading);
   const pattern = new RegExp(`^##\\s+${escaped}\\s*$([\\s\\S]*?)(?=^##\\s+|(?![\\s\\S]))`, "imu");
   return pattern.exec(markdown)?.[1] ?? "";
 }
@@ -246,12 +258,8 @@ function lineContainsFullValidationScopeClaim(line: string): boolean {
 function commandLooksTargeted(command: string): boolean {
   const withoutEnv = command.replace(/^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*/u, "").trim();
   const tokens = withoutEnv.split(/\s+/u).filter(Boolean);
-  return tokens.some((token, index) => {
-    if (token === "--") {
-      return false;
-    }
-    const previous = tokens[index - 1];
-    if (previous && /^--(?:filter|grep|testNamePattern|runTestsByPath|project|workspace)$/u.test(previous)) {
+  return tokens.some((token) => {
+    if (/^--(?:filter|grep|testNamePattern|test-name-pattern|runTestsByPath|project|workspace)(?:=|$)/u.test(token)) {
       return true;
     }
     if (token.startsWith("--")) {
@@ -262,22 +270,37 @@ function commandLooksTargeted(command: string): boolean {
 }
 
 function sectionIncludes(section: string, value: string): boolean {
-  return section.toLocaleLowerCase().includes(value.toLocaleLowerCase());
+  return new RegExp(`(?:^|[^\\w.-])${escapeRegex(value)}(?![\\w-]|\\.\\w)`, "iu").test(section);
 }
 
-function commandAliases(command: string): string[] {
-  const aliases = new Set<string>([command]);
-  const envStripped = command.replace(/^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*/u, "").trim();
-  if (envStripped.length > 0) {
-    aliases.add(envStripped);
+// Only an explicit status contradicts the ledger. A risk or an evidence link
+// can name the same node legitimately.
+function statesNodeFailure(section: string, node: string): boolean {
+  const claim = new RegExp("^" + escapeRegex(node) +
+    "(?:\\s*:\\s*|\\s+(?:is|remains)\\s+(?:still\\s+)?)(?:failed|failing|blocked)(?=[.!:]|$)", "iu");
+  return section.split(/\r?\n/u).some(line => claim.test(line
+    .replace(/[`*]/gu, "").trim().replace(/^(?:[-+]\s+)?(?:active failure\s*[:·–-]\s*)?/iu, "")));
+}
+
+function missingReviewLinks(brief: string, source: DeliverySourcePacket) {
+  const targets = new Set(markdownLinks(brief).map(link => normalize(link.target.split("#")[0] ?? "")));
+  const required = [
+    { key: "final_response", section: "What To Inspect First", label: "Final response" },
+    { key: "validation_ledger", section: "Validation Evidence", label: "Validation ledger" }
+  ];
+  return required.flatMap(({ key, section, label }) => {
+    const path = source.evidence_links[key];
+    return path && !targets.has(normalize(path)) ? [{ path, section, label }] : [];
+  });
+}
+
+export function linkReviewEvidence(brief: string, source: DeliverySourcePacket): string {
+  for (const { section, label, path } of missingReviewLinks(brief, source)) {
+    brief = brief.replace(new RegExp(`^#{1,3}\\s+${section}[ \\t]*$`, "imu"), heading =>
+      `${heading}\n\n[${label}](${path})\n`
+    );
   }
-  for (const token of envStripped.split(/\s+/u)) {
-    if (looksLikeFileReference(token)) {
-      aliases.add(token);
-      aliases.add(token.split("/").pop() ?? token);
-    }
-  }
-  return [...aliases].filter((alias) => alias.length > 0);
+  return brief;
 }
 
 function isForbiddenLinkTarget(target: string): boolean {
@@ -398,8 +421,8 @@ function validateEvidenceClaims(options: {
     }
   }
 
-  const activeSection = sectionBody(options.reviewBrief, "Active Failures And Risks");
-  const recoveredSection = sectionBody(options.reviewBrief, "Recovered Issues");
+  const activeSection = sectionBody(options.reviewBrief, "Active Failures And Risks").replace(markdownLink, "$1");
+  const recoveredSection = sectionBody(options.reviewBrief, "Recovered Issues").replace(markdownLink, "$1");
   const changedSection = sectionBody(options.reviewBrief, "Changed Files");
   const validationSection = sectionBody(options.reviewBrief, "Validation Evidence");
   const knownChangedFiles = new Set(
@@ -529,13 +552,7 @@ function validateEvidenceClaims(options: {
         evidence: failure.summary
       });
     }
-    const activeMentions = activeSection
-      .split(/\r?\n/u)
-      .filter((line) => sectionIncludes(line, failure.node));
-    const marksRecoveredAsActive = activeMentions.some((line) =>
-      !/\b(?:no|none|recover|repaired|resolved|historical)\b/iu.test(line)
-    );
-    if (marksRecoveredAsActive) {
+    if (!options.source.failures.active.some(active => active.node === failure.node) && statesNodeFailure(activeSection, failure.node)) {
       options.findings.push({
         severity: "blocker",
         kind: "recovered_issue_marked_active",
@@ -544,26 +561,16 @@ function validateEvidenceClaims(options: {
     }
   }
 
-  for (const log of options.source.validation.milestone_validation_logs) {
-    if (log.command && !commandAliases(log.command).some((alias) => options.reviewBrief.includes(alias))) {
-      options.findings.push({
-        severity: log.result === "pass" ? "blocker" : "warning",
-        kind: "missing_validation_command",
-        message: `Review brief omits validation command "${log.command}".`,
-        evidence: log.summary
-      });
-    }
-    if (log.result && !options.reviewBrief.includes(log.result)) {
-      options.findings.push({
-        severity: "blocker",
-        kind: "missing_validation_result",
-        message: `Review brief omits validation result "${log.result}".`,
-        evidence: log.summary
-      });
-    }
+  for (const { label, path } of missingReviewLinks(options.reviewBrief, options.source)) {
+    options.findings.push({
+      severity: "blocker",
+      kind: "missing_evidence_link",
+      message: `Review brief is missing its ${label.toLowerCase()} link.`,
+      evidence: path
+    });
   }
 
-  if (options.source.workspace_improvements.length > 0 && !options.runLearnings.includes("Done When")) {
+  if (options.source.workspace_improvements.some(entry => entry.area !== "none") && !options.runLearnings.includes("Done When")) {
     options.findings.push({
       severity: "blocker",
       kind: "missing_learning_done_when",
@@ -632,7 +639,8 @@ export function parseDeliveryCuratorResponse(raw: string): DeliveryCurationOutpu
   const review = extractFencedBlock(raw, "review-brief");
   const learnings = extractFencedBlock(raw, "run-learnings");
   if (!review || !learnings) {
-    throw new Error("Delivery curator response must include fenced `review-brief` and `run-learnings` Markdown blocks.");
+    throw new DeliveryCuratorResponseError("invalid_curator_response",
+      "Delivery curator response must include fenced `review-brief` and `run-learnings` Markdown blocks.");
   }
   return {
     review_brief_markdown: review,
@@ -676,6 +684,7 @@ export function renderDeliveryCuratorPrompt(input: DeliveryCurationInput): strin
     "- Explain the goal, acceptance criteria, constraints, status, and whether the run satisfied them.",
     "- Group changed files by repo and reviewer concern when evidence supports grouping.",
     "- Link final declared artifacts and include each artifact id or exact artifact path from the evidence packet.",
+    "- In Validation Evidence, summarize the checks that matter to the decision, their outcomes and scope. Link the validation ledger for exact commands and earlier results. Keep unresolved failures visible.",
     "- Separate active failures, active risks, recovered issues, historical attempts, and follow-ups.",
     "- In `Recovered Issues`, include every recovered issue from the source packet by its exact node id.",
     "- In `Active Failures And Risks`, do not list recovered or historical attempts as active.",
@@ -751,6 +760,7 @@ export function createHarnessDeliveryCurator(options: {
         }
       });
       const result: HarnessResult = await options.harness.run(invocation);
+      if (result.status === "canceled") throw new DeliveryCuratorResponseError("curator_canceled", "Delivery curation was canceled.");
       const raw = result.transcript?.last_message ?? result.stdout ?? "";
       await writeFile(options.response_path, raw, "utf8");
       if (result.status !== "passed") {

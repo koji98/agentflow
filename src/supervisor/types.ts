@@ -512,6 +512,7 @@ export interface SupervisorRecoveryEnvelope {
   required_next_action: string;
   retry_directive: {
     summary: string;
+    repair_advice?: string;
     must_do: string[];
     must_not_do: string[];
     evidence_to_read: string[];

@@ -68,13 +68,29 @@ Important launch behavior:
 - Codex CLI profiles default native `approval_policy` to `"never"` so non-interactive harness runs do not stop for Codex approval prompts. Use the graph `sandbox` to set node authority; override `profiles.*.harness_config.codex.config.approval_policy` only for intentional direct-harness parity experiments.
 - Codex runs have network access by default. This lets read-only judges start local test servers. File access still follows `sandbox`. A test that writes app files may still fail in a read-only run. See [Codex permissions](../technical/codex-permissions.md) for the network-off setting and CLI requirements.
 - Same-node primitive-agent retries start fresh native harness sessions. Captured native session/chat ids are audit metadata only; retry continuity comes from Agentflow-owned attempt memory and `af orient`, not hidden harness conversation state.
-- Agentflow does not turn on Codex Goal mode for normal workers. The authored node contract plus `af orient` are the Agentflow goal mechanism; Codex Goal mode belongs in direct-harness engineering-parity eval baselines only.
 - `model: "auto"` leaves model selection to the configured harness. It does not switch between Codex CLI and Cursor CLI; choose the harness through `profiles`.
 - `checkpoint` nodes are planned human gates inside repeat bodies; they prompt on a TTY when reached and feed pass, deny, or abort back into the graph.
 - Supervisor authority pauses are not graph nodes; they require a typed runtime `AuthorityRequest`. Local context, validation, artifact, workspace, graph-contract, repo/sandbox/scope, and recoverable environment failures recover autonomously or fail with evidence instead of asking a human.
 - Terminal runs write the delivery package after run completion.
 
 For the implementation flow behind launch, node attempts, context pointer resolution, generated runtime tooling, supervision, and delivery, see `../technical/runtime-lifecycle.md`.
+
+## Leave a run working
+
+Give the worker a complete outcome, its acceptance criteria and the authority needed to finish. For example, one agent can implement a feature and publish a handoff, followed by a deterministic test command. Use a worktree to keep your checkout available. Configure needed credentials before launch. Reserve `checkpoint` nodes for runs where someone will answer at the terminal.
+
+With GNU Screen installed, launch from the graph directory in a detached terminal. The launching shell can exit. Choose a session name that identifies this task.
+
+```sh
+agentflow validate --graph agentflow.graph.json --strict &&
+  screen -dmS feature-work agentflow run --graph agentflow.graph.json
+```
+
+Run `screen -r feature-work` to watch the active run. Press Ctrl-A then D to detach. Screen closes the session when the process exits. The host must stay awake. After a reboot or process failure, there is no automatic restart.
+
+Use `agentflow runs list --graph agentflow.graph.json` and `agentflow inspect <run-root>` to find the run. Both commands reconcile an interrupted run under its lock once the owner exits. Inspect the last attempt and use `agentflow resume --run-root <run-root> --dry-run` to see what would repeat. Before replaying a tool that changes an external system, check its receipt and the external state. A pending authority request waits for a decision through [resume](#resume).
+
+When the run finishes, read `graph_status` and `review_ready` in `delivery/manifest.json`. A failed graph can still produce a complete review package. Follow [delivery review](#delivery-review) before applying changes.
 
 ## Progress Events
 
@@ -170,7 +186,13 @@ Completed work is preserved only when the node contract and graph-level `intent`
 
 A resumed worktree run continues in its recorded checkout, including uncommitted edits from completed nodes. Keep that checkout while the run may be resumed. If a retained checkout is missing, restore it or launch a new run. When retiring a failed run, remove its worktrees with `git worktree remove <workspace-path>` from the corresponding source repo after saving any changes you need.
 
+Completed nodes can keep their original results on resume even if a context file, a glob match or repository instructions have changed. Launch a fresh run when you need every result checked against the current checkout.
+
 Use `--dry-run` before resuming a complicated run. It reports preserved nodes, restarted nodes, initially startable nodes, supervisor status, and remaining budget without reconciling artifacts, creating workspaces, or executing nodes. Use `--reset-supervisor-budget` when the previous run exhausted recovery actions and the operator has changed the graph, environment, credentials, or other blocking condition enough to justify a fresh recovery budget.
+
+When the recorded owner has exited and the run still appears active, dry-run returns `reconciliation_pending: true`. Its plan is provisional. Executing resume reconciles the recorded executions under the run lock before deciding which nodes and handoffs to use.
+
+For an unchanged agent node whose latest execution was canceled, the restart plan can include an `interrupted_attempt_id`. Its new worker receives a read-first note in the prompt and `af orient`. The note identifies open milestones, previously recorded checks, and any applicable verifier findings. Changed paths describe the earlier run's cumulative workspace capture. The worker inspects the current workspace, validates outstanding requirements and publishes the current attempt's artifacts for independent verification. A saved readiness preview or workspace patch alone gives no completion credit. If the runtime recorded outcome verification starting for the ready attempt, the note identifies that stage and links its captured worker response when available.
 
 Paused runs require explicit human input when actually executing the resume:
 

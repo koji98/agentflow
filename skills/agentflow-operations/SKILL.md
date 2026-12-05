@@ -21,10 +21,10 @@ Use `agentflow-authoring` for graph creation and `agentflow-run-review` for post
 
 1. Preflight with plugin resolution when needed and `agentflow validate --graph <path>`; see `references/validation-launch-resume.md`.
 2. Inspect compiled shape with `--show-compiled`, `--output-dir`, or diagrams when the graph is nontrivial.
-3. Launch with `agentflow run --graph <path>` only after validation.
-4. Inspect terminal or failed runs with `agentflow inspect <run-root>`.
+3. Launch after validation. For a task that should outlive this terminal, follow the detached launch procedure in `references/validation-launch-resume.md`.
+4. Find and inspect the run with `agentflow runs list --graph <path>` and `agentflow inspect <run-root>`.
 5. Review delivery files before raw runtime files; see `references/delivery-review.md`.
-6. Use resume dry-runs before continuing complicated or paused runs; check which compiled nodes restart and why before launching real work. Use `references/failure-triage.md` when status, failure class, or next action is unclear.
+6. Before resuming, preview the plan and check which nodes restart and why. The launch and resume reference covers interrupted owners, prior worker evidence, and authority pauses. Use `references/failure-triage.md` when the failure class or next action is unclear.
 7. Apply captured changes only when the operator wants worktree output moved into another checkout.
 
 ## Decision Rules

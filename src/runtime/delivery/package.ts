@@ -1,5 +1,6 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   resolveExecutionHumanDebugHarnessDirectory,
@@ -18,6 +19,8 @@ import type { ArtifactPreviewMetadata } from "../../artifacts/metadata.js";
 import {
   DeliveryCurationError,
   DeliveryCurationSetupError,
+  DeliveryCuratorResponseError,
+  linkReviewEvidence,
   type DeliveryCurator,
   type DeliveryCurationFinding,
   type DeliveryCurationVerdict,
@@ -200,15 +203,6 @@ function writeJson(filePath: string, payload: unknown): Promise<void> {
 
 function writeText(filePath: string, contents: string): Promise<void> {
   return writeFile(filePath, contents.endsWith("\n") ? contents : `${contents}\n`, "utf8");
-}
-
-function sleep(ms: number): Promise<void> {
-  if (ms <= 0) {
-    return Promise.resolve();
-  }
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
 }
 
 function shouldRetryCuration(verdict: DeliveryCurationVerdict): boolean {
@@ -613,6 +607,11 @@ function buildDeliverySourcePacket(options: {
   deliveryDir: string;
 }): DeliverySourcePacket {
   const { manifest, evidence, model, deliveryDir } = options;
+  const [attempt] = model.final_attempts;
+  const finalResponse = model.final_attempts.length === 1 && model.final_artifacts.length === 0
+    && attempt?.kind === "agent" && !attemptHasFailure(evidence, attempt)
+    ? attempt.artifacts.agent_response
+    : undefined;
   return {
     version: "1",
     run: {
@@ -690,6 +689,7 @@ function buildDeliverySourcePacket(options: {
     })),
     workspace_improvements: model.workspace_recommendations,
     evidence_links: {
+      ...(finalResponse ? { final_response: relativeMarkdownPath(deliveryDir, finalResponse) } : {}),
       artifact_index: relativeMarkdownPath(deliveryDir, manifest.evidence_files.artifact_index),
       change_map: relativeMarkdownPath(deliveryDir, manifest.evidence_files.change_map),
       validation_ledger: relativeMarkdownPath(deliveryDir, manifest.evidence_files.validation_ledger),
@@ -1822,7 +1822,7 @@ async function applyDeterministicDeliveryFallback(options: {
   source: DeliverySourcePacket;
   failedVerdict: DeliveryCurationVerdict;
 }): Promise<DeliveryCurationVerdict> {
-  const reviewBrief = renderDeterministicReviewBrief(options);
+  const reviewBrief = linkReviewEvidence(renderDeterministicReviewBrief(options), options.source);
   const runLearnings = renderDeterministicRunLearnings(options);
   await Promise.all([
     writeText(options.manifest.sections.review_brief, reviewBrief),
@@ -1850,6 +1850,7 @@ export async function writeDeliveryPackage(options: {
   events: RuntimeEventEnvelope[];
   interventions: SupervisorInterventionRecord[];
   curator: DeliveryCurator;
+  signal?: AbortSignal;
   curation_retry_backoff_ms?: number;
 }): Promise<DeliveryPackageManifest> {
   const deliveryDir = join(options.run_root, "delivery");
@@ -1925,6 +1926,10 @@ export async function writeDeliveryPackage(options: {
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const previousVerdict = verdict;
     try {
+      if (previousVerdict?.findings.some(finding => finding.kind === "curator_failed") && retryBackoffMs > 0) {
+        await delay(retryBackoffMs, undefined, { signal: options.signal });
+      }
+      options.signal?.throwIfAborted();
       const curated = await options.curator.curate({
         source,
         source_markdown: sourceMarkdown,
@@ -1936,13 +1941,14 @@ export async function writeDeliveryPackage(options: {
         curation_attempt: attempt,
         ...(previousVerdict ? { previous_verdict: previousVerdict } : {})
       });
+      const reviewBrief = linkReviewEvidence(curated.review_brief_markdown, source);
       await Promise.all([
-        writeText(manifest.sections.review_brief, curated.review_brief_markdown),
+        writeText(manifest.sections.review_brief, reviewBrief),
         writeText(manifest.sections.run_learnings, curated.run_learnings_markdown)
       ]);
       verdict = await verifyCuratedDelivery({
         source,
-        review_brief_markdown: curated.review_brief_markdown,
+        review_brief_markdown: reviewBrief,
         run_learnings_markdown: curated.run_learnings_markdown,
         review_brief_path: manifest.sections.review_brief,
         run_learnings_path: manifest.sections.run_learnings,
@@ -1950,11 +1956,13 @@ export async function writeDeliveryPackage(options: {
         ...(curated.metadata ? { curator_metadata: curated.metadata } : {})
       });
     } catch (error) {
+      const kind = options.signal?.aborted ? "curator_canceled"
+        : error instanceof DeliveryCuratorResponseError ? error.kind : "curator_failed";
       const finding: DeliveryCurationFinding = {
         severity: "blocker",
-        kind: "curator_failed",
+        kind,
         message: error instanceof Error ? error.message : String(error),
-        ...(error instanceof DeliveryCurationSetupError ? { retryable: false } : {})
+        ...(kind === "curator_canceled" || error instanceof DeliveryCurationSetupError ? { retryable: false } : {})
       };
       verdict = {
         passed: false,
@@ -1967,7 +1975,6 @@ export async function writeDeliveryPackage(options: {
     if (verdict.passed || attempt === 2 || !shouldRetryCuration(verdict)) {
       break;
     }
-    await sleep(retryBackoffMs);
   }
 
   if (!verdict) {

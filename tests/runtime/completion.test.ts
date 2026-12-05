@@ -10,7 +10,7 @@ import {
 } from "../../src/artifacts/paths.js";
 import type { RuntimeNodeAttempt } from "../../src/runtime/attempts.js";
 import { createAuthorityRequest } from "../../src/runtime/authority.js";
-import { buildCompletionPacket, buildCompletionProjection, persistCompletionPacket } from "../../src/runtime/completion/index.js";
+import { buildCompletionPacket, buildCompletionProjection, finalizeCompletionPacket, withCompletionLock } from "../../src/runtime/completion/index.js";
 function makeNode(overrides: Partial<CompiledAgentNode> = {}): CompiledAgentNode {
     return {
         compiled_id: "ship",
@@ -124,8 +124,33 @@ describe("completion packet", () => {
     afterEach(async () => {
         await rm(tempRoot, { recursive: true, force: true });
     });
+    it("finalizes the bytes from an overlapping artifact write before publishing readiness", async () => {
+        const path = join(resolveExecutionArtifactsDirectory(executionDir), "implementation-summary.md");
+        const content = "Final handoff after validation.\n";
+        const entered = Promise.withResolvers<void>();
+        const finish = Promise.withResolvers<void>();
+        const mutation = withCompletionLock(executionDir, async () => {
+            await writeFile(path, "");
+            entered.resolve();
+            await finish.promise;
+            await writeFile(path, content);
+        });
+        await entered.promise;
+        const finalizing = finalizeCompletionPacket({
+            runRoot,
+            node: makeNode(),
+            attempt: makeAttempt(executionDir, { artifacts: { implementation_summary: path } }),
+            workspacePath: workspace,
+            sandbox: "workspace-write"
+        });
+        setTimeout(() => finish.resolve(), 50);
+        const [packet] = await Promise.all([finalizing, mutation]);
+        expect(packet.ready_for_verification).toBe(true);
+        const saved = JSON.parse(await readFile(packet.packet_path, "utf8"));
+        expect(saved.declared_artifacts[0].sha256).toBe(createHash("sha256").update(content).digest("hex"));
+    });
     it("marks a missing declared artifact incomplete and persists the packet", async () => {
-        const packet = await buildCompletionPacket({
+        const packet = await finalizeCompletionPacket({
             runRoot,
             node: makeNode(),
             attempt: makeAttempt(executionDir),
@@ -140,8 +165,7 @@ describe("completion packet", () => {
             status: "missing",
             current_attempt: false
         }));
-        const packetPath = await persistCompletionPacket(packet);
-        await expect(readFile(packetPath, "utf8")).resolves.toContain('"completion_status": "incomplete"');
+        await expect(readFile(packet.packet_path, "utf8")).resolves.toContain('"completion_status": "incomplete"');
     });
     it("requires af orient before agent completion", async () => {
         await rm(join(resolveExecutionHumanDebugToolDirectory(executionDir), "index.jsonl"), { force: true });

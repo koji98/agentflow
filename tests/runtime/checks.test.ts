@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -591,6 +591,28 @@ describe("runtime checks", () => {
 
     expect(result.passed).toBe(true);
     expect(result.stdout).toBe("expected-value");
+  });
+
+  it.each([true, false])("preserves executable lookup outside a bound parent tool directory (bound=%s)", async (bound) => {
+    const tools = join(tmpdir(), "outer-execution", "runtime", "tools");
+    const bin = join(tools, "bin");
+    const otherBin = bin + "-other";
+    const inheritedPath = [otherBin, bin].join(delimiter);
+    const result = await runLocalProcess({
+      command: process.execPath,
+      args: ["-p", "process.env.PATH"],
+      cwd: process.cwd(),
+      env: undefined,
+      base_env: {
+        PATH: inheritedPath,
+        AGENTFLOW_TOOL_STATE: join(tools, "state.json"),
+        ...(bound ? { AGENTFLOW_RUNTIME_METADATA: join(tools, "runtime.json") } : {})
+      },
+      timeout_sec: 10,
+      signal: undefined
+    });
+    expect(result.exit_code).toBe(0);
+    expect(result.stdout.trim()).toBe(bound ? otherBin : inheritedPath);
   });
 
   it("does not inherit undeclared shell env vars in local process execution", async () => {

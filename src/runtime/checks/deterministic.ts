@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from "node:path";
 
 import type { DeterministicPassIf } from "../../graph/authored.js";
 import { createProcessTerminationController } from "../process_control.js";
+import { inheritedExecutablePath } from "../tools/environment.js";
 
 export interface LocalProcessInvocation {
   command: string;
@@ -53,7 +54,7 @@ async function buildLocalProcessEnv(
       : ["PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TERM"];
   const env = Object.fromEntries(
     baselineKeys
-      .map((key) => [key, baseEnv[key]])
+      .map((key) => [key, key === "PATH" ? inheritedExecutablePath(baseEnv) : baseEnv[key]])
       .filter((entry): entry is [string, string] => typeof entry[1] === "string")
   );
 

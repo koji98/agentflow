@@ -256,6 +256,33 @@ describe("plugin workflows", () => {
             await rm(tempRoot, { recursive: true, force: true });
         }
     });
+    it("directs misplaced MCP servers to the consuming graph before writing a plugin lock", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-plugin-mcp-"));
+        try {
+            await writeFile(join(root, "agentflow.plugin.json"), JSON.stringify({
+                schema: "agentflow.plugin/1",
+                id: "docs",
+                version: "0.1.0",
+                workflows: {},
+                mcp_servers: { docs: { command: "docs-server" } }
+            }));
+            const graphPath = join(root, "graph.json");
+            await writeFile(graphPath, JSON.stringify({
+                version: "1",
+                graph_id: "misplaced-mcp",
+                plugins: { docs: { path: "." } }
+            }));
+            const resolved = await executeCli(["plugin", "resolve", "--graph", graphPath], root);
+            expect(resolved.exitCode).toBe(1);
+            expect(JSON.parse(resolved.stdout).diagnostics).toContainEqual(expect.objectContaining({
+                path: "$.plugins.docs.mcp_servers",
+                message: expect.stringContaining("profiles.<name>.harness_config.codex.mcp_servers")
+            }));
+            await expect(readFile(join(root, "task-runtime.plugins.lock.json"))).rejects.toMatchObject({ code: "ENOENT" });
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
     it("rejects plugin tools that reference unknown credential scopes", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-plugin-credentials-"));
         const pluginDir = join(tempRoot, "broken-plugin");

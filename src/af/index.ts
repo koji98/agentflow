@@ -3,11 +3,11 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync, readFileSync } from "node:fs";
-import { access, appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
+import { withFileLock } from "../artifacts/file_lock.js";
 import { resolveSubpathWithinRoot } from "../path_rules.js";
 import {
   readCompiledGraph,
@@ -19,6 +19,7 @@ import {
 } from "../artifacts/reader.js";
 import { resolveExecutionRuntimeCompletionPacketPath } from "../artifacts/paths.js";
 import type { ArtifactDefinition } from "../graph/authored.js";
+import type { ContextPacket } from "../runtime/context/packet.js";
 import type { CompiledExecutableNode, CompiledGraph, ResolvedTool } from "../graph/compiled.js";
 import type { ReasoningEffort } from "../graph/schema.js";
 import type { CredentialSpecMap } from "../auth/types.js";
@@ -30,7 +31,7 @@ import {
 import { prepareAgentTools } from "../runtime/tools/setup.js";
 import { startSpawnBroker } from "../runtime/harness/spawn_broker.js";
 import { buildCodexPermissionArgs, codexNetworkAccessEnv } from "../runtime/harness/codex_permissions.js";
-import { buildHarnessSpawnEnv, formatToolContract } from "../runtime/harness/types.js";
+import { buildHarnessSpawnEnv, formatToolContract, renderArtifactTable } from "../runtime/harness/types.js";
 import type { AgentInvocation } from "../runtime/harness/types.js";
 import {
   extractOrientationModeFromStdout,
@@ -44,7 +45,9 @@ import {
   buildCompletionPacket,
   helperPurposes,
   milestoneLogKinds,
-  persistCompletionPacket,
+  finalizeCompletionPacket,
+  type BuildCompletionPacketOptions,
+  withCompletionLock,
   type CompletionPacket,
   type HelperPurpose,
   type RuntimeLogEntry,
@@ -304,33 +307,6 @@ async function writeJsonFile(path: string, value: unknown): Promise<void> {
   const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(tempPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   await rename(tempPath, path);
-}
-
-async function withFileLock<T>(lockPath: string, operation: () => Promise<T>): Promise<T> {
-  await mkdir(dirname(lockPath), { recursive: true });
-  const startedAt = Date.now();
-
-  while (true) {
-    try {
-      await mkdir(lockPath);
-      break;
-    } catch (error) {
-      const code = isRecord(error) && typeof error.code === "string" ? error.code : undefined;
-      if (code !== "EEXIST") {
-        throw error;
-      }
-      if (Date.now() - startedAt > 30_000) {
-        throw new Error(`Timed out waiting for task runtime state lock at ${lockPath}.`);
-      }
-      await sleep(25);
-    }
-  }
-
-  try {
-    return await operation();
-  } finally {
-    await rm(lockPath, { recursive: true, force: true });
-  }
 }
 
 async function appendJsonl(path: string, value: unknown): Promise<void> {
@@ -752,7 +728,7 @@ function commandHelp(commandPath: string): string | undefined {
       "  1 incomplete or blocked",
       "",
       "Safety:",
-      "  Read-only. Persists the same completion packet the runtime enforces after attempts."
+      "  Preview readiness. You can revise artifacts and milestones, then check again. The runtime checks the final state after you return."
     ],
     milestone: [
       "af milestone - track macro-level node progress and audit evidence.",
@@ -793,7 +769,7 @@ function commandHelp(commandPath: string): string | undefined {
       "",
       "Safety:",
       "  Milestones are audit evidence and completion gates, not chain-of-thought logs.",
-      "  You may add late evidence to active or completed milestones until af complete check reports ready."
+      "  You may add evidence to active or completed milestones until you return. Run af complete check again after changes."
     ],
     spawn: [
       "af spawn - start a focused helper agent.",
@@ -852,20 +828,6 @@ function renderCommandHelp(positionals: string[]): string {
 
 function markdownCell(value: string | undefined): string {
   return (value ?? "").replace(/\r?\n/gu, " ").replace(/\|/gu, "\\|").trim();
-}
-
-function renderArtifactTable(metadata: RuntimeMetadata): string[] {
-  const entries = Object.entries(metadata.declared_artifacts).sort(([left], [right]) => left.localeCompare(right));
-  if (entries.length === 0) {
-    return ["No declared artifacts."];
-  }
-  return [
-    "| Name | Write Command | Type | Description |",
-    "| --- | --- | --- | --- |",
-    ...entries.map(([name, definition]) =>
-      `| \`${name}\` | \`af artifact write ${name}\` | ${definition.content_type ? `\`${markdownCell(definition.content_type)}\`` : "auto-detect"} | ${markdownCell(definition.description)} |`
-    )
-  ];
 }
 
 function renderToolSummary(metadata: RuntimeMetadata, node: CompiledExecutableNode | undefined): string[] {
@@ -972,6 +934,7 @@ function renderRetryOrientation(
     "",
     "### Do Next",
     `- ${requiredNextAction}`,
+    ...(envelope?.retry_directive.repair_advice ? ["", "### Investigator advice (optional)", envelope.retry_directive.repair_advice] : []),
     "",
     "### Read First",
     ...renderList(evidenceToRead, "Use the current context pointers, prior declared artifacts, and artifact status."),
@@ -1154,12 +1117,13 @@ function renderOrientationContextSummary(manifest: string): string[] {
 
 async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
   const executionDir = dirname(metadata.output_dir);
-  const [graph, state, observations, milestoneState, manifest, managedContractFailure, priorOrientation] = await Promise.all([
+  const [graph, state, observations, milestoneState, manifest, context, managedContractFailure, priorOrientation] = await Promise.all([
     readCompiledGraph(metadata.run_root).catch(() => undefined),
     readRunState(metadata.run_root).catch(() => undefined),
     readOperatorObservations(metadata.run_root),
     readMilestoneState(metadata),
     readFile(metadata.context_manifest_path, "utf8").catch(() => ""),
+    readJsonFile<ContextPacket>(metadata.context_packet_path).catch(() => undefined),
     readManagedContractFailurePacket(executionDir).catch(() => undefined),
     summarizeOrientInvocations({
       executionId: metadata.execution_id,
@@ -1180,7 +1144,13 @@ async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
   const goal = node?.intent.goal ?? `Complete node ${metadata.node_id}.`;
   const acceptanceCriteria = node?.intent.acceptance_criteria ?? [];
   const constraints = node?.intent.constraints ?? [];
-  const hasRecovery = Boolean(metadata.supervisor_recovery_envelope || attemptMemory);
+  const interrupted = context?.execution_id === metadata.execution_id && Array.isArray(context.materials)
+    ? context.materials.find(item =>
+        item?.source && typeof item.source === "object" && "from" in item.source &&
+        item.source.from === "runtime_interrupted_attempt" &&
+        typeof item.priority_reason === "string" && typeof item.pointer_path === "string")
+    : undefined;
+  const hasRecovery = Boolean(metadata.supervisor_recovery_envelope || attemptMemory || interrupted);
   const orientationMode = chooseOrientationMode({ priorOrientation, hasRecovery });
   const hasDynamicRuntimeState =
     hasRecovery ||
@@ -1223,6 +1193,7 @@ async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
     ...(constraints.length > 0 ? constraints.map((item) => `  - ${item}`) : ["  - None authored."]),
     "",
     ...renderOrientationContextSummary(manifest),
+    ...(interrupted ? [`- ${interrupted.priority_reason} Read ${interrupted.pointer_path}.`] : []),
     "",
     "## Active Runtime State",
     `- Supervisor recovery: ${metadata.supervisor_recovery_envelope ? metadata.supervisor_recovery_envelope.retry_directive.summary : "none"}`,
@@ -1232,7 +1203,7 @@ async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
     ...renderManagedContractFailureOrientation(metadata, managedContractFailure),
     "",
     "## Declared Artifacts",
-    ...renderArtifactTable(metadata),
+    ...renderArtifactTable(metadata.declared_artifacts),
     "",
     "## Support",
     ...renderToolSummary(metadata, node),
@@ -1345,29 +1316,13 @@ function agentFacingNextActions(packet: CompletionPacket): string[] {
   return [...new Set(actions)];
 }
 
-function completionPacketPathForMetadata(metadata: RuntimeMetadata): string {
-  return resolveExecutionRuntimeCompletionPacketPath(dirname(metadata.output_dir));
-}
-
-function completionMutationLockPath(metadata: RuntimeMetadata): string {
-  return `${completionPacketPathForMetadata(metadata)}.lock`;
-}
-
-async function assertCompletionStillMutable(metadata: RuntimeMetadata, command: string): Promise<void> {
-  const packetPath = completionPacketPathForMetadata(metadata);
-  if (!existsSync(packetPath)) {
-    return;
-  }
-  const packet = await readJsonFile<{ ready_for_verification?: unknown }>(packetPath).catch(() => undefined);
-  if (packet?.ready_for_verification === true) {
-    throw new Error(
-      `${command} cannot run after af complete check reported ready_for_verification; stop and send the final response.`
-    );
+function assertCompletionStillMutable(metadata: RuntimeMetadata, command: string): void {
+  if (existsSync(resolveExecutionRuntimeCompletionPacketPath(dirname(metadata.output_dir)))) {
+    throw new Error(`${command} cannot run after the runtime has finalized the attempt.`);
   }
 }
 
-async function commandCompleteCheck(metadata: RuntimeMetadata): Promise<AfResult> {
-  return withFileLock(completionMutationLockPath(metadata), async () => {
+async function completionOptions(metadata: RuntimeMetadata): Promise<BuildCompletionPacketOptions> {
   const graph = await readCompiledGraph(metadata.run_root).catch(() => undefined);
   const graphNode = graph?.nodes.find((node) =>
     node.compiled_id === metadata.compiled_id || node.authored_id === metadata.node_id
@@ -1390,7 +1345,7 @@ async function commandCompleteCheck(metadata: RuntimeMetadata): Promise<AfResult
     metadata: {}
   };
 
-  const packet = await buildCompletionPacket({
+  return {
     runRoot: metadata.run_root,
     node,
     attempt,
@@ -1403,8 +1358,12 @@ async function commandCompleteCheck(metadata: RuntimeMetadata): Promise<AfResult
     observations: await readOperatorObservations(metadata.run_root),
     ...(metadata.supervisor_recovery_envelope ? { supervisorRecoveryEnvelope: metadata.supervisor_recovery_envelope } : {}),
     ...(metadata.supervisor_recovery_envelope_path ? { supervisorRecoveryEnvelopePath: metadata.supervisor_recovery_envelope_path } : {})
-  });
-  await persistCompletionPacket(packet);
+  };
+}
+
+async function commandCompleteCheck(metadata: RuntimeMetadata): Promise<AfResult> {
+  const options = await completionOptions(metadata);
+  const packet = await withCompletionLock(options.attempt.execution_dir, () => buildCompletionPacket(options));
 
   return {
     exitCode: packet.ready_for_verification ? 0 : 1,
@@ -1427,7 +1386,6 @@ async function commandCompleteCheck(metadata: RuntimeMetadata): Promise<AfResult
       next_actions: agentFacingNextActions(packet)
     }
   };
-  });
 }
 
 const learnKinds = [
@@ -1814,15 +1772,12 @@ async function commandArtifactWrite(
   positionals: string[],
   options: Record<string, string | boolean | string[]>
 ): Promise<AfResult> {
-  return withFileLock(completionMutationLockPath(metadata), async () => {
   const name = positionals[2];
   if (!name) {
     throw new Error("af artifact write requires an artifact name.");
   }
-  await assertCompletionStillMutable(metadata, "af artifact write");
 
   const destination = currentArtifactPath(metadata, name);
-  await mkdir(dirname(destination), { recursive: true });
 
   const fileOption = optionString(options, "file");
   if (optionString(options, "content") || options.stdin === true) {
@@ -1839,7 +1794,11 @@ async function commandArtifactWrite(
       throw new Error(`Artifact "${name}" must be valid JSON: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  await writeFile(destination, content);
+  await withCompletionLock(dirname(metadata.output_dir), async () => {
+    assertCompletionStillMutable(metadata, "af artifact write");
+    await mkdir(dirname(destination), { recursive: true });
+    await writeFile(destination, content);
+  });
 
   return {
     exitCode: 0,
@@ -1849,7 +1808,6 @@ async function commandArtifactWrite(
       artifact: name
     }
   };
-  });
 }
 
 async function readArtifactWriteFile(metadata: RuntimeMetadata, filePath: string): Promise<Buffer> {
@@ -1879,8 +1837,8 @@ async function commandMilestone(
     };
   }
 
-  return withFileLock(completionMutationLockPath(metadata), async () => {
-  await assertCompletionStillMutable(metadata, "af milestone");
+  return withCompletionLock(dirname(metadata.output_dir), async () => {
+  assertCompletionStillMutable(metadata, "af milestone");
   return withFileLock(`${milestoneStatePath(metadata)}.lock`, async () => {
     const now = new Date().toISOString();
     const state = await readMilestoneState(metadata);
@@ -2465,9 +2423,15 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
 
   await writeFile(session.log_path, Buffer.concat(logChunks));
   const artifactPath = join(outputDir, artifactName);
+  let ready = false;
+  try {
+    const helperMetadata = await readJsonFile<RuntimeMetadata>(helperMetadataPath);
+    const packet = await finalizeCompletionPacket(await completionOptions(helperMetadata));
+    ready = packet.execution_id === helperId && packet.ready_for_verification;
+  } catch (error) {
+    await appendFile(session.log_path, `\nHelper completion failed. ${error instanceof Error ? error.message : String(error)}\n`);
+  }
   const artifactExists = await exists(artifactPath);
-  const packet = await readJsonFile<CompletionPacket>(resolveExecutionRuntimeCompletionPacketPath(dirname(outputDir))).catch(() => undefined);
-  const ready = packet?.execution_id === helperId && packet.ready_for_verification === true;
   const completed: HelperSession = {
     ...updated,
     status: exitCode === 0 && artifactExists && ready ? "completed" : "failed",
@@ -2475,13 +2439,13 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
     exit_code: exitCode,
     artifacts: artifactExists ? { [artifactName]: artifactPath } : {}
   };
-  await writeHelperSession(parentMetadata, completed);
   await writeJsonFile(session.result_path, {
     status: completed.status,
     exit_code: exitCode,
     artifact_exists: artifactExists,
     ready_for_verification: ready
   });
+  await writeHelperSession(parentMetadata, completed);
   await appendJsonl(logPath(parentMetadata), {
     log_id: `log_${randomUUID()}`,
     run_id: parentMetadata.run_id,

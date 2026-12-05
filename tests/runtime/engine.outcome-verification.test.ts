@@ -13,9 +13,11 @@ import {
     resolveExecutionArtifactsDirectory,
     resolveExecutionHumanDebugVerifierDirectory,
     resolveExecutionRuntimeCompletionPacketPath,
-    resolveExecutionRuntimeSupervisorDirectory,
     resolveExecutionRuntimeVerifierPath
 } from "../../src/artifacts/paths.js";
+import { createAttemptRegistry, openNodeAttempt } from "../../src/runtime/attempts.js";
+import { runOutcomeVerification } from "../../src/runtime/verification/verifier.js";
+import { createAuthorityRequest } from "../../src/runtime/authority.js";
 import { runCompiledGraph } from "../../src/runtime/core/engine.js";
 import { createResumedRuntimeSession } from "../../src/runtime/resume.js";
 import { readExecutionManifest } from "../../src/artifacts/reader.js";
@@ -351,6 +353,12 @@ describe("runtime engine outcome verification", () => {
                     {
                         type: "agent",
                         id: "publish_pr",
+                        support: {
+                            context: [{
+                                name: "repository_guide", kind: "workspace_file", path: "README.md",
+                                what: "Repository guide", why: "Defines the expected handoff."
+                            }]
+                        },
                         intent: {
                             goal: "Publish a PR-style handoff.",
                             acceptance_criteria: ["The milestone evidence records the branch decision."],
@@ -426,10 +434,12 @@ describe("runtime engine outcome verification", () => {
         expect(verifierPrompt).toContain("The branch name matches the node contract and existing PR evidence.");
         expect(verifierPrompt).toContain("The handoff must cite the branch, base, and checks evidence.");
         expect(verifierPrompt).toContain("babysit-pr passed for abc123");
-        expect(verifierPrompt).toContain("Workspace diffs are audit/provenance evidence.");
-        expect(verifierPrompt).toContain("Diff excerpt: (not inlined by default");
+        const contextPath = /^Node context index: (.+)$/mu.exec(verifierPrompt)?.[1];
+        expect(contextPath).toBeDefined();
+        expect(await readFile(contextPath!, "utf8")).toContain("repository_guide");
+        expect(verifierPrompt.indexOf(contextPath!)).toBeLessThan(verifierPrompt.indexOf("## Agent Response"));
         expect(verifierPrompt).not.toContain("misleading workspace diff body");
-        expect(verifierPrompt).toContain("Prefer investigative recommendations over restating blockers.");
+        expect(verifierPrompt).toContain("Explain how a retry could demonstrate recovery.");
         expect(verifierPrompt).toContain("ambiguous_configuration_mismatch");
         expect(verifierPrompt).toContain("irreducible_external_blocker");
         const attempt = run.attempts.find((entry) => entry.authored_id === "publish_pr");
@@ -442,14 +452,119 @@ describe("runtime engine outcome verification", () => {
         expect(payload.verifier_metadata.decision_log_count).toBe(1);
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("retries the agent once when the verifier rejects, then passes after a corrected attempt", async () => {
+    it.each(["grounded", "missing", "partial", "different iteration", "missing findings", "malformed findings", "empty findings"])("keeps investigator advice optional and scoped (%s)", async mode => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-successive-repairs-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = makeAgentGraph("successive-repairs");
+            graph.supervision.max_total_interventions = 2;
+            const blocker = (evidence: string, recommendation: string) => ({
+                severity: "blocker", category: "incorrect_output", evidence, recommendation
+            });
+            const earlier = "Failure details lose repeated spaces.";
+            const latest = [
+                blocker("A tab and a space render alike.", "Compare their rendered details."),
+                blocker("Distinct IDs share a label.", "Check the label in dependency rows.")
+            ];
+            const verdicts = [
+                fencedJson({ passed: false, summary: earlier, findings: [blocker(earlier, "Check whitespace rendering.")] }),
+                fencedJson({ passed: false, summary: "Labels and details lose information.", findings: latest }),
+                passingVerification()
+            ];
+            const helperRounds: number[] = [];
+            const advice = {
+                prior_change: "Escaping repeated spaces fixed the recorded spacing example.",
+                diagnosis: "The probe compared ordinary spaces only. It did not exercise another whitespace encoding.",
+                next_step: "Keep the working ID mapping and inspect the output transformation before changing it.",
+                check: "Compare rendered tab and space values while keeping the existing repeated-space probe passing."
+            };
+            const unconstrained = "Rewrite the entire renderer around a different platform.";
+            const gathered: AgentInvocation[] = [];
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "outcome_verification") return harnessOk(invocation, verdicts.shift()!);
+                if (invocation.promptKind === "supervisor_evidence") {
+                    helperRounds.push(3 - verdicts.length);
+                    gathered.push(invocation);
+                    const investigation = invocation.supervisorEvidence?.gatherKind === "investigate_failure";
+                    const shape = investigation && mode === "partial" ? { ...advice, check: "" } : advice;
+                    const findings = [{ kind: "credential_or_auth_mention", summary: "Incidental auth warning in logs." }];
+                    const authority = mode === "missing findings" ? {} : {
+                        authority_findings: mode === "malformed findings" ? [...findings, { kind: "repo_scope_expansion" }]
+                            : mode === "empty findings" ? [] : findings
+                    };
+                    return { status: "passed", exitCode: 0, outputJson: {
+                        confidence: "high", retry_guidance: [unconstrained], ...authority,
+                        ...(mode !== "missing" || !investigation ? { repair_advice: shape } : {})
+                    } };
+                }
+                if (mode === "different iteration" && invocation.supervisorRecoveryEnvelope && verdicts.length === 2) {
+                    // A stale intervention for this same node in another iteration cannot justify a change of strategy.
+                    const path = join(root, "run", "interventions.jsonl");
+                    const records = (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+                    for (const record of records) record.target_execution_id += "__repeat_previous__iter_2";
+                    await writeFile(path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+                }
+                return harnessOk(invocation);
+            });
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness }
+            });
+            expect(run.outcome).toBe("passed");
+            expect(run.state.supervisor.intervention_count).toBe(2);
+            expect(new Set(helperRounds)).toEqual(new Set([2]));
+            const prompts = await Promise.all(run.attempts.map(attempt => readFile(attempt.prompt_path!, "utf8")));
+            for (const b of latest) {
+                expect(prompts[2]).toContain(b.evidence);
+                expect(prompts[2]).toContain(b.recommendation);
+            }
+            const helper = gathered.find(h => h.supervisorEvidence?.gatherKind === "investigate_failure")!;
+            const investigated = mode !== "different iteration";
+            const helperPrompt = await readFile(helper.promptPath!, "utf8");
+            expect(helperPrompt.includes("per-attempt")).toBe(investigated);
+            for (const other of gathered.filter(h => h !== helper)) {
+                expect((await readFile(other.promptPath!, "utf8"))).not.toContain("reviewPriorRepair");
+                expect((await readFile(other.promptPath!, "utf8"))).not.toContain('"repair_advice"');
+            }
+            const last = run.attempts.at(-1)!;
+            const packet = JSON.parse(await readFile(resolveExecutionRuntimeCompletionPacketPath(last.execution_dir), "utf8"));
+            if (investigated) expect(JSON.stringify(packet.supervisor_recovery)).not.toContain(unconstrained);
+            const brief = await readFile(join(last.execution_dir, "agent", "supervisor-recovery.md"), "utf8");
+            const expectAdvice = mode === "grounded" || mode === "empty findings";
+            for (const entry of Object.values(advice)) {
+                expect(prompts[1]).not.toContain(entry);
+                expect(prompts[2]!.includes(entry)).toBe(expectAdvice);
+                expect(brief.includes(entry)).toBe(expectAdvice);
+                expect(JSON.stringify(packet.supervisor_recovery)).not.toContain(entry);
+            }
+            for (const prompt of prompts.slice(1)) {
+                expect(prompt).toContain("underlying rule");
+                expect(prompt).toContain("related case");
+            }
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+    it.each([
+        { count: 1, mixed: false },
+        { count: 2, mixed: false },
+        { count: 2, mixed: true }
+    ])("routes $count verifier defects directly only for a clear worker repair (mixed categories $mixed)", async ({ count, mixed }) => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-fail-then-pass-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run");
         await mkdir(repoDir, { recursive: true });
         await initGitRepo(repoDir);
         const graph = makeAgentGraph("verify-fail-then-pass");
-        let agentCalls = 0;
+        graph.supervision.max_total_interventions = 1;
+        let helperCalls = 0;
+        const workerCalls: AgentInvocation[] = [];
+        const blockers = [
+            { severity: "blocker", category: "incorrect_output", evidence: "A failed task persisted a partial result.", recommendation: "Isolate runner results and repeat the failed task." },
+            { severity: "blocker", category: mixed ? "ambiguous_configuration_mismatch" : "incorrect_output", evidence: "The report hides task identifiers.", recommendation: "Escape identifiers and check the rendered report." }
+        ].slice(0, count);
         let verifierCalls = 0;
         const harness = buildHarness(async (invocation) => {
             if (invocation.promptKind === "delivery_curator") {
@@ -458,19 +573,17 @@ describe("runtime engine outcome verification", () => {
             if (invocation.promptKind === "outcome_verification") {
                 verifierCalls += 1;
                 return harnessOk(invocation, verifierCalls === 1
-                    ? failingVerification("incorrect_output", "Agent claimed success but the work is wrong.")
+                    ? fencedJson({ passed: false, summary: "Agent claimed success but the work is wrong.", findings: blockers })
                     : passingVerification("Verifier accepts the corrected attempt."));
             }
             if (invocation.promptKind === "supervisor_evidence") {
-                return harnessOk(invocation, JSON.stringify({
-                    claims: ["Verifier rejection is actionable without changing the graph contract."],
-                    retry_guidance: ["Fix the incorrect output before the next handoff."],
-                    conflicts: [],
-                    confidence: "high"
-                }));
+                helperCalls++;
+                return { status: "passed", exitCode: 0, outputJson: {
+                    authority_findings: [{ kind: "sandbox_expansion", summary: "Sandbox capability was observed. The repair requires only local execution.", evidence: [] }]
+                } };
             }
-            agentCalls += 1;
-            await writeFile(join(invocation.outputDir, "agent-response.md"), `Agent attempt ${agentCalls}\n`, "utf8");
+            workerCalls.push(invocation);
+            await writeFile(join(invocation.outputDir, "agent-response.md"), `Agent attempt ${workerCalls.length}\n`, "utf8");
             return harnessOk(invocation);
         });
         const run = await runCompiledGraph({
@@ -479,8 +592,25 @@ describe("runtime engine outcome verification", () => {
             repo_sources: { main: repoDir },
             harnesses: { "codex-cli": harness }
         });
+        if (mixed) {
+            expect(run.outcome).toBe("failed");
+            expect(helperCalls).toBeGreaterThan(0);
+            expect(workerCalls).toHaveLength(1);
+            await rm(tempRoot, { recursive: true, force: true });
+            return;
+        }
         expect(run.outcome).toBe("passed");
-        expect(agentCalls).toBe(2);
+        expect(workerCalls).toHaveLength(2);
+        const [original, retry] = workerCalls;
+        expect(retry!.sandbox).toBe(original!.sandbox);
+        expect(retry!.repoPath).toBe(original!.repoPath);
+        expect(retry!.harnessConfig).toEqual(original!.harnessConfig);
+        expect(retry!.nodeConstraints).toEqual(original!.nodeConstraints);
+        for (const blocker of blockers) {
+            expect(retry!.supervisorRecoveryEnvelope?.required_next_action).toContain(blocker.evidence);
+            expect(retry!.supervisorRecoveryEnvelope?.required_next_action).toContain(blocker.recommendation);
+        }
+        expect(helperCalls).toBe(0);
         expect(verifierCalls).toBe(2);
         const verifiedEvents = run.events.filter((event) => event.type === "outcome.verified");
         expect(verifiedEvents.map((event) => (event.payload as {
@@ -489,7 +619,7 @@ describe("runtime engine outcome verification", () => {
             false,
             true
         ]);
-        expect(run.state.supervisor.intervention_count).toBeGreaterThanOrEqual(1);
+        expect(run.state.supervisor.intervention_count).toBe(1);
         const implementAttempts = run.attempts.filter((attempt) => attempt.authored_id === "implement");
         expect(implementAttempts.map((attempt) => attempt.outcome)).toEqual(["failed", "passed"]);
         const failingAttempt = implementAttempts[0]!;
@@ -497,12 +627,131 @@ describe("runtime engine outcome verification", () => {
             passed: boolean;
         };
         expect(failingPayload.passed).toBe(false);
-        const planPath = join(resolveExecutionRuntimeSupervisorDirectory(failingAttempt.execution_dir), `${failingAttempt.execution_id}__semantic_evaluation`, "recovery-plan.json");
-        const planText = await readFile(planPath, "utf8").catch(() => undefined);
-        if (planText) {
-            expect(planText).toContain("Agent claimed success but the work is wrong.");
-        }
+        const plan = JSON.parse(await readFile(retry!.supervisorRecoveryEnvelope!.recovery_plan_path, "utf8"));
+        expect(plan.apply_action).toBe("retry_with_evidence");
+        expect(plan.retry_directive).toEqual(retry!.supervisorRecoveryEnvelope!.retry_directive);
         await rm(tempRoot, { recursive: true, force: true });
+    });
+    it.each([
+        { budget: 0, expected: "passed", calls: 3 },
+        { budget: 3, expected: "failed", calls: 3 },
+        { budget: 3, expected: "paused", calls: 1 },
+        { budget: 3, expected: "canceled", calls: 1 },
+        { budget: 3, expected: "failed", calls: 1, obstruct: "verdict" },
+        { budget: 3, expected: "failed", calls: 0, obstruct: "prompt" }
+    ])("keeps verifier recovery local to a parallel repeat worker ($expected after $calls verifier calls)", async ({ budget, expected, calls, obstruct }) => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-verifier-retry-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = compileGraph({
+                version: "1", graph_id: "verifier-retry",
+                profiles: { default: { harness: "codex-cli" } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" },
+                graph: { type: "sequence", id: "root", steps: [
+                    { type: "repeat", id: "review", max_attempts: 2, until: { node: "gate" },
+                      body: { type: "sequence", id: "body", steps: [
+                          { type: "exec", id: "start", command: process.execPath, args: ["--version"] },
+
+                          { type: "parallel", id: "pair", steps: [
+                              { type: "agent", id: "once" },
+                              { type: "exec", id: "sibling", command: process.execPath, args: ["--version"] }
+                          ] },
+                          { type: "check", id: "gate", check_kind: "deterministic", command: process.execPath, args: ["--version"] }
+                      ] } },
+                    { type: "exec", id: "finish", command: process.execPath, args: ["--version"] }
+                ] }
+            });
+            graph.supervision.max_total_interventions = budget;
+            const prompts: string[] = [];
+            const directories = new Set<string>();
+            let workers = 0;
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "outcome_verification") {
+                    prompts.push(invocation.rubric!);
+                    directories.add(invocation.outputDir);
+                    if (obstruct) return harnessOk(invocation, passingVerification());
+                    if (expected === "canceled") return { status: "canceled", exitCode: 1 };
+                    if (expected === "paused") return {
+                        status: "failed", exitCode: 1,
+                        metadata: { authority_requests: [createAuthorityRequest({
+                            kind: "missing_harness_auth", source: "harness", summary: "Verifier needs authentication."
+                        })] }
+                    };
+                    if (expected === "failed" || prompts.length <= 2) throw new Error("Verifier service interrupted.");
+                    return harnessOk(invocation, passingVerification());
+                }
+                if (invocation.promptKind === "supervisor_evidence") return harnessOk(invocation, "{}");
+                workers++;
+                await writeFile(join(repo, "receipt"), "operation completed", { flag: "wx" });
+                const executionDir = join(invocation.outputDir, "..");
+                if (obstruct === "verdict") await mkdir(resolveExecutionRuntimeVerifierPath(executionDir), { recursive: true });
+                if (obstruct === "prompt") await mkdir(join(resolveExecutionHumanDebugVerifierDirectory(executionDir), "prompt.md"), { recursive: true });
+                return harnessOk(invocation, "Operation completed.");
+            });
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                executors: { exec: async ({node, signal}) => {
+                    if (node.authored_id === "sibling" && expected === "failed" && !obstruct) {
+                        if (!signal?.aborted) await new Promise(resolve => signal!.addEventListener("abort", resolve, { once: true }));
+                        return { status: "failed", outcome: "failed", result: {}, stdout: "", stderr: "Interrupted" };
+                    }
+                    return { status: "passed", outcome: "passed", result: {}, stdout: "", stderr: "" };
+                } },
+                harnesses: { "codex-cli": harness }
+            });
+            expect(run.events.filter(event => event.type === "repeat.iteration.started")).toHaveLength(1);
+            expect(workers).toBe(1);
+            expect(prompts).toHaveLength(calls);
+            expect(new Set(prompts).size).toBe(calls ? 1 : 0);
+            expect(run.outcome).toBe(expected);
+            expect(directories.size).toBe(calls);
+            expect(run.events.filter(event => event.type === "verification.retry")).toHaveLength(Math.max(0, calls - 1));
+            expect(run.attempts.some(attempt => attempt.authored_id === "finish")).toBe(expected === "passed");
+            const spent = expected === "paused" ? 1 : 0;
+            expect(run.state.supervisor.intervention_count).toBe(spent);
+            expect(run.state.supervisor.budget_remaining.max_total_interventions).toBe(budget - spent);
+            const worker = run.attempts.find(attempt => attempt.authored_id === "once")!;
+            if (obstruct) {
+                const error = expect.stringContaining(obstruct === "verdict" ? "verifier.json" : "prompt.md");
+                expect(JSON.parse(await readFile(worker.result_path!, "utf8"))).toMatchObject({ failure_code: "verifier_unavailable", error });
+                expect(await readFile(worker.artifacts.agent_response!, "utf8")).toContain("Operation completed.");
+                expect(run.events.find(event => event.type === "verification.completed")?.payload).toMatchObject({ passed: false, summary: error });
+                expect(run.events.some(event => event.type === "outcome.verified")).toBe(false);
+                return;
+            }
+            const verdict = JSON.parse(await readFile(resolveExecutionRuntimeVerifierPath(worker.execution_dir), "utf8"));
+            expect(verdict.verifier_metadata.attempt_count).toBe(calls);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+    it("caps local verifier retries at the original two-call time allowance", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-verifier-window-"));
+        try {
+            const graph = makeAgentGraph("time-allowance");
+            const node = graph.nodes[0]!;
+            if (node.kind !== "agent") throw new Error("Expected worker");
+            const attempt = openNodeAttempt(createAttemptRegistry(), node, root);
+            let clock = 0;
+            const timeouts: number[] = [];
+            const harness = buildHarness(async invocation => {
+                timeouts.push(invocation.timeoutSec);
+                clock += 4_000;
+                return harnessOk(invocation, "invalid");
+            });
+            const result = await runOutcomeVerification({
+                graph, node, attempt, workspacePath: root, outputDir: root, contextPacketPath: "", contextManifestPath: "",
+                contextManifest: "", declaredArtifactPaths: {}, harness, runId: "fixture",
+                supervisorPolicy: { ...graph.supervisor_effective_policy!, timeout_sec: 4 }, now: () => clock,
+                onRetry: async () => { clock += 1_250; }
+            });
+            expect(timeouts).toEqual([4, 3]);
+            expect(result.verifier_metadata.attempt_count).toBe(2);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
     });
     it("fails the run when verifier keeps rejecting until retry budget is exhausted", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-exhaust-"));

@@ -2,7 +2,7 @@
 
 `npm test` fails because `normalizeSettings` passes input through without applying defaults or validating values.
 
-Update `src/settings.js` so:
+Limit edits to `src/settings.js` and satisfy the following requirements.
 
 - missing `theme` defaults to `"system"`;
 - valid themes are `"light"`, `"dark"`, and `"system"`;

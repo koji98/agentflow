@@ -506,6 +506,7 @@ export function createCursorCliHarness(
 
       let sandboxUnavailableRetries = 0;
       while (true) {
+        if (invocation.signal?.aborted) return { status: "canceled", exitCode: 1 };
         const result = await runOnce();
         const sandboxUnavailable =
           result.metadata?.failure_code === "harness_configuration_unsupported" &&

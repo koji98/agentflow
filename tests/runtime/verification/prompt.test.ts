@@ -80,7 +80,7 @@ describe("renderOutcomeVerificationPrompt", () => {
   it("frames verifier work without runtime product branding", () => {
     const prompt = renderOutcomeVerificationPrompt(buildInput());
     expect(prompt).toContain("You are an external outcome verifier.");
-    expect(prompt).toContain("You did not write this code.");
+    expect(prompt).toContain("Judge this node's authored criteria and constraints at this stage.");
     expect(prompt).not.toContain("Agentflow");
   });
 
@@ -104,15 +104,12 @@ describe("renderOutcomeVerificationPrompt", () => {
     expect(prompt).toContain("Context manifest listed widget.ts as the relevant source file.");
         expect(prompt).toContain("## Captured Execution Evidence");
         expect(prompt).toContain("/bin/zsh -lc 'npm test' succeeded in 1s");
-        expect(prompt).toContain("Prefer it over rerunning commands");
         expect(prompt).not.toContain("stdout log:");
         expect(prompt).not.toContain("stderr log:");
         expect(prompt).not.toContain("/run/widget/human-debug/harness/stdout.log");
         expect(prompt).not.toContain("/run/widget/human-debug/harness/stderr.log");
 	    expect(prompt).toContain("/run/widget/workspace-changes/diff.patch");
-	    expect(prompt).toContain("node-start baseline");
-	    expect(prompt).toContain("Preexisting dirty workspace files are not node-local mutations");
-	    expect(prompt).toContain("Diff excerpt: (not inlined by default");
+        expect(prompt).toContain("concurrent edits can overlap");
         expect(prompt).not.toContain("export const widget = 1;");
     });
     it("does not expose compiled ids or raw execution ids in the verifier prompt", () => {
@@ -133,7 +130,7 @@ describe("renderOutcomeVerificationPrompt", () => {
     expect(prompt).toContain("### Artifact Judgment");
     expect(prompt).toContain("Declared artifact snippets are authoritative for artifact presence.");
     expect(prompt).toContain("### Evidence Precedence");
-    expect(prompt).toContain("Captured execution evidence is the primary source for commands the agent actually ran.");
+    expect(prompt).toContain("Reuse captured evidence for behavior it demonstrates.");
     expect(prompt).toContain("### Blocker Standard");
     expect(prompt).toContain("Set passed=false only when there is strong, concrete, actionable blocker evidence");
   });
@@ -223,8 +220,8 @@ describe("renderOutcomeVerificationPrompt", () => {
   it("tells verifiers to prefer the final completion packet over stale embedded check output", () => {
     const prompt = renderOutcomeVerificationPrompt(buildInput());
 
-    expect(prompt).toContain("If an artifact quotes an earlier incomplete `af complete check` result");
-    expect(prompt).toContain("when the final Completion Packet is ready and has no matching artifact finding");
+    expect(prompt).toContain("An earlier incomplete `af complete check` quoted in an artifact");
+    expect(prompt).toContain("when the final packet is ready and has no matching finding");
   });
 
   it("flags missing diff capture in degraded mode", () => {
@@ -250,24 +247,32 @@ describe("renderOutcomeVerificationPrompt", () => {
     expect(prompt).toContain("No per-node workspace diff was captured");
   });
 
-  it("renders empty runtime decision evidence as missing audit evidence rather than a blocker", () => {
-    const prompt = renderOutcomeVerificationPrompt(
-      buildInput({
-        decision_log_entries: []
-      })
-    );
-    expect(prompt).toContain("Missing or sparse decision evidence should usually be a warning, not a blocker");
-    expect(prompt).toContain("(no runtime decision entries captured)");
+  it("keeps the original criteria in scope when rechecking a repair", () => {
+    const input = buildInput();
+    const first = renderOutcomeVerificationPrompt(input);
+    const retry = renderOutcomeVerificationPrompt({
+      ...input, attempt: { ...input.attempt, attempt_index: 2 }
+    });
+    for (const prompt of [first, retry]) {
+      for (const criterion of input.node_acceptance_criteria) expect(prompt).toContain(criterion);
+      expect(prompt).toContain("compare it with what the consumer receives");
+    }
+    expect(first).not.toContain("Check any requested repair");
+    expect(retry).toContain("Check any requested repair and reassess the other required outcomes");
   });
 
-  it("does not require captured execution evidence", () => {
-    const input = buildInput();
+  it("omits absent context, decision logs and transcripts", () => {
+    const input = buildInput({ decision_log_entries: [] });
     delete (input as { execution_evidence?: unknown }).execution_evidence;
 
     const prompt = renderOutcomeVerificationPrompt(input);
 
-    expect(prompt).toContain("## Captured Execution Evidence");
-    expect(prompt).toContain("(no execution transcript captured)");
+    expect(prompt).not.toContain("## Runtime Decision Evidence");
+    expect(prompt).not.toContain("## Captured Execution Evidence");
+    expect(prompt).not.toContain("Node context index");
+    expect(renderOutcomeVerificationPrompt({
+      ...input, execution_evidence: { read_error: "unreadable" }
+    })).toContain("Read error: unreadable");
   });
 
   it("instructs the model to respond with a single fenced JSON block", () => {

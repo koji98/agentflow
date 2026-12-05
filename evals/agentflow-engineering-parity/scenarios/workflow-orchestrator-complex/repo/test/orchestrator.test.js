@@ -150,3 +150,44 @@ test("validates workflow definitions during runner creation", () => {
     ]
   }, {}), /runner/i);
 });
+
+test("only successful return values reach retries, later tasks and the final results", async () => {
+  const observed = [];
+  const runner = createWorkflowRunner({
+    tasks: [
+      { id: "seed", run: "seed" },
+      { id: "save", run: "save", deps: ["seed"], retries: 1 },
+      { id: "audit", run: "audit", deps: ["seed"] }
+    ]
+  }, {
+    seed: () => ({ rows: [1, 2] }),
+    save: ({ results }) => {
+      observed.push(structuredClone(results));
+      results.save = "partial";
+      results.seed.rows[0] = 99;
+      throw new Error("save interrupted");
+    },
+    audit: ({ results }) => {
+      observed.push(structuredClone(results));
+      return "checked";
+    }
+  });
+
+  const result = await runner.run();
+  const seed = { rows: [1, 2] };
+  assert.deepEqual(observed, [{ seed }, { seed }, { seed }]);
+  assert.deepEqual({ ...result.results }, { seed, audit: "checked" });
+  assert.deepEqual(result.tasks.seed.result, seed);
+  assert.equal(result.tasks.save.status, "failed");
+  assert.equal(result.tasks.save.attempts, 2);
+});
+
+test("rejects malformed task IDs and dependencies without coercion", () => {
+  const runners = { noop: () => {} };
+  for (const id of ["", "  ", 1, Symbol("task")]) {
+    assert.throws(() => createWorkflowRunner({ tasks: [{ id, run: "noop" }] }, runners));
+  }
+  assert.throws(() => createWorkflowRunner({
+    tasks: [{ id: "1", run: "noop" }, { id: "dependent", run: "noop", deps: [1] }]
+  }, runners));
+});

@@ -1,56 +1,13 @@
 ---
 name: agentflow-intake
-description: Use when a user has an Agentflow idea, vague workflow, graph request, or asks to be grilled before writing a graph; use before graph authoring when goal, scope, assurance level, authority, evidence, or review surface is unclear.
+description: Clarify an Agentflow workflow when its deliverable, scope, authority, or acceptance evidence is unclear. Continue to graph authoring when the user requested a graph and the brief is sufficient.
 ---
 
 # Agentflow Intake
 
-## Overview
+Read the request and relevant repo guidance. Identify the outcome, where the work may happen, what agents may do, and what evidence will establish success.
 
-Turn a raw Agentflow idea into a workflow brief. Do not write the graph here; prevent premature graph syntax, brittle nodes, and over-specific implementation plans.
-
-## When To Use
-
-- The user asks to write an Agentflow graph but has not provided clear outcome, scope, authority, evidence, or assurance expectations.
-- The user says "grill me", "help me think through the workflow", "make a plan", or describes a large agent run.
-- A graph request risks closing the worker's freedom too early.
-
-Use `agentflow-authoring` after a workflow brief exists.
-
-## Core Workflow
-
-1. Establish the top-level outcome: what should be true when the run ends.
-2. Confirm why Agentflow is the right tool: long-running work, durable evidence, supervision, multi-node handoffs, or reusable workflow value.
-3. Run a bounded grill-me alignment loop when the requirements are underdeveloped: at most 3 rounds, at most 10 questions per round, using `references/grill-questions.md`.
-4. After each grill round, summarize what is decided, what remains uncertain, and whether another round would materially change graph shape, authority, evidence, or assurance.
-5. Choose an assurance profile: fast, balanced, high-assurance, exploration, or learning loop. See `references/assurance-profiles.md`.
-6. Clarify evidence: deterministic checks, rubrics, artifacts, delivery review, PRs, reports, or eval outputs.
-7. Produce a workflow brief using `references/workflow-brief.md`.
-8. Stop before graph authoring unless the user explicitly asks to continue with `agentflow-authoring`.
-
-## Decision Rules
-
-- Ask about outcomes, authority, evidence, risk, and review surface; do not ask the user to choose node kinds.
-- Use multi-question rounds only for the bounded grill-me loop. Outside that loop, prefer one meaningful clarification question at a time when intent is unclear.
-- Do not exceed 30 total grill questions. Stop earlier when the workflow brief is coherent enough to author a graph.
-- Treat implementation details as optional context unless they are true constraints.
-- Record where the agent should have freedom to inspect and choose the implementation path.
-- If the request is actually plugin, eval, operations, or run-learning work, route to `agentflow-plugins`, `agentflow-evals`, `agentflow-operations`, or `agentflow-run-review`.
-
-## Red Flags
-
-- Asking "how many nodes do you want?"
-- Turning user guesses into hard deterministic checks.
-- Skipping assurance profile selection.
-- Missing non-goals or authority boundaries.
-- No answer to "what evidence would convince you this succeeded?"
-- Producing a graph before the workflow brief is coherent.
-
-## Verification
-
-Before handing off to authoring:
-
-- [ ] The workflow brief names outcome, scope, non-goals, authority, autonomy, evidence, review surface, risk, and open questions.
-- [ ] The assurance profile is chosen and justified.
-- [ ] Unknowns are either resolved or listed as open questions.
-- [ ] No graph syntax or node layout has been treated as final.
+- Ask the smallest set of questions that could change the outcome, authority, or acceptance evidence. Start with the decision that matters most. A request to "grill me" can justify more detailed questions while the answers still change the contract.
+- Resolve routine graph design choices from the brief and the repo. State assumptions that matter to the result. Resolve uncertainty about permissions or external side effects before granting them. Carry forward the scope, workspace, authority, and evidence requirements the user has already set.
+- Use [the brief template](references/workflow-brief.md) when a handoff or written brief is useful. For work where the cost of a mistake is material, use [assurance profiles](references/assurance-profiles.md) to choose how much independent evidence to collect.
+- Once the brief is sufficient, use `agentflow-authoring` in the same turn if the user requested a graph. When the user asks for intake or a brief, deliver the brief and any unresolved decisions.

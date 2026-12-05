@@ -1,3 +1,4 @@
+import type { InterruptedAttempt } from "../interrupted_attempt.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -64,6 +65,7 @@ export interface ResolveContextOptions {
   repo_workspaces: Record<string, string>;
   attempts: AttemptRegistry;
   recovery_envelope?: SupervisorRecoveryEnvelope;
+  interrupted_attempt?: InterruptedAttempt;
   operator_guidance?: { decision_id: string; note: string };
 }
 
@@ -324,6 +326,7 @@ function renderSupervisorRecoveryEnvelope(envelope: SupervisorRecoveryEnvelope):
     "",
     "## Required Next Action",
     envelope.required_next_action,
+    ...(directive.repair_advice ? ["", "## Investigator advice (optional)", directive.repair_advice] : []),
     "",
     "## Read First",
     ...(evidenceToRead.length > 0
@@ -1074,6 +1077,17 @@ export async function resolveExecutionContext(
     options,
     accumulator
   );
+
+  if (options.interrupted_attempt) {
+    const handoff = options.interrupted_attempt;
+    appendPointerItem(accumulator, {
+      key: "interrupted_attempt",
+      source: { name: "interrupted_attempt", from: "runtime_interrupted_attempt", execution_id: handoff.execution_id },
+      description: "Evidence from the incomplete attempt, scoped to this node.",
+      ...await writeRuntimeContextFile(join(options.execution_dir, "agent", "interrupted-attempt.md"), handoff.markdown),
+      ...priorityMetadata({ bucket: "read_first", reason: handoff.summary })
+    });
+  }
 
   if (!authoredContextReplaced) {
     await materializeCheckpointReviewContext(

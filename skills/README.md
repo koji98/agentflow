@@ -2,7 +2,9 @@
 
 This repository ships installable skills under `skills/`.
 
-To use a skill from another repository in Codex CLI, copy or symlink the desired skill directory into that repository’s `.agents/skills/`. Keep its `references/` folder with `SKILL.md`. Open `/skills` in Codex or mention `$agentflow-authoring` when requesting a graph. The installed Agentflow CLI supplies a runnable starter with `agentflow graph-help --example`. [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
+Use the skills and CLI from the same Agentflow checkout. To use a skill in another repository, symlink its directory into that repository’s `.agents/skills/`. Use `~/.agents/skills/` to share it across projects. If you copy the directory, refresh the copy when updating the CLI and include `references/` with `SKILL.md`.
+
+Open `/skills` in Codex or mention `$agentflow-authoring` when requesting a graph. The CLI supplies a runnable starter with `agentflow graph-help --example`. [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
 
 Included skills:
 

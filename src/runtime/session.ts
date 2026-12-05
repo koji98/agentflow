@@ -1,3 +1,4 @@
+import type { InterruptedAttempt } from "./interrupted_attempt.js";
 import type { WorkspaceBackendBinding } from "./workspace/types.js";
 import type { CompiledExecutableNode, CompiledGraph, CompiledRepeatScope } from "../graph/compiled.js";
 import type { WorkspaceBackend } from "../graph/schema.js";
@@ -168,6 +169,7 @@ export interface RuntimeStateSnapshot {
 }
 
 export interface RuntimeSession {
+  interrupted_attempts?: Map<string, InterruptedAttempt>;
   run_id: string;
   run_root: string;
   graph_path?: string;

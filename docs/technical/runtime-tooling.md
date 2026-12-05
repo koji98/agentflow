@@ -49,32 +49,43 @@ The harness environment includes:
 
 It explicitly does not include `AGENTFLOW_CREDENTIAL_*` values or raw `AGENTFLOW_TOOL_<NAME>_<KEY>` config values.
 
+When a worker launches a nested graph, each new harness starts with its own execution bindings. A role without a tool grant, such as an outcome verifier or delivery curator, receives no parent `af` metadata or broker address. Harnesses and local exec/check commands also remove the parent's generated tool directory from the inherited `PATH`. Other executable directories and public configuration such as `AGENTFLOW_RUNS_ROOT` remain available under the usual environment rules.
+
 ## Harness Config Isolation
 
 Primitive worker harnesses preserve the native Codex/Cursor experience by default. Normal `agent` nodes and artifact-repair workers inherit the user's harness config unless a profile explicitly sets `harness_config.isolation: "isolated"`. Node definitions still do not carry their own `harness_config`.
 
-Profiles may declare:
+### Native MCP tools
+
+For a worker that needs the OpenAI documentation search tool, add this profile to the graph and set that worker’s `runtime.profile` to `docs`.
 
 ```json
 {
-  "harness_config": {
-    "isolation": "isolated",
-    "codex": {
-      "config": {},
-      "mcp_servers": {},
-      "plugins": {},
-      "notify": []
-    },
-    "cursor": {
-      "config": {},
-      "permissions": {
-        "allow": [],
-        "deny": []
+  "profiles": {
+    "docs": {
+      "harness": "codex-cli",
+      "harness_config": {
+        "isolation": "isolated",
+        "codex": {
+          "mcp_servers": {
+            "openaiDeveloperDocs": {
+              "url": "https://developers.openai.com/mcp",
+              "required": true,
+              "enabled_tools": ["search_openai_docs"]
+            }
+          }
+        }
       }
     }
   }
 }
 ```
+
+Use a dedicated profile when only one worker needs the server. Putting it in the launch profile makes it available to workers that inherit that harness configuration. For servers with the same name, the node profile replaces the entire server entry. Run `agentflow validate --graph <path> --show-compiled` and inspect `compiled_graph.nodes[].effective_policy.harness_config` for the intended worker. Validation checks the graph configuration. Codex connects at worker startup, applies its native tool filters and enforces `required`. Store credentials through the native harness or reference environment variables by name. For a task that depends on the tool result, include the observable result in the worker’s handoff for the isolated verifier. [Codex MCP configuration](https://developers.openai.com/codex/mcp/) · [OpenAI documentation server](https://developers.openai.com/learn/docs-mcp/)
+
+For Cursor, configure the server in Cursor and set `profiles.<name>.harness_config.cursor.required_mcps` to its identifier list. Agentflow validation runs `agent mcp list-tools <identifier>` from each affected repository. Both harnesses own native MCP discovery and execution. Agentflow records invocation ledgers for its managed plugin CLIs.
+
+### Profile inheritance and isolation
 
 `isolation` defaults to `inherit_user` for normal worker prompts. Launch profile config is inherited only when the effective harness matches; node and supervisor profiles then overlay it. Object maps merge by key, arrays replace, and the more specific profile wins. Codex profiles start with `codex.config.approval_policy = "never"` unless a profile explicitly overrides that key, which keeps Codex approval prompts out of non-interactive Agentflow runs. Validation fails unknown `harness_config` keys and harness-specific config under the wrong effective harness.
 
@@ -91,8 +102,6 @@ If Cursor reports that sandbox mode is enabled but unavailable on the host, the 
 Verifier, AI-check, supervisor-evidence, and delivery-curator invocations always force isolated no-external-tool harness config, even if their profile asks to inherit user config. Codex trust checks keep only the profile's explicit network choice; other native config remains isolated. Those prompts are runtime trust checks, not worker capability nodes.
 
 Primitive worker attempts record native harness metadata when the CLI exposes it, including session or chat ids. Agentflow treats those ids as audit/debug evidence only. Retries start a fresh native harness session and continue from Agentflow-owned evidence: `events.jsonl`, artifacts, milestones, attempt memory, supervisor recovery decisions, and `af orient`.
-
-Agentflow does not activate Codex Goal mode for normal workers. The node contract and `af orient` are Agentflow's goal surface; Codex Goal mode is only an external baseline in engineering-parity evals when comparing Agentflow against direct native harness behavior.
 
 ## Generated Tool Directory
 
@@ -123,15 +132,7 @@ Ambient CLI hints are normal shell commands already available in the environment
 
 ## Prompt Tool Contract
 
-Plugin tools are described to the agent as short selectable CLIs, not as fully inlined API docs. The prompt includes each callable name, description with plugin origin, and usage reminder. It tells the agent to run:
-
-```bash
-<tool> --help
-```
-
-before first use when exact arguments, defaults, output shape, exit codes, examples, or safety notes matter.
-
-This keeps the context window small and makes the executable's own `--help` the source of truth. It also lets the same graph work across Codex CLI and Cursor CLI because both harnesses receive the same tool contract and generated `PATH`.
+The worker sees a table of callable names, descriptions and plugin exports. It runs `<tool> --help` before first use for exact arguments, defaults, output format and exit codes. Both harnesses receive the same table and generated `PATH`.
 
 ## Plugin Tool Invocation
 
@@ -188,7 +189,7 @@ flowchart LR
 
 ## Runtime CLI `af`
 
-`af` is injected beside plugin tools because it is part of the same per-attempt runtime contract. It reads `$AGENTFLOW_RUNTIME_METADATA`, which points at `runtime.json`. In sandboxed harnesses, the generated wrapper sends `af` commands through a parent-owned broker under `/tmp`; the parent process performs run-root writes for milestones, artifacts, and completion packets. Agents still use the simple `af ...` command surface, and no prompt needs transient artifact destinations or debug paths.
+`af` is injected beside plugin tools because it is part of the same per-attempt runtime contract. It reads `$AGENTFLOW_RUNTIME_METADATA`, which points at `runtime.json`. In sandboxed harnesses, the generated wrapper sends `af` commands through a parent-owned broker under `/tmp`; the parent process performs run-root writes for milestones and artifacts. Agents still use the simple `af ...` command surface, and no prompt needs transient artifact destinations or debug paths.
 
 Common commands:
 
@@ -206,7 +207,9 @@ Supervisor diagnostics include `af diagnose evidence-map --node <id> [--attempt 
 
 The runtime CLI is file-backed from Agentflow's point of view. The broker is an execution detail that prevents harness filesystem sandboxes from breaking runtime-owned writes; it validates `af` argv, ignores agent-supplied working-directory expansion, constrains stdin sidecar paths, and does not expose a general service or extra authority to the model.
 
-`af complete check` writes the same packet shape that the engine enforces after each attempt. Completion packets include orientation state, milestone summaries, validation evidence, blocked milestones, declared artifact state, content type/media metadata, binary-safe hashes, placeholder/empty/stale artifact findings, active live human observations, supervisor recovery requirements, managed-pattern summaries, managed contract findings, helper session evidence, and typed authority requests when a trusted runtime component produced one. Outcome verification only judges semantic correctness after this mechanical packet is ready. A `blocked` packet is valid only with a typed authority request; other blockers remain `incomplete`.
+Wait for each `af` command to finish before returning the final response. Agentflow begins collecting artifacts when the harness exits. Background commands can miss that collection. Final packet construction and publication share a lock with `af` artifact and milestone writes.
+
+`af complete check` previews readiness. While the worker or helper is running, it can revise a declared artifact or add milestone evidence, then check again. After it returns, the runtime builds and persists `runtime/completion-packet.json` from the final evidence. Publishing that packet closes artifact and milestone writes for the attempt. The final packet governs readiness even if a preview was skipped or an earlier preview passed. Completion packets include orientation state, milestone summaries, validation evidence, blocked milestones, declared artifact state, content type/media metadata, binary-safe hashes, placeholder/empty/stale artifact findings, active live human observations, supervisor recovery requirements, managed-pattern summaries, managed contract findings, helper session evidence, and typed authority requests when a trusted runtime component produced one. Outcome verification only judges semantic correctness after this mechanical packet is ready. A `blocked` packet is valid only with a typed authority request; other blockers remain `incomplete`.
 
 Managed-pattern internals use a shared runtime contract-failure model for machine-shaped artifacts such as work-list item results and deep-work scorecards. The runtime writes `runtime/managed-contract-failure.json` as the source of truth and `agent/managed-contract-failure.md` as the compact retry pointer. Findings identify the managed kind, phase, item id when applicable, artifact name/path, failure kind, expected contract, retry boundary, required next action, and evidence refs. Malformed item result artifacts are `artifact_contract_failure`, not context failures, so supervisor recovery can target the current item or phase instead of rebuilding unrelated context.
 

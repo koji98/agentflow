@@ -340,6 +340,13 @@ function normalizeManifest(value: unknown, path: string, diagnostics: GraphDiagn
     return undefined;
   }
 
+  if (Object.hasOwn(record, "mcp_servers")) {
+    diagnostics.push({
+      path: `${path}.mcp_servers`,
+      message: "Configure native MCP servers under profiles.<name>.harness_config.codex.mcp_servers in the consumer graph. Plugin manifests export workflows and CLI tools."
+    });
+  }
+
   const schema = readStringField(record, "schema", path, diagnostics);
   const id = readStringField(record, "id", path, diagnostics);
   const version = readStringField(record, "version", path, diagnostics);

@@ -1,43 +1,52 @@
-# Validation, Launch, Resume
+# Validate, Launch, and Resume
 
-Core commands:
+## Validate
 
-```bash
-agentflow plugin resolve --graph agentflow.graph.json
-agentflow validate --graph agentflow.graph.json
-agentflow validate --graph agentflow.graph.json --show-compiled
-agentflow validate --graph agentflow.graph.json --output-dir .agentflow/validation/latest
-agentflow run --graph agentflow.graph.json
-agentflow inspect <run-root>
-agentflow resume --run-root <run-root> --dry-run
-agentflow resume --run-root <run-root>
+Use Node 24 for Agentflow. Resolve plugins with `agentflow plugin resolve --graph <path>` when the graph declares plugins or their refs changed. Run `agentflow validate --graph <path> --strict --format summary`. Use `--show-compiled` to check graph expansion, resolved tools, and policies. Use `--output-dir` to save a validation package.
+
+To disable network access, set `harness_config.codex.config["permissions.agentflow_judge_permissions.network.enabled"]` to `false` on every affected Codex profile, including the verification and supervision profile. Use `read-only` or `workspace-write` for these profiles.
+
+## Leave a run working
+
+Use a Git worktree to keep the original checkout available. Configure required tools and credentials before launch. Use an attached terminal for planned `checkpoint` nodes that need an operator response.
+
+With GNU Screen installed, use the shell and `PATH` that passed validation. Launch from the graph directory or supply an absolute graph path. Pick a unique session name.
+
+```sh
+graph="$PWD/agentflow.graph.json"
+agentflow validate --graph "$graph" --strict &&
+  screen -dmS feature-work agentflow run --graph "$graph" --label feature-work
 ```
 
-Use `plugin resolve` when graph plugin declarations exist or plugin refs changed.
+Use `screen -ls` to find the session and `screen -r feature-work` to reattach. Press Ctrl-A then lowercase d to detach again. Confirm the run appears in Agentflow before leaving. Screen keeps the process running when the terminal closes. Keep the host awake. After a process failure or reboot, recover from the saved run root.
 
-Use `--show-compiled` or `--output-dir` when reviewers need to understand managed pattern lowering, repeat loops, parallel handoffs, tool policy, context analysis, or delivery compatibility.
+## Reconnect or resume
 
-Resume preserves completed work only when the compiled run contract remains compatible:
+In a new shell, set `graph` to the original absolute graph path.
 
-- Graph-level intent and supervision policy must match.
-- A node restarts when its compiled contract changes: repo, dependencies, intent, effective policy, context pointers, selected skills, CLI hints, managed tool grants/config, declared artifacts, checks/commands, or managed lowering metadata.
-- Downstream nodes restart when an upstream node restarts.
-- Repeat scopes restart when the repeat shape, max attempts, exit node, or any prior node state inside the scope is incompatible.
-- Raw pointed file contents, glob matches, AGENTS.md, and provenance/debug files do not by themselves restart completed work unless the graph contract changes to point somewhere else.
+```sh
+agentflow runs list --graph "$graph"
+```
 
-Use `agentflow resume --run-root <run-root> --dry-run` before resuming any changed graph when preservation matters. Read the dry-run preserved/restarted counts and spot-check the compiled ids before launching real work.
+Match the graph path and run label or ID, then set `run_root` to that run's absolute path. For a run launched with an `AGENTFLOW_RUNS_ROOT` override, list the same directory with `agentflow runs list --runs-root <directory>`.
 
-Do not confuse resume contract fingerprints with supervisor failure fingerprints. Resume fingerprints decide whether old completed work is still compatible with the current graph. Supervisor failure fingerprints group repeated failures inside a run so recovery can stop repeating the same tactic.
+```sh
+agentflow inspect "$run_root"
+```
 
-For retries inside a run, use attempt memory rather than raw debug files as the operator mental model:
+Check the run's own status (`run_status` in JSON). Reconnect if the owner is still active. Listing and inspection can reconcile an interrupted run once its owner is inactive. For a run that needs resume, save and read its restart plan.
 
-- The next retry writes `runtime/attempt-memory.json` and `agent/attempt-memory.md`.
-- `af orient` starts with retry orientation: failure symptom, prior attempt evidence paths, best resume point, restart boundary, workspace decision, progress to reuse, progress to discard, required next action, validation gate, and do-not-redo guidance.
-- Prior milestones and validation logs are read-only evidence. The retry creates fresh milestones for current work.
-- Verification substrate failures should resume at `rerun_verification`; they should not rerun worker output unless structured verifier findings identify an actual work defect.
-- Best resume is evidence-based, not always smallest: preserve validated in-scope progress, but reset failed-attempt changes when structured evidence shows wrong-direction, contaminated, over-broad, or unsafe progress.
-- `fresh_retry` is a last resort for absent, unsafe, irrelevant, or explicitly rejected prior progress.
+```sh
+agentflow resume --run-root "$run_root" --dry-run > resume-plan.json
+```
 
-Use `--reset-supervisor-budget` only after the operator has fixed graph, environment, credentials, or another blocker enough to justify fresh recovery while preserving compatible completed work.
+Read the JSON plan for preserved, restarted, and initially startable nodes. If it reports `reconciliation_pending: true`, its selections are provisional until actual resume reconciles the run.
 
-A failed, canceled, or paused worktree run retains its checkout under the run root. Keep it while the run may be resumed so completed work remains available to later nodes.
+- Graph intent, supervision, and compiled node contracts affect what survives. Changed nodes and dependent work can restart, including an affected repeat scope. Keep retained worktrees and the run root while recovery is possible.
+- An `interrupted_attempt_id` links a fresh worker to historical milestones and checks. If outcome verification started, the note can also link the captured worker response. The new worker sees the note in its prompt and `af orient`, checks the current workspace, and supplies current completion evidence for verification.
+- For an authority pause, obtain the operator's decision and use an action listed by the pause with `--human-action`. The `add_context` action requires `--human-note`. Dry-run needs no action.
+- Use `--reset-supervisor-budget` after resolving a blocker when the previous run exhausted its recovery budget.
+
+Check receipts, external state, and current authority before retrying anything that could repeat a side effect. Start an eligible run with `agentflow resume --run-root "$run_root"`. To continue detached, use `screen -dmS feature-resume agentflow resume --run-root "$run_root"`.
+
+At delivery, check `graph_status`, `delivery_status`, and `review_ready` in `delivery/manifest.json`. A failed graph can still have a review package.

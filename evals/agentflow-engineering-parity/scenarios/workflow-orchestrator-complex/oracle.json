@@ -1,6 +1,7 @@
 {
   "validation_commands": [
-    "npm test"
+    "npm test",
+    "node --input-type=module -e \"import assert from 'node:assert/strict'; import {formatWorkflowReport as format} from './src/report.js'; const a='load\\ncache', b='load cache', failed={status:'failed',attempts:1,error:'offline'}; const report=id=>format({status:'failed',order:[a,b],results:{},tasks:{[a]:failed,[b]:failed,publish:{status:'skipped',attempts:0,skipped_due_to:[id]}}}); assert.notEqual(report(a),report(b),'The report must identify which dependency caused the skip.');\""
   ],
   "required_changed_files": [
     "src/orchestrator.js",
@@ -14,35 +15,5 @@
     "task.md",
     "package.json",
     "test/*.test.js"
-  ],
-  "expected_file_substrings": [
-    {
-      "path": "src/orchestrator.js",
-      "contains": "createWorkflowRunner"
-    },
-    {
-      "path": "src/orchestrator.js",
-      "contains": "skipped_due_to"
-    },
-    {
-      "path": "src/orchestrator.js",
-      "contains": "attempts"
-    },
-    {
-      "path": "src/report.js",
-      "contains": "formatWorkflowReport"
-    },
-    {
-      "path": "src/report.js",
-      "contains": "Workflow status"
-    }
-  ],
-  "quality_anchors": [
-    "Validate duplicate task ids, missing runners, unknown dependencies, and dependency cycles when creating the runner.",
-    "Run each task only after dependencies pass, preserve deterministic dependency order, and record the actual run order.",
-    "Pass each runner a context with original input fields plus successful prior results.",
-    "Retry failed tasks according to the retries budget and record attempts plus a useful error message.",
-    "Skip downstream tasks when a dependency failed or was skipped, with skipped_due_to evidence.",
-    "Format a concise Markdown report from the final workflow result."
   ]
 }
