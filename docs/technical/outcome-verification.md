@@ -2,7 +2,7 @@
 
 Outcome verification is the runtime contract that grades every passing `agent` node attempt against the graph and node intent before the engine is allowed to mark the attempt `passed`. It is always on; there is no per-profile flag and no per-node opt-out.
 
-When recorded tests leave an acceptance criterion in doubt, the verifier can run a concrete boundary case, derive the expected result independently, and cite the input and observed result. The task, public API or repository usage should establish both the input domain and the expected behavior. A reproducible mismatch inside that domain gives the supervisor a specific repair to request. An uncertain domain belongs in a non-blocking finding.
+The verifier starts with the node intent and its task-defining sources. It reviews each distinct outcome required at this stage. On a retry, that includes the requested repair and the rest of the delivered work. When evidence leaves a material gap, the verifier can derive an expected result from the contract and check what a consumer actually receives. A useful blocker establishes why the conditions are supported and how the submission caused the mismatch. Uncertain scope belongs in a non-blocking finding. The runtime uses the same read-only session for these judgments.
 
 ## Why It Exists
 
@@ -24,13 +24,14 @@ The verifier receives:
 
 - Graph intent: goal, acceptance criteria, constraints.
 - Node intent: authored id, compiled id, attempt and iteration indices, goal, acceptance criteria, constraints. Runtime ledgers retain execution ids for joins, but prompt-facing verifier guidance relies on paths and attempt ordinals.
+- If the node has authored context, the prompt points to its context manifest. This lets the verifier open task-defining files or upstream artifacts using the same references as the worker. Recovery notes explain the prior attempt. The authored criteria define what is due.
 - Workspace path and a per-node workspace-change summary with paths to full audit artifacts (see `node-workspace-snapshots.md`).
 - Completion packet facts: status, blocking reasons, missing artifacts, and packet path.
 - Milestone evidence recorded by the node, especially `decision` and `validation` milestone logs with summaries, commands, results, and completion evidence.
 - The agent's captured response (`agent-response.md`) as an inline snippet.
 - Each declared artifact's metadata: path, description, content type, media kind, byte size, SHA-256, preview metadata, and text excerpt only when the artifact is text.
 
-Text artifact prompt contents are truncated above a fixed byte budget. Truncation is reported in the verifier metadata via `truncated_artifacts` so reviewers know the verifier judged from a partial view. Non-text artifacts are never inlined or base64 encoded; the verifier judges their presence and relevance from metadata, pointers, completion-packet facts, and worker-provided milestone or handoff evidence. Workspace diffs are not inlined by default; the verifier receives the changed-file count and artifact paths, and should read the full diff only when investigating a concrete contradiction.
+Text excerpts have a fixed byte budget. The `truncated_artifacts` metadata identifies partial excerpts. Binary artifacts have metadata and paths for inspection. The verifier receives workspace change counts and paths to the patch and changed files. It can inspect current files directly when the requested outcome is a repository change.
 
 ### Evidence from tool calls
 
@@ -47,16 +48,9 @@ The summary retains at most eight calls per source, six fields per call and abou
 
 The verifier leans passing unless it has strong, concrete, actionable blocker evidence. Ambiguous, incomplete, or lower-confidence evidence should usually become a non-blocker finding rather than a retry.
 
-Primary verification evidence is:
+The completion packet establishes mechanical readiness. For semantic verification, use the evidence that bears on each criterion. For a report, inspect the report and its sources. For a repository change, inspect the delivered behavior across all attempts. Use recorded commands and tool calls for what they demonstrate, including operations with external effects that must never be repeated for verification. A worker's explanation can clarify a decision. A per-attempt diff helps locate changes, with ownership uncertain when nodes share a workspace.
 
-1. Completion packet facts.
-2. Declared artifacts.
-3. Decision log entries.
-4. The final response.
-5. Deterministic command/tool evidence cited by those records.
-6. Workspace-change artifacts as audit/provenance evidence.
-
-Workspace diffs are useful for debugging and manual review, but they are not the default source of truth for intent. They should not be the sole reason for `passed=false` unless they are the only authoritative evidence for the node's required change and show a concrete contract violation.
+A passing verdict means the verifier found sufficient evidence for the node contract. It carries no numerical quality score. An offline comparison can uncover additional defects, or distinguish maintainability and cost among submissions that satisfy the task. Its test cases can be held back, while its required outcomes should be visible to the worker and verifier in the shared brief.
 
 ## Verifier Invocation
 

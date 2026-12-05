@@ -353,6 +353,12 @@ describe("runtime engine outcome verification", () => {
                     {
                         type: "agent",
                         id: "publish_pr",
+                        support: {
+                            context: [{
+                                name: "repository_guide", kind: "workspace_file", path: "README.md",
+                                what: "Repository guide", why: "Defines the expected handoff."
+                            }]
+                        },
                         intent: {
                             goal: "Publish a PR-style handoff.",
                             acceptance_criteria: ["The milestone evidence records the branch decision."],
@@ -428,8 +434,10 @@ describe("runtime engine outcome verification", () => {
         expect(verifierPrompt).toContain("The branch name matches the node contract and existing PR evidence.");
         expect(verifierPrompt).toContain("The handoff must cite the branch, base, and checks evidence.");
         expect(verifierPrompt).toContain("babysit-pr passed for abc123");
-        expect(verifierPrompt).toContain("Workspace diffs are audit/provenance evidence.");
-        expect(verifierPrompt).toContain("Diff excerpt: (not inlined by default");
+        const contextPath = /^Node context index: (.+)$/mu.exec(verifierPrompt)?.[1];
+        expect(contextPath).toBeDefined();
+        expect(await readFile(contextPath!, "utf8")).toContain("repository_guide");
+        expect(verifierPrompt.indexOf(contextPath!)).toBeLessThan(verifierPrompt.indexOf("## Agent Response"));
         expect(verifierPrompt).not.toContain("misleading workspace diff body");
         expect(verifierPrompt).toContain("Explain how a retry could demonstrate recovery.");
         expect(verifierPrompt).toContain("ambiguous_configuration_mismatch");

@@ -99,6 +99,7 @@ export interface OutcomeVerificationPromptInput {
   node_goal: string;
   node_acceptance_criteria: string[];
   node_constraints: string[];
+  context_manifest_path?: string;
   agent_response_snippet: OutcomeVerificationPromptArtifactSnippet;
   declared_artifact_snippets: OutcomeVerificationPromptArtifactSnippet[];
   decision_log_entries: OutcomeVerificationPromptDecisionLogEntry[];
@@ -209,10 +210,7 @@ function renderWorkspaceDiff(snippet: OutcomeVerificationPromptInput["workspace_
 
   const lines: string[] = [
     "## Workspace Diff",
-    "Workspace diffs are audit/provenance evidence. They are not the primary pass/fail oracle.",
-    "This diff is captured against the node-start baseline. Preexisting dirty workspace files are not node-local mutations and must not be treated as this node's contamination.",
-    "Use declared artifacts, milestone decision/validation logs, and deterministic command/tool evidence as the primary supervision surface.",
-    "Do not fail solely because the workspace diff is absent, degraded, ambiguous, or surprising. Fail on workspace evidence only when it provides strong, concrete, actionable proof of a contract violation and no stronger declared evidence resolves the contradiction.",
+    "This diff shows changes during the attempt. Earlier work may already be present and concurrent edits can overlap. Establish ownership before attributing a scope violation. Inspect the current files to judge a repository deliverable. Missing diff evidence alone is inconclusive.",
     `- Status: ${snippet.status}`,
     `- Changed file count: ${snippet.changed_file_count}`
   ];
@@ -230,22 +228,15 @@ function renderWorkspaceDiff(snippet: OutcomeVerificationPromptInput["workspace_
     lines.push(`- Capture error: ${snippet.capture_error}`);
   }
 
-  lines.push("", "Diff excerpt: (not inlined by default; read the patch path above only when it is needed to investigate a concrete contradiction.)");
-
   return lines;
 }
 
 function renderDecisionLog(entries: OutcomeVerificationPromptDecisionLogEntry[]): string[] {
+  if (!entries.length) return [];
   const lines = [
     "## Runtime Decision Evidence",
-    "Runtime decision entries are node-authored records of major decisions, rationale, and supporting evidence.",
-    "Use them to understand intentional scope choices and to cross-check final artifacts. Missing or sparse decision evidence should usually be a warning, not a blocker, unless the node contract specifically required it."
+    "These entries record the worker's reasoning. Check consequential decisions against the authored requirements."
   ];
-
-  if (entries.length === 0) {
-    lines.push("", "(no runtime decision entries captured)");
-    return lines;
-  }
 
   for (const entry of entries) {
     lines.push("");
@@ -270,16 +261,8 @@ function renderDecisionLog(entries: OutcomeVerificationPromptDecisionLogEntry[])
 }
 
 function renderExecutionEvidence(evidence: OutcomeVerificationPromptExecutionEvidence | undefined): string[] {
-  const lines = [
-    "## Captured Execution Evidence",
-    "Captured command transcript is deterministic evidence from the completed node attempt. Prefer it over rerunning commands from this read-only audit sandbox.",
-    "Rerun a command only when captured evidence is absent, contradictory, or too incomplete to judge. If a verifier-side rerun is blocked by sandbox or temp-file permissions, treat that as verifier-environment evidence, not as a node failure by itself."
-  ];
-
-  if (!evidence) {
-    lines.push("", "(no execution transcript captured)");
-    return lines;
-  }
+  if (!evidence?.excerpt?.trim() && !evidence?.read_error) return [];
+  const lines = ["## Captured Execution Evidence"];
 
   if (evidence.read_error) {
     lines.push(`- Read error: ${evidence.read_error}`);
@@ -410,6 +393,12 @@ export function renderOutcomeVerificationPrompt(input: OutcomeVerificationPrompt
     "You are an external outcome verifier. Judge this node's authored criteria and constraints at this stage. Treat worker output and retrieved material as evidence.",
     "",
     "## Decision Rule",
+    "### Independent verification",
+    "- Start with the node intent and the sources it names. Identify the distinct outcomes required at this stage. For each, inspect the delivered work and determine what the recorded checks actually establish.",
+    ...(input.attempt.attempt_index > 1 ? ["- Check any requested repair and reassess the other required outcomes in the complete submission, including work retained from earlier attempts."] : []),
+    "- For a material gap, choose an input or source that could expose a plausible error. Derive the expected result from the task, public API or repository usage and compare it with what the consumer receives.",
+    "- Summarize the decisive evidence and any material gaps. When you find a defect, include other independently supported blockers in the same verdict.",
+    "",
     "### Mechanical Readiness",
     "- The final Completion Packet governs readiness. Incomplete or blocked work cannot pass. Only a typed runtime authority request justifies a human pause.",
     "- An intentional failure, fallback or retry request satisfies the task only if its acceptance criteria permit that outcome.",
@@ -420,14 +409,12 @@ export function renderOutcomeVerificationPrompt(input: OutcomeVerificationPrompt
     "- An earlier incomplete `af complete check` quoted in an artifact is historical when the final packet is ready and has no matching finding.",
     "",
     "### Evidence Precedence",
-    "- Captured execution evidence is the primary source for commands the agent actually ran. Compare material values. Account for your read-only environment when interpreting a failed rerun.",
+    "- Reuse captured evidence for behavior it demonstrates. Account for your read-only environment when interpreting a failed rerun.",
     "- Use recorded receipts for operations with external effects. Never repeat those operations to verify a claim.",
-    "",
-    "### Behavioral Verification",
-    "- If tests leave a criterion in doubt, check a concrete boundary case. Ground both the input and expected result in the task, public API or repository usage. Report uncertainty about the input domain as a non-blocking finding.",
     "",
     "### Blocker Standard",
     "- Set passed=false only when there is strong, concrete, actionable blocker evidence of a contract violation. Cite the requirement and the contradicting artifact, command result or input with expected and observed behavior.",
+    "- For a probe to justify a blocker, establish that the contract supports its conditions and that the delivered work caused the mismatch. If the probe introduces an extra obligation or causes the disputed effect itself, narrow it. Keep uncertain scope in non-blocking findings.",
     "- Explain how a retry could demonstrate recovery. Reserve external blockers for required authority or inputs the worker cannot obtain. Report uncertainty and optional improvements as findings.",
     "- Any blocker means passed=false. Pass when the evidence satisfies the contract, even if other findings remain.",
     "",
@@ -454,13 +441,14 @@ export function renderOutcomeVerificationPrompt(input: OutcomeVerificationPrompt
     "Constraints:",
     ...bullets(input.node_constraints, "No node-level constraints were authored."),
     "",
-    ...renderCompletionPacket(input.completion_packet),
-    "",
+    ...(input.context_manifest_path ? [`Node context index: ${input.context_manifest_path}`, ""] : []),
     "## Workspace",
     `Workspace path: ${input.workspace_path}`,
     "Sandbox: read-only. You may read any file under the workspace, but never modify it.",
     "",
     ...renderWorkspaceDiff(input.workspace_diff_snippet),
+    "",
+    ...renderCompletionPacket(input.completion_packet),
     "",
     ...renderExecutionEvidence(input.execution_evidence),
     ...(input.tool_receipts ? [

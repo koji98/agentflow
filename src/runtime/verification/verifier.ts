@@ -594,6 +594,7 @@ export async function runOutcomeVerification(
     node_goal: options.node.intent.goal ?? "",
     node_acceptance_criteria: options.node.intent.acceptance_criteria ?? [],
     node_constraints: options.node.intent.constraints ?? [],
+    ...(options.node.context?.length && options.contextManifestPath ? { context_manifest_path: options.contextManifestPath } : {}),
     agent_response_snippet: agentResponseSnippet,
     declared_artifact_snippets: declaredArtifactSnippets,
     decision_log_entries: decisionLogEntries,
