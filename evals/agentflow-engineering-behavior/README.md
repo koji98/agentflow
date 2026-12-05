@@ -36,6 +36,6 @@ Git versions the tasks and checks. The grader records SHA-256 values for the pub
 
 ## Relationship to the initial experiment
 
-The initial experiment compared two runtime revisions and direct Codex using the same public task files, medium effort and isolated harness configuration. Both supervised arms used an in-place workspace and reported through the final response. The primary measure was the withheld result for each anonymous patch. The study retained timestamped hashes separately before evaluating submissions.
+The initial experiment compared two runtime revisions and direct Codex on stock reservations, CSV import and catalog search, using medium effort and isolated harness configuration. Both supervised arms used an in-place workspace and reported through the final response. The primary measure was the withheld result for each anonymous patch. The study retained timestamped hashes separately before evaluating submissions.
 
 This suite runs one runtime revision and direct Codex per trial. It uses a worktree, requests a handoff artifact, inherits local worker configuration and includes public validation, delivery and the pairwise judge in its overall verdict. Both arms can meet the frozen behavioral contract while the judge favors direct Codex on design quality. Inspect each result separately when comparing the suite with the original study.
