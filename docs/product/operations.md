@@ -88,7 +88,9 @@ agentflow validate --graph agentflow.graph.json --strict &&
 
 Run `screen -r feature-work` to watch the active run. Press Ctrl-A then D to detach. Screen closes the session when the process exits. The host must stay awake. After a reboot or process failure, there is no automatic restart.
 
-To find the durable run, use `agentflow runs list --graph agentflow.graph.json` and `agentflow inspect <run-root>`. Both commands reconcile an interrupted run under the run lock when the recorded owner has exited. A running process owns its run root. If it stopped, inspect the last attempt and use `agentflow resume --run-root <run-root> --dry-run` to see what would repeat. For a tool that changes an external system, check its recorded receipt and the external state before replaying an interrupted operation. A pending authority request waits for a decision through [resume](#resume). After completion, check `review_ready` in `delivery/manifest.json` before applying changes.
+Use `agentflow runs list --graph agentflow.graph.json` and `agentflow inspect <run-root>` to find the run. Both commands reconcile an interrupted run under its lock once the owner exits. Inspect the last attempt and use `agentflow resume --run-root <run-root> --dry-run` to see what would repeat. Before replaying a tool that changes an external system, check its receipt and the external state. A pending authority request waits for a decision through [resume](#resume).
+
+When the run finishes, read `graph_status` and `review_ready` in `delivery/manifest.json`. A failed graph can still produce a complete review package. Follow [delivery review](#delivery-review) before applying changes.
 
 ## Progress Events
 
@@ -183,6 +185,8 @@ Resume revalidates the current graph, recompiles it, and compares the new contra
 Completed work is preserved only when the node contract and graph-level `intent` and `supervision` contracts remain compatible. Node contracts include prompt-affecting support such as context pointers, skills, CLI hints, managed tool grants/config, declared artifacts, policy, commands/checks, and managed lowering metadata. If the human contract or supervision contract changes, affected completed work restarts so the final evidence matches the current graph.
 
 A resumed worktree run continues in its recorded checkout, including uncommitted edits from completed nodes. Keep that checkout while the run may be resumed. If a retained checkout is missing, restore it or launch a new run. When retiring a failed run, remove its worktrees with `git worktree remove <workspace-path>` from the corresponding source repo after saving any changes you need.
+
+Completed nodes can keep their original results on resume even if a context file, a glob match or repository instructions have changed. Launch a fresh run when you need every result checked against the current checkout.
 
 Use `--dry-run` before resuming a complicated run. It reports preserved nodes, restarted nodes, initially startable nodes, supervisor status, and remaining budget without reconciling artifacts, creating workspaces, or executing nodes. Use `--reset-supervisor-budget` when the previous run exhausted recovery actions and the operator has changed the graph, environment, credentials, or other blocking condition enough to justify a fresh recovery budget.
 
