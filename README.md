@@ -132,7 +132,7 @@ npm run validate:smoke
 
 ## First Run
 
-In the root of a Git repository with a committed `README.md`, the starter surveys contributor setup instructions, writes an evidence-backed Markdown guide, and checks that tracked files still match HEAD. It uses a worktree and the configured Codex CLI model.
+The starter surveys a Git repository with a committed `README.md`. One read-only Codex worker inspects a worktree and returns a Markdown contributor guide with sources for its setup and validation commands. Agentflow saves the guide as `agent_response` and verifies it against the repository.
 
 Save the starter under a new filename, review the goal and evidence you want, and validate it against the actual repository.
 
@@ -142,7 +142,7 @@ agentflow validate --graph contributor-guide.graph.json --strict --format summar
 agentflow run --graph contributor-guide.graph.json
 ```
 
-Open `delivery/01-review-brief.md` in the reported run root for the result. For a different task, adapt the intent, context pointers, artifacts, and checks to the new outcome. Repository paths resolve relative to the graph file. The [authoring skill](skills/agentflow-authoring/SKILL.md) explains the choices, and the [graph examples](docs/examples/graphs/README.md) show managed patterns and artifact handoffs.
+In the reported run root, open `delivery/01-review-brief.md` for the review and the survey attempt’s `agent-response.md` for the full guide. See [unattended runs](docs/product/operations.md#leave-a-run-working) to launch a longer task and reconnect later. For a different task, adapt the intent, context pointers, artifacts, and checks to the new outcome. Repository paths resolve relative to the graph file. The [authoring skill](skills/agentflow-authoring/SKILL.md) explains the choices, and the [graph examples](docs/examples/graphs/README.md) show managed patterns and artifact handoffs.
 
 Switching from Codex CLI to Cursor CLI is a launch-profile choice, not a different graph language. Both harnesses receive the same context packet, runtime CLI, optional support metadata, artifact contract, and output directory. Normal worker profiles inherit native Codex/Cursor config by default; set `profiles.*.harness_config.isolation: "isolated"` when reproducibility matters more than native harness parity. Codex profiles default `approval_policy` to `"never"` so Agentflow owns recovery and authority pauses. `model: "auto"` means Agentflow does not pass an explicit model flag to the selected harness.
 

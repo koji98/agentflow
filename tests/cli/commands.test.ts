@@ -2777,6 +2777,8 @@ process.exit(0);
             const example = await executeCliRaw(["graph-help", "--example"], repo);
             expect(example.exitCode).toBe(0);
             const graph = JSON.parse(example.stdout);
+            expect(graph.profiles.default.sandbox).toBe("read-only");
+            expect(graph.graph.steps).toHaveLength(1);
             const help = await executeCliRaw(["graph-help"]);
             expect(help.stdout).toContain(example.stdout);
             const path = join(repo, "agentflow.graph.json");

@@ -12,6 +12,7 @@ import { resolveLaunchConfig } from "../../src/graph/profiles.js";
 import type { RuntimeEventType } from "../../src/runtime/events.js";
 import type { HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { listProjectedRuns, projectNodeDetail, projectNodeLogs, projectRunEvents, projectRunSnapshot, readProjectedArtifact } from "../../src/artifacts/projection.js";
+import { executeCli } from "../../src/cli/index.js";
 import { ArtifactWriter } from "../../src/artifacts/writer.js";
 import { createRunOwnerRecord, RunWriteLock } from "../../src/artifacts/owner.js";
 import { resolveExecutionArtifactsDirectory } from "../../src/artifacts/paths.js";
@@ -738,7 +739,7 @@ describe("artifacts projection", () => {
             await rm(fixture.tempRoot, { recursive: true, force: true });
         }
     });
-    it("keeps a prior terminal event from sealing a later live or interrupted resume", async () => {
+    it.each(["projection", "inspect", "runs list"])("%s distinguishes a live resume from an interrupted one", async command => {
         const fixture = await createFixtureRun();
         try {
             const resumed = { ...fixture.run.events.find(event => event.type === "run.started")!, seq: fixture.run.events.at(-1)!.seq + 1 };
@@ -747,10 +748,19 @@ describe("artifacts projection", () => {
             await writeJson(join(fixture.runRoot, "run.json"), { ...runRecord, ...await createRunOwnerRecord() });
             await writeJson(join(fixture.runRoot, "state.json"), state);
             await writeFile(join(fixture.runRoot, "events.jsonl"), [...fixture.run.events, resumed].map(event => JSON.stringify(event)).join("\n") + "\n");
-            await projectRunSnapshot(fixture.runRoot);
-            expect((await readRunState(fixture.runRoot)).status).toBe("running");
+            async function status() {
+                if (command === "projection") {
+                    return (await projectRunSnapshot(fixture.runRoot)).run.status.toLowerCase();
+                }
+                const result = await executeCli(command === "inspect"
+                    ? ["inspect", fixture.runRoot]
+                    : ["runs", "list", "--runs-root", fixture.runsRoot]);
+                const payload = JSON.parse(result.stdout);
+                return command === "inspect" ? payload.run_status : payload.runs[0].status;
+            }
+            expect(await status()).toBe("running");
             await writeJson(join(fixture.runRoot, "run.json"), { ...runRecord, owner_pid: 999999999 });
-            await projectRunSnapshot(fixture.runRoot);
+            expect(await status()).toBe("failed");
             expect((await readRunState(fixture.runRoot)).status).toBe("failed");
         } finally {
             await rm(fixture.tempRoot, { recursive: true, force: true });

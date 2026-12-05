@@ -2,7 +2,8 @@ import { readdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 import { resolveRunsRoot } from "../../artifacts/paths.js";
-import { readRunRecord, type RunRecord } from "../../artifacts/reader.js";
+import type { RunRecord } from "../../artifacts/reader.js";
+import { readCurrentRunRecord } from "../../artifacts/reconcile.js";
 import { loadAuthoredGraphDocument } from "../../graph/validate.js";
 import {
   createRunsRootDetails,
@@ -56,7 +57,7 @@ async function loadRunSummary(runRoot: string): Promise<RunSummary> {
   };
 
   try {
-    const record: RunRecord = await readRunRecord(runRoot);
+    const record: RunRecord = await readCurrentRunRecord(runRoot);
     const summary: RunSummary = {
       ...baseSummary,
       run_id: record.run_id,

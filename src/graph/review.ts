@@ -693,7 +693,12 @@ function reviewVerification(
   const hasAgent = graph.nodes.some((node) => node.kind === "agent");
   const implementationGraph = isImplementationGraph(document, graph);
 
-  if (hasAgent && checkNodes.length === 0) {
+  // A single read-only report already has an independent outcome verifier.
+  const [node] = graph.nodes;
+  const readOnlyReport = !implementationGraph && graph.nodes.length === 1 && node?.kind === "agent"
+    && node.effective_policy.sandbox === "read-only" && node.tools.length === 0;
+
+  if (hasAgent && checkNodes.length === 0 && !readOnlyReport) {
     pushFinding(findings, {
       severity: implementationGraph ? "serious" : "warning",
       category: "verification",

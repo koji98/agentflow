@@ -5,11 +5,11 @@ import { resolveRunArtifactPaths } from "../../artifacts/paths.js";
 import {
   readRunEvents,
   readRunExecutionAttempts,
-  readRunRecord,
   readRunState,
   readTextFileIfPresent,
   type RunRecord
 } from "../../artifacts/reader.js";
+import { readCurrentRunRecord } from "../../artifacts/reconcile.js";
 import { operatorObservationsPath, readOperatorObservations } from "../../runtime/observations/index.js";
 import type { RuntimeNodeAttempt } from "../../runtime/attempts.js";
 import {
@@ -236,7 +236,7 @@ export const inspectCommand = {
 
     let record: RunRecord;
     try {
-      record = await readRunRecord(runRoot);
+      record = await readCurrentRunRecord(runRoot);
     } catch (error) {
       return {
         exitCode: 1,
