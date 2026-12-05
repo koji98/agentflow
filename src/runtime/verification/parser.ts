@@ -1,7 +1,9 @@
 import {
   outcomeVerificationFindingSeverities,
   type OutcomeVerificationFinding,
-  type OutcomeVerificationFindingSeverity
+  type OutcomeVerificationFindingSeverity,
+  type RepairWitness,
+  type WitnessRecheck
 } from "./types.js";
 
 export interface ParsedOutcomeVerification {
@@ -9,6 +11,7 @@ export interface ParsedOutcomeVerification {
   summary: string;
   findings: OutcomeVerificationFinding[];
   blockers: OutcomeVerificationFinding[];
+  rechecks?: WitnessRecheck[];
 }
 
 export type OutcomeVerificationParseResult =
@@ -23,7 +26,7 @@ export type OutcomeVerificationParseResult =
       raw_excerpt: string;
     };
 
-const fencedJsonPattern = /```(?:json)?\s*([\s\S]+?)\s*```/iu;
+const fencedJsonPattern = /^[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/imu;
 const maxRawExcerpt = 1024;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,7 +42,11 @@ function trim(value: string): string {
   return value.trim();
 }
 
-function parseFinding(raw: unknown, index: number): OutcomeVerificationFinding {
+function nonEmpty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function parseFinding(raw: unknown, index: number, requirements: ReadonlySet<string>): OutcomeVerificationFinding {
   if (!isRecord(raw)) {
     throw new Error(`findings[${index}] must be an object.`);
   }
@@ -68,13 +75,41 @@ function parseFinding(raw: unknown, index: number): OutcomeVerificationFinding {
     }
   }
 
+  let witness: OutcomeVerificationFinding["witness"];
+  if (raw.severity === "blocker" || raw.witness !== undefined) {
+    const w = raw.witness;
+    if (!isRecord(w) || typeof w.criterion !== "string" || !requirements.has(w.criterion) ||
+        typeof w.input !== "string" || !nonEmpty(w.expected) || !nonEmpty(w.observed)) {
+      throw new Error(`findings[${index}].witness must quote an authored requirement and give the exact input, expected and observed results.`);
+    }
+    witness = { criterion: w.criterion, input: w.input, expected: w.expected, observed: w.observed };
+  }
   return {
     severity: raw.severity,
     category: raw.category.trim(),
     evidence: raw.evidence.trim(),
     recommendation: raw.recommendation.trim(),
+    ...(witness ? { witness } : {}),
     ...(references ? { references } : {})
   };
+}
+
+function parseRechecks(raw: unknown, prior: RepairWitness[], passed: boolean): WitnessRecheck[] {
+  const rows = raw === undefined ? [] : raw;
+  if (!Array.isArray(rows)) throw new Error("rechecks must be an array.");
+  const pending = new Map(prior.map(witness => [witness.id, witness]));
+  const checks = rows.map((row): WitnessRecheck => {
+    const witness = isRecord(row) && typeof row.id === "string" ? pending.get(row.id) : undefined;
+    if (!witness || row.input !== witness.input || !nonEmpty(row.observed) || !nonEmpty(row.evidence) ||
+        (row.status !== "satisfied" && row.status !== "still_failing" && row.status !== "out_of_scope")) {
+      throw new Error("Each recheck needs a distinct prior witness ID, its exact input, a status, the current observation and supporting evidence.");
+    }
+    if (passed && row.status === "still_failing") throw new Error(`Cannot pass while ${row.id} still fails.`);
+    pending.delete(witness.id);
+    return { id: witness.id, input: witness.input, status: row.status, observed: row.observed, evidence: row.evidence };
+  });
+  if (passed && pending.size) throw new Error(`Missing rechecks for prior witnesses: ${[...pending.keys()].join(", ")}.`);
+  return checks;
 }
 
 function buildRawExcerpt(raw: string): string {
@@ -104,7 +139,9 @@ function extractJsonCandidate(raw: string): { candidate: string; mode: "ok" | "r
   return undefined;
 }
 
-export function parseOutcomeVerificationResponse(rawResponse: string): OutcomeVerificationParseResult {
+export function parseOutcomeVerificationResponse(
+  rawResponse: string, requirements: ReadonlySet<string>, priorWitnesses: RepairWitness[] = []
+): OutcomeVerificationParseResult {
   if (typeof rawResponse !== "string" || rawResponse.trim().length === 0) {
     return {
       ok: false,
@@ -167,8 +204,10 @@ export function parseOutcomeVerificationResponse(rawResponse: string): OutcomeVe
   }
 
   let findings: OutcomeVerificationFinding[];
+  let rechecks: WitnessRecheck[];
   try {
-    findings = rawFindings.map((entry, index) => parseFinding(entry, index));
+    findings = rawFindings.map((entry, index) => parseFinding(entry, index, requirements));
+    rechecks = parseRechecks(parsed.rechecks, priorWitnesses, parsed.passed);
   } catch (error) {
     return {
       ok: false,
@@ -179,10 +218,10 @@ export function parseOutcomeVerificationResponse(rawResponse: string): OutcomeVe
 
   const blockers = findings.filter((finding) => finding.severity === "blocker");
 
-  if (parsed.passed === true && blockers.length > 0) {
+  if (parsed.passed === (blockers.length > 0)) {
     return {
       ok: false,
-      error: "Verifier marked passed=true but reported blocker findings.",
+      error: "A failed verdict must have a blocker and a passing verdict must have none.",
       raw_excerpt: buildRawExcerpt(rawResponse)
     };
   }
@@ -194,7 +233,8 @@ export function parseOutcomeVerificationResponse(rawResponse: string): OutcomeVe
       passed: parsed.passed,
       summary: parsed.summary.trim(),
       findings,
-      blockers
+      blockers,
+      ...(rechecks.length ? { rechecks } : {})
     }
   };
 }

@@ -1426,7 +1426,8 @@ process.exit(0);
                             [
                                 "const fs = require('node:fs');",
                                 "fs.writeFileSync('README.md', 'changed from captured patch\\n');",
-                                "fs.writeFileSync('new-file.txt', 'new workspace file\\n');"
+                                "fs.writeFileSync('new-file.txt', 'new workspace file\\n');",
+                                "fs.writeFileSync('raw.txt', Buffer.from([0x66, 0xff, 0x0a]));"
                             ].join(" ")
                         ],
                         runtime: {
@@ -1440,6 +1441,22 @@ process.exit(0);
         const runPayload = JSON.parse(runResult.stdout);
         expect(runResult.exitCode).toBe(0);
         expect(await readFile(join(repoDir, "README.md"), "utf8")).toBe("seed\n");
+        const subdir = join(repoDir, "subdir");
+        await mkdir(subdir);
+        const nested = await executeCli(["apply", "--run-root", runPayload.run_root, "--target", subdir], tempRoot);
+        expect(nested.exitCode).toBe(1);
+        expect(JSON.parse(nested.stdout).message).toContain("root of a Git worktree");
+        expect(await readFile(join(repoDir, "README.md"), "utf8")).toBe("seed\n");
+        const patchPath = runPayload.workspace_change_artifacts.main.diff_file;
+        const captured = await readFile(patchPath);
+        for (const altered of [Buffer.from(""), Buffer.from(captured.toString().replace("changed from captured patch", "other work entirely"))]) {
+            await writeFile(patchPath, altered);
+            const refused = await executeCli(["apply", "--run-root", runPayload.run_root], tempRoot);
+            expect(refused.exitCode).toBe(1);
+            expect(JSON.parse(refused.stdout).message).toContain("digest");
+            expect(await readFile(join(repoDir, "README.md"), "utf8")).toBe("seed\n");
+        }
+        await writeFile(patchPath, captured);
         const applyResult = await executeCli(["apply", "--run-root", runPayload.run_root], tempRoot);
         const applyPayload = JSON.parse(applyResult.stdout);
         expect(applyResult.exitCode).toBe(0);
@@ -1447,9 +1464,10 @@ process.exit(0);
         expect(applyPayload.status).toBe("passed");
         expect(applyPayload.repo_alias).toBe("main");
         expect(applyPayload.target_path).toBe(repoDir);
-        expect(applyPayload.changed_files).toEqual(["README.md", "new-file.txt"]);
+        expect(applyPayload.changed_files).toEqual(["README.md", "new-file.txt", "raw.txt"]);
         expect(await readFile(join(repoDir, "README.md"), "utf8")).toBe("changed from captured patch\n");
         expect(await readFile(join(repoDir, "new-file.txt"), "utf8")).toBe("new workspace file\n");
+        expect(await readFile(join(repoDir, "raw.txt"))).toEqual(Buffer.from([0x66, 0xff, 0x0a]));
         await expect(execFileAsync("git", ["status", "--porcelain=v1"], { cwd: repoDir }).then((result) => result.stdout)).resolves.toContain(" M README.md");
         await rm(tempRoot, { recursive: true, force: true });
     });

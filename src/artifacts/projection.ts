@@ -518,6 +518,8 @@ function buildEventSummary(
           ? String(payload.summary ?? "Soft verification passed.")
           : String(payload.summary ?? "Soft verification failed.")
       };
+    case "worker.submitted":
+      return { ...nodeIdentity, summary: "Worker submission recorded for verification." };
     case "verification.started":
       return {
         ...nodeIdentity,

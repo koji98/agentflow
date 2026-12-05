@@ -29,6 +29,8 @@ import {
   type AfCommandPolicy
 } from "../runtime/af_command_policy.js";
 import { prepareAgentTools } from "../runtime/tools/setup.js";
+import { recordInvocationInput, redactArgv } from "../runtime/tools/invocation_log.js";
+import { pendingOperationGuidance } from "../runtime/tools/operations.js";
 import { startSpawnBroker } from "../runtime/harness/spawn_broker.js";
 import { buildCodexPermissionArgs, codexNetworkAccessEnv } from "../runtime/harness/codex_permissions.js";
 import { buildHarnessSpawnEnv, formatToolContract, renderArtifactTable } from "../runtime/harness/types.js";
@@ -90,6 +92,7 @@ interface RuntimeMetadata {
   tool_state_path: string;
   tool_bin_dir: string;
   tool_invocations_path?: string;
+  operation_scope?: string;
   credential_specs?: CredentialSpecMap;
   credential_index_path?: string;
   keychain_account?: string;
@@ -164,43 +167,6 @@ function isHelperRole(value: string | undefined): value is HelperRole {
   return typeof value === "string" && helperRoles.includes(value as HelperRole);
 }
 
-function redactArgv(argv: string[]): string[] {
-  const secretPattern = /(^|[_-])(token|secret|password|passwd|api[_-]?key|credential|authorization|bearer)([_-]|$)/i;
-  const redacted: string[] = [];
-  let redactNext = false;
-
-  for (const arg of argv) {
-    if (redactNext) {
-      redacted.push("<redacted>");
-      redactNext = false;
-      continue;
-    }
-
-    const [key] = arg.split("=", 1);
-    if (secretPattern.test(key ?? arg)) {
-      redacted.push(arg.includes("=") ? `${key}=<redacted>` : arg);
-      redactNext = !arg.includes("=");
-      continue;
-    }
-
-    redacted.push(arg);
-  }
-
-  return redacted;
-}
-
-async function nextInvocationPrefix(invocationPath: string): Promise<string> {
-  let count = 0;
-  try {
-    const contents = await readFile(invocationPath, "utf8");
-    count = contents.split(/\r?\n/u).filter((line) => line.trim().length > 0).length;
-  } catch {
-    count = 0;
-  }
-  await mkdir(dirname(invocationPath), { recursive: true });
-  return join(dirname(invocationPath), String(count + 1).padStart(4, "0"));
-}
-
 function safeRuntimeStateSegment(value: string): string {
   const sanitized = value
     .replace(/[^A-Za-z0-9._-]+/g, "_")
@@ -221,15 +187,11 @@ async function writeAfInvocationPair(options: {
   exitCode: number;
   error?: string;
 }): Promise<{ input_path: string; output_path: string }> {
-  const prefix = await nextInvocationPrefix(options.invocationPath);
+  const prefix = recordInvocationInput(options.invocationPath, {
+    kind: "af", tool: "af", argv: redactArgv(options.argv), cwd: process.cwd()
+  });
   const input_path = `${prefix}-input.json`;
   const output_path = `${prefix}-output.json`;
-  await writeFile(input_path, `${JSON.stringify({
-    kind: "af",
-    tool: "af",
-    argv: redactArgv(options.argv),
-    cwd: process.cwd()
-  }, null, 2)}\n`, "utf8");
   await writeFile(output_path, `${JSON.stringify({
     exit_code: options.exitCode,
     stdout: options.stdout ?? "",
@@ -1150,10 +1112,12 @@ async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
         item.source.from === "runtime_interrupted_attempt" &&
         typeof item.priority_reason === "string" && typeof item.pointer_path === "string")
     : undefined;
+  const pendingTools = metadata.operation_scope
+    ? await pendingOperationGuidance(metadataRuntimeDir(metadata), metadata.operation_scope, metadata.tools) : [];
   const hasRecovery = Boolean(metadata.supervisor_recovery_envelope || attemptMemory || interrupted);
   const orientationMode = chooseOrientationMode({ priorOrientation, hasRecovery });
   const hasDynamicRuntimeState =
-    hasRecovery ||
+    hasRecovery || pendingTools.length > 0 ||
     activeObservations.length > 0 ||
     milestoneState.milestones.length > 0 ||
     hasManagedContractFailure(managedContractFailure);
@@ -1196,6 +1160,7 @@ async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
     ...(interrupted ? [`- ${interrupted.priority_reason} Read ${interrupted.pointer_path}.`] : []),
     "",
     "## Active Runtime State",
+    ...pendingTools,
     `- Supervisor recovery: ${metadata.supervisor_recovery_envelope ? metadata.supervisor_recovery_envelope.retry_directive.summary : "none"}`,
     `- Operator observations: ${activeObservations.length === 0 ? "none" : String(activeObservations.length)}`,
     ...activeObservations.slice(-5).map((observation) => `  - ${observation.kind}: ${observation.message}`),
@@ -2317,6 +2282,7 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
     graph_id: parentMetadata.graph_id,
     execution_id: helperId,
     parent_agent_id: session.parent_agent_id,
+    ...(parentMetadata.operation_scope ? { operation_scope: parentMetadata.operation_scope } : {}),
     repo_alias: parentMetadata.repo_alias,
     ...(parentMetadata.harness ? { harness: parentMetadata.harness } : {}),
     ...(parentMetadata.model ? { model: parentMetadata.model } : {}),

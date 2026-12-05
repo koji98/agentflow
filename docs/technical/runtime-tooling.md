@@ -112,13 +112,12 @@ For each agent execution, Agentflow creates:
   bin/
     af
     <plugin-callable-name>
-  launcher.mjs
   runtime.json
   state.json
   credential-config.json
 ```
 
-`bin/af` is a generated wrapper around Agentflow's runtime CLI implementation. Plugin callable files in `bin/` are generated shell wrappers that execute `launcher.mjs <tool-name> "$@"`.
+`bin/af` is a generated wrapper around Agentflow's runtime CLI implementation. Plugin callable files in `bin/` are generated shell wrappers that run the package launcher with the attempt’s tool configuration.
 
 The generated `bin/` directory is prepended to `PATH` only for that node attempt. A downstream or helper node gets its own generated directory and metadata.
 
@@ -140,14 +139,14 @@ The worker sees a table of callable names, descriptions and plugin exports. It r
 sequenceDiagram
   participant Agent
   participant Wrapper as generated tool wrapper
-  participant Launcher as launcher.mjs
+  participant Launcher as package launcher
   participant Index as credential index
   participant Keychain
   participant Tool as plugin executable
   participant Ledger as human-debug/tools/index.jsonl
 
   Agent->>Wrapper: babysit-poll --pr 42
-  Wrapper->>Launcher: node launcher.mjs babysit-poll --pr 42
+  Wrapper->>Launcher: grant configuration, callable name and arguments
   Launcher->>Launcher: scrub credential/tool env from inherited env
   Launcher->>Index: read non-secret credential metadata
   Launcher->>Keychain: read secret fields only if needed
@@ -157,10 +156,14 @@ sequenceDiagram
   Launcher-->>Agent: forward stdout/stderr/exit code
 ```
 
-The generated launcher has two paths:
+The launcher handles help separately from a tool invocation.
 
-- Help path: if args include `--help` or `-h`, it runs the tool without resolving credentials, injects only non-secret config defaults, appends a `Runtime configured defaults` section, and records a redacted invocation.
+- Help path: for a standalone `--help` or `-h`, it runs the tool without resolving credentials, injects only non-secret config defaults, appends a `Runtime configured defaults` section, and records a redacted invocation.
 - Invocation path: it reads non-secret config, resolves declared credential scopes, injects `AGENTFLOW_TOOL_<CALLABLE>_<KEY>` and `AGENTFLOW_CREDENTIAL_<SCOPE>_<FIELD>` only into the plugin subprocess, writes paired input/output debug payloads, and appends a redacted ledger entry. Missing required credentials are checked by runtime-owned preflight before the agent runs; launcher credential failures are audit evidence only and cannot create a pause.
+
+Each call gets a unique input and output log pair even when callers overlap. Before dispatch, the launcher commits a UUID to `runtime/managed-operations.sqlite`, under the run, node, repeat iteration, and granted plugin export. A single outstanding operation fences further submissions in that scope. Helper agents inherit the parent node’s scope. The journal stores the request and grant hashes, status, optional non-secret remote handle, and the terminal CLI result. It commits that result before the debug log acknowledges it, so an interrupted acknowledgement can be replayed. `af orient` shows unsettled operations and terminal results awaiting delivery. The verifier receives their status even if the latest worker made no tool call. A managed item verifier reads the actual plan and execute attempts with their granted tools and the parent repeat iteration.
+
+Plugins that own external jobs can provide a separate `operation_status` executable. A retry observes the original operation through that executable inside the granted worker sandbox. A conventional synchronous plugin returns to normal invocation after a recorded process exit. A lost process result leaves the operation unknown. See [plugin operation recovery](../product/plugins.md#recovering-an-external-operation).
 
 The agent sees tool stdout/stderr and exit code. It does not see secret values unless the plugin executable itself prints them, which plugin authors must avoid.
 

@@ -1,4 +1,5 @@
 import type { InterruptedAttempt } from "../interrupted_attempt.js";
+import { collectRepairWitnesses } from "../verification/witnesses.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -1072,6 +1073,23 @@ export async function resolveExecutionContext(
     options,
     accumulator
   );
+
+  const attempt = options.attempts.active_by_execution_id.get(options.execution_id);
+  const local = attempt && collectRepairWitnesses(options.attempts, attempt);
+  const symptom = options.recovery_envelope?.symptom_compiled_id;
+  const downstream = symptom && symptom !== options.node.compiled_id ? options.attempts.repair_witnesses.get(symptom) : undefined;
+  const downstreamCases = downstream && downstream.execution_id === options.recovery_envelope?.symptom_execution_id
+    ? downstream.witnesses : undefined;
+  if (local?.length || downstreamCases?.length) {
+    const cases = { ...(local?.length ? { current_node: local } : {}), ...(downstreamCases ? { downstream_symptom: downstreamCases } : {}) };
+    appendPointerItem(accumulator, {
+      key: "repair_witnesses",
+      source: { name: "repair_witnesses", from: "runtime_verification" },
+      description: "Original failing examples from independent verification. Repair within this node's contract and authority.",
+      ...await writeRuntimeContextFile(join(options.execution_dir, "agent", "repair-witnesses.json"), JSON.stringify(cases, null, 2)),
+      ...priorityMetadata({ bucket: "read_first", reason: "Each original case will be checked again at the node where it failed." })
+    });
+  }
 
   const authoredContextReplaced = await materializeSupervisorContextRepair(
     options,

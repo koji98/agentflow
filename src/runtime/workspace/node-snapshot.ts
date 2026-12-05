@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 
+import { fingerprintFile } from "./fingerprint.js";
 import type {
   NodeWorkspaceChangeArtifacts,
   NodeWorkspaceChangedFile,
@@ -25,9 +27,9 @@ function splitNulList(value: string): string[] {
 async function git(workspacePath: string, args: string[]): Promise<string> {
   const result = await execFileAsync("git", args, {
     cwd: workspacePath,
-    maxBuffer: gitMaxBuffer
+    maxBuffer: gitMaxBuffer, encoding: "buffer"
   });
-  return result.stdout;
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdout);
 }
 
 async function tryGit(workspacePath: string, args: string[]): Promise<{ stdout: string; stderr: string; code: number }> {
@@ -57,46 +59,42 @@ async function tryGit(workspacePath: string, args: string[]): Promise<{ stdout: 
   }
 }
 
-export async function snapshotWorkspaceForNode(workspacePath: string): Promise<NodeWorkspaceSnapshot> {
+export async function snapshotWorkspaceForNode(workspacePath: string, runRoot?: string): Promise<NodeWorkspaceSnapshot> {
+  const temp = await mkdtemp(join(tmpdir(), "agentflow-index-"));
   try {
-    const headSha = (await git(workspacePath, ["rev-parse", "HEAD"])).trim();
-    const stashAttempt = await tryGit(workspacePath, ["stash", "create"]);
-    const stashSha = stashAttempt.code === 0 ? stashAttempt.stdout.trim() : "";
-    const untrackedRaw = await git(workspacePath, [
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "-z"
+    const [head, index, untracked, status, sparse] = await Promise.all([
+      git(workspacePath, ["rev-parse", "HEAD"]),
+      git(workspacePath, ["rev-parse", "--path-format=absolute", "--git-path", "index"]),
+      git(workspacePath, ["ls-files", "--others", "--exclude-standard", "-z"]),
+      git(workspacePath, ["status", "--porcelain=v1", "--untracked-files=all"]),
+      tryGit(workspacePath, ["config", "--bool", "core.sparseCheckout"])
     ]);
-    const statusText = await git(workspacePath, [
-      "status",
-      "--porcelain=v1",
-      "--untracked-files=all"
-    ]);
-
-    return {
-      head_sha: headSha,
-      stash_sha: stashSha,
-      untracked_files: splitNulList(untrackedRaw).sort(),
-      status_text: statusText
-    };
+    if (sparse.code === 0 && sparse.stdout.trim() === "true") {
+      throw new Error("Sparse checkouts cannot supply a complete working tree for capture.");
+    }
+    // Stage only in a private index. Git retains a tree with the baseline bytes and modes, including untracked files.
+    const scratchIndex = join(temp, "staged-index");
+    await copyFile(index.trim(), scratchIndex);
+    const opts = { cwd: workspacePath, maxBuffer: gitMaxBuffer, env: { ...process.env, GIT_INDEX_FILE: scratchIndex } };
+    const indexTree = (await execFileAsync("git", ["write-tree"], opts)).stdout.trim();
+    const excluded = runRoot && resolve(runRoot).startsWith(resolve(workspacePath) + sep)
+      ? [`:(exclude,literal)${resolve(runRoot).slice(resolve(workspacePath).length + 1)}`] : [];
+    // A fresh index has neither stat-cache entries nor flags such as assume-unchanged or skip-worktree.
+    const captureOpts = { ...opts, env: { ...opts.env, GIT_INDEX_FILE: join(temp, "worktree-index") } };
+    const config = ["-c", "core.filemode=true", "-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false"];
+    await execFileAsync("git", [...config, "read-tree", indexTree], captureOpts);
+    await execFileAsync("git", [...config, "add", "-A", "--", ".", ...excluded], captureOpts);
+    const tree = await execFileAsync("git", ["write-tree"], captureOpts);
+    return { head_sha: head.trim(), tree_sha: tree.stdout.trim(), index_sha: indexTree, untracked_files: splitNulList(untracked), status_text: status };
   } catch (error) {
-    return {
-      head_sha: "",
-      stash_sha: "",
-      untracked_files: [],
-      status_text: "",
-      capture_error: readErrorMessage(error)
-    };
+    return { head_sha: "", tree_sha: "", index_sha: "", untracked_files: [], status_text: "", capture_error: readErrorMessage(error) };
+  } finally {
+    await rm(temp, { recursive: true, force: true });
   }
 }
 
-function pickRef(snapshot: NodeWorkspaceSnapshot): string {
-  return snapshot.stash_sha.length > 0 ? snapshot.stash_sha : snapshot.head_sha;
-}
-
 function isSafeWorkspacePath(workspacePath: string, path: string): boolean {
-  if (path.length === 0 || path.startsWith("/") || path.includes("\0")) {
+  if (path.length === 0 || path.startsWith("/") || path.includes("\0") || path.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".git")) {
     return false;
   }
   const absolute = resolve(workspacePath, path);
@@ -104,63 +102,19 @@ function isSafeWorkspacePath(workspacePath: string, path: string): boolean {
   return absolute === root || absolute.startsWith(`${root}${sep}`);
 }
 
-async function gitDiffNoIndex(workspacePath: string, filePath: string): Promise<string> {
-  const result = await tryGit(workspacePath, [
-    "diff",
-    "--binary",
-    "--no-index",
-    "--",
-    "/dev/null",
-    filePath
-  ]);
-  return result.stdout;
-}
-
-async function collectUntrackedDiff(
-  workspacePath: string,
-  files: readonly string[]
-): Promise<{ patch: string; included: string[] }> {
-  const chunks: string[] = [];
-  const included: string[] = [];
-
-  for (const file of files) {
-    const fileStat = await stat(join(workspacePath, file)).catch(() => undefined);
-
-    if (!fileStat?.isFile()) {
-      continue;
+async function worktreeEntry(workspacePath: string, path: string): Promise<string | undefined> {
+  if (!isSafeWorkspacePath(workspacePath, path)) return undefined;
+  let parent = workspacePath;
+  try {
+    // The final component may itself be a symlink; ancestor symlinks would redirect cleanup.
+    for (const part of path.split("/").slice(0, -1)) {
+      parent = join(parent, part);
+      if (!(await lstat(parent)).isDirectory()) return undefined;
     }
-
-    const chunk = await gitDiffNoIndex(workspacePath, file);
-    if (chunk.length > 0) {
-      chunks.push(chunk);
-      included.push(file);
-    }
+    return await fingerprintFile(join(workspacePath, path));
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : undefined;
   }
-
-  return {
-    patch: chunks.join(chunks.length > 0 ? "\n" : ""),
-    included
-  };
-}
-
-async function readChangedTrackedFiles(
-  workspacePath: string,
-  beforeRef: string,
-  afterRef: string
-): Promise<string[]> {
-  if (beforeRef.length === 0 || afterRef.length === 0) {
-    return [];
-  }
-
-  const stdout = await git(workspacePath, [
-    "diff",
-    "--name-only",
-    "--no-renames",
-    "-z",
-    beforeRef,
-    afterRef
-  ]);
-  return splitNulList(stdout);
 }
 
 export async function diffNodeSnapshots(
@@ -180,41 +134,37 @@ export async function diffNodeSnapshots(
   }
 
   try {
-    const beforeRef = pickRef(before);
-    const afterRef = pickRef(after);
-
-    let trackedDiff = "";
-    let trackedChanged: string[] = [];
-
-    if (beforeRef !== afterRef && beforeRef.length > 0 && afterRef.length > 0) {
-      trackedDiff = await git(workspacePath, ["diff", "--binary", "--no-renames", beforeRef, afterRef]);
-      trackedChanged = await readChangedTrackedFiles(workspacePath, beforeRef, afterRef);
-    } else if (beforeRef.length === 0 && afterRef.length > 0) {
-      trackedDiff = await git(workspacePath, ["diff", "--binary", "--no-renames", before.head_sha, afterRef]);
-      trackedChanged = await readChangedTrackedFiles(workspacePath, before.head_sha, afterRef);
-    } else if (beforeRef.length > 0 && afterRef.length === 0) {
-      trackedDiff = await git(workspacePath, ["diff", "--binary", "--no-renames", beforeRef, after.head_sha]);
-      trackedChanged = await readChangedTrackedFiles(workspacePath, beforeRef, after.head_sha);
-    }
-
+    const args = ["--no-renames", before.tree_sha, after.tree_sha, "--"];
+    const [diffPatch, status, indexNames] = await Promise.all([
+      before.tree_sha === after.tree_sha ? "" : git(workspacePath, ["diff", "--binary", "--no-ext-diff", ...args]),
+      before.tree_sha === after.tree_sha ? "" : git(workspacePath, ["diff", "--name-status", "-z", ...args]),
+      before.index_sha === after.index_sha ? "" : git(workspacePath, ["diff", "--name-only", "--no-renames", "-z", before.index_sha, after.index_sha, "--"])
+    ]);
     const beforeUntracked = new Set(before.untracked_files);
     const afterUntracked = new Set(after.untracked_files);
-    const newUntracked = [...afterUntracked].filter((path) => !beforeUntracked.has(path)).sort();
-    const deletedUntracked = [...beforeUntracked].filter((path) => !afterUntracked.has(path)).sort();
-
-    const untracked = await collectUntrackedDiff(workspacePath, newUntracked);
-    const diffPatch = `${trackedDiff}${trackedDiff && untracked.patch ? "\n" : ""}${untracked.patch}`;
-
-    const changed: NodeWorkspaceChangedFile[] = [
-      ...trackedChanged.sort().map((path) => ({ path, change_kind: "tracked" as const })),
-      ...untracked.included.map((path) => ({ path, change_kind: "untracked_added" as const })),
-      ...deletedUntracked.map((path) => ({ path, change_kind: "untracked_deleted" as const }))
-    ];
-
+    const entries = splitNulList(status);
+    const changes = new Map<string, NodeWorkspaceChangedFile["change_kind"]>();
+    for (let index = 0; index < entries.length; index += 2) {
+      const state = entries[index];
+      const path = entries[index + 1]!;
+      let kind: NodeWorkspaceChangedFile["change_kind"] = "tracked";
+      if (state === "A" && afterUntracked.has(path)) kind = "untracked_added";
+      else if (beforeUntracked.has(path)) kind = state === "D" ? "untracked_deleted" : "untracked_modified";
+      changes.set(path, kind);
+    }
+    for (const path of splitNulList(indexNames)) if (!changes.has(path)) changes.set(path, "tracked");
+    const changed = [...changes].map(([path, change_kind]) => ({ path, change_kind }));
+    const worktree_entries: Record<string, string> = Object.create(null);
+    for (const file of changed) {
+      const identity = await worktreeEntry(workspacePath, file.path);
+      if (identity !== undefined) worktree_entries[file.path] = identity;
+    }
+    const deletedUntracked = changed.filter(file => file.change_kind === "untracked_deleted").map(file => file.path);
     return {
       status_text_after: after.status_text,
       diff_patch: diffPatch,
       changed_files: changed,
+      worktree_entries,
       deleted_untracked: deletedUntracked
     };
   } catch (error) {
@@ -276,7 +226,7 @@ export async function persistNodeWorkspaceChanges(
 
   await Promise.all([
     writeFile(paths.baseline_path, `${JSON.stringify(before, null, 2)}\n`, "utf8"),
-    writeFile(paths.after_path, `${JSON.stringify(after, null, 2)}\n`, "utf8"),
+    writeFile(paths.after_path, `${JSON.stringify({ ...after, worktree_entries: diff.worktree_entries }, null, 2)}\n`, "utf8"),
     writeFile(paths.status_path, diff.status_text_after, "utf8"),
     writeFile(paths.diff_patch_path, diff.diff_patch, "utf8"),
     writeFile(paths.changed_files_path, `${JSON.stringify(diff.changed_files, null, 2)}\n`, "utf8")
@@ -296,6 +246,7 @@ export async function persistNodeWorkspaceChanges(
     diff_patch_path: paths.diff_patch_path,
     changed_files_path: paths.changed_files_path,
     ...(captureErrorPath ? { capture_error_path: captureErrorPath } : {}),
+    ...(!captureError ? { baseline_tree: before.tree_sha, after_tree: after.tree_sha } : {}),
     changed_file_count: diff.changed_files.length,
     status: captureError ? "degraded" : "captured"
   };
@@ -315,36 +266,44 @@ export async function restoreNodeWorkspaceChangesFromSnapshot(options: {
   resultPath?: string;
 }): Promise<NodeWorkspaceRestoreResult> {
   const paths = resolveNodeWorkspaceChangePaths(options.attemptDir);
-  const before = parseJson<NodeWorkspaceSnapshot>(
-    await readFile(paths.baseline_path, "utf8").catch(() => "{}"),
-    {
-      head_sha: "",
-      stash_sha: "",
-      untracked_files: [],
-      status_text: ""
-    }
-  );
-  const changedFiles = parseJson<NodeWorkspaceChangedFile[]>(
-    await readFile(paths.changed_files_path, "utf8").catch(() => "[]"),
-    []
-  );
-  const ref = pickRef(before);
+  const before = parseJson<NodeWorkspaceSnapshot | undefined>(await readFile(paths.baseline_path, "utf8").catch(() => ""), undefined);
+  const after = parseJson<(NodeWorkspaceSnapshot & { worktree_entries?: Record<string, string> }) | undefined>(
+    await readFile(paths.after_path, "utf8").catch(() => ""), undefined);
+  const changedFiles = parseJson<NodeWorkspaceChangedFile[]>(await readFile(paths.changed_files_path, "utf8").catch(() => ""), []);
+  const treeId = (value: unknown): value is string => typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value);
+  const valid = before && after && [before.tree_sha, before.index_sha, after.index_sha].every(treeId);
+  const ref = before?.tree_sha;
+  const indexChanges = valid ? await git(options.workspacePath, [
+    "diff", "--name-only", "--no-renames", "-z", before.index_sha, after.index_sha, "--"
+  ]).catch(() => undefined) : undefined;
+  const indexChanged = new Set(splitNulList(indexChanges ?? ""));
   const cleanedFiles: string[] = [];
   const skippedFiles: NodeWorkspaceRestoreResult["skipped_files"] = [];
   const errors: string[] = [];
 
   for (const changed of changedFiles) {
-    if (!isSafeWorkspacePath(options.workspacePath, changed.path)) {
-      skippedFiles.push({
-        path: changed.path,
-        reason: "Path is outside the workspace or is not a safe relative path."
-      });
+    const saved = after?.worktree_entries?.[changed.path];
+    const matchesWorkspace = typeof saved === "string" && await worktreeEntry(options.workspacePath, changed.path) === saved;
+    const currentIndex = matchesWorkspace && valid && indexChanges !== undefined ? await tryGit(options.workspacePath, [
+      "--literal-pathspecs", "diff", "--quiet", "--cached", after.index_sha, "--", changed.path
+    ]) : undefined;
+    if (!before || !ref || currentIndex?.code !== 0) {
+      skippedFiles.push({ path: changed.path, reason: "Current worktree or index differs from the captured after-state, or its identity is unavailable." });
       continue;
     }
 
+    // Restore the caller's staged version separately from their working bytes.
+    // Restore the worktree first, while a newly staged path is still known to Git.
+    if (indexChanged.has(changed.path)) {
+      const work = await tryGit(options.workspacePath, ["--literal-pathspecs", "restore", `--source=${ref}`, "--worktree", "--", changed.path]);
+      const index = await tryGit(options.workspacePath, ["--literal-pathspecs", "restore", `--source=${before.index_sha}`, "--staged", "--", changed.path]);
+      if (work.code || index.code) errors.push(`${changed.path}: ${work.stderr || index.stderr}`);
+      else cleanedFiles.push(changed.path);
+      continue;
+    }
     if (changed.change_kind === "untracked_added") {
       try {
-        await rm(join(options.workspacePath, changed.path), { recursive: true, force: true });
+        await rm(join(options.workspacePath, changed.path), { force: true });
         cleanedFiles.push(changed.path);
       } catch (error) {
         errors.push(`${changed.path}: ${readErrorMessage(error)}`);
@@ -352,23 +311,7 @@ export async function restoreNodeWorkspaceChangesFromSnapshot(options: {
       continue;
     }
 
-    if (changed.change_kind === "untracked_deleted") {
-      skippedFiles.push({
-        path: changed.path,
-        reason: "The baseline snapshot records untracked file names but not their contents."
-      });
-      continue;
-    }
-
-    if (ref.length === 0) {
-      skippedFiles.push({
-        path: changed.path,
-        reason: "No baseline git ref was available for restoring tracked content."
-      });
-      continue;
-    }
-
-    const result = await tryGit(options.workspacePath, ["checkout", ref, "--", changed.path]);
+    const result = await tryGit(options.workspacePath, ["--literal-pathspecs", "restore", `--source=${ref}`, "--worktree", "--", changed.path]);
     if (result.code === 0) {
       cleanedFiles.push(changed.path);
     } else {

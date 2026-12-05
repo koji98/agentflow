@@ -22,6 +22,8 @@ import { loadAuthoredGraphDocument } from "../../graph/validate.js";
 import { resumeCompiledGraph } from "../../runtime/core/engine.js";
 import { createCodexCliHarness } from "../../runtime/harness/codex_cli.js";
 import { createCursorCliHarness } from "../../runtime/harness/cursor_cli.js";
+import { readMatchingSubmission } from "../../runtime/verification/submission.js";
+import type { RuntimeEventEnvelope } from "../../runtime/events.js";
 import { createResumedRuntimeSession } from "../../runtime/resume.js";
 import type { RuntimeNodeStatus, RuntimeSession } from "../../runtime/session.js";
 import { initializeWorktreeWorkspace } from "../../runtime/workspace/worktree.js";
@@ -42,10 +44,9 @@ import { createRuntimeProgressReporter } from "../progress.js";
 import { collectReferencedRepoAliases, resolveRepoSources } from "../repo_sources.js";
 import { createRunTerminalFields, createSupervisorDisplayFields } from "../run_output.js";
 
-function summarizeResumeNode(
-  node: CompiledExecutableNode,
-  session: RuntimeSession
-): {
+async function summarizeResumeNode(
+  node: CompiledExecutableNode, session: RuntimeSession, events: RuntimeEventEnvelope[]
+): Promise<{
   compiled_id: string;
   authored_id: string;
   kind: CompiledExecutableNode["kind"];
@@ -53,28 +54,34 @@ function summarizeResumeNode(
   deps: string[];
   blocked_by: string[];
   interrupted_attempt_id?: string;
-} {
+  submitted_execution_id?: string;
+  resume_stage?: "verify_submission" | "use_verified_submission";
+}> {
   const status = session.node_statuses.get(node.compiled_id) ?? "pending";
   const blockedBy = node.deps.filter((dep) => session.node_statuses.get(dep) !== "passed");
   const interrupted = session.interrupted_attempts?.get(node.compiled_id);
 
+  const candidate = session.verification_candidates?.get(node.compiled_id);
+  const workspace = session.manifest.repo_workspaces[node.repo]?.workspace_path;
+  const match = candidate && workspace && node.kind === "agent"
+    ? await readMatchingSubmission(session, node, candidate, workspace, events) : undefined;
   return {
     compiled_id: node.compiled_id,
     authored_id: node.authored_id,
     kind: node.kind,
     status,
     deps: [...node.deps],
-    ...(interrupted ? { interrupted_attempt_id: interrupted.execution_id } : {}),
+    ...(match ? {
+      submitted_execution_id: match.submission.worker.execution_id,
+      resume_stage: match.verdict ? "use_verified_submission" : "verify_submission"
+    } : interrupted ? { interrupted_attempt_id: interrupted.execution_id } : {}),
     blocked_by: blockedBy
   };
 }
 
-function buildResumeDryRunPlan(graph: CompiledGraph, session: RuntimeSession): {
-  preserved_nodes: ReturnType<typeof summarizeResumeNode>[];
-  restarted_nodes: ReturnType<typeof summarizeResumeNode>[];
-  start_nodes: ReturnType<typeof summarizeResumeNode>[];
-} {
-  const nodeSummaries = graph.nodes.map((node) => summarizeResumeNode(node, session));
+async function buildResumeDryRunPlan(graph: CompiledGraph, session: RuntimeSession, events: RuntimeEventEnvelope[]) {
+  const nodeSummaries = await Promise.all(graph.nodes.map(node => summarizeResumeNode(node, session, events)));
+
   const preservedNodes = nodeSummaries.filter((node) => node.status === "passed");
   const restartedNodes = nodeSummaries.filter((node) => node.status !== "passed");
 
@@ -601,7 +608,7 @@ export const resumeCommand = {
     });
 
     if (dryRun) {
-      const resumePlan = buildResumeDryRunPlan(compiled_graph, session);
+      const resumePlan = await buildResumeDryRunPlan(compiled_graph, session, events);
       // Running owners are already confirmed inactive above. A real resume reconciles under its write lock.
       const reconciliationPending = runRecord.status === "running" ||
         (runRecord.status === "pending" && await isRecordedRunOwnerActive(runRecord) === false);

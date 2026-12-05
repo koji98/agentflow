@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -91,6 +91,28 @@ function createWorkspaceDocument(workspaceBackend: "inplace" | "worktree", repos
     };
 }
 describe("workspace backends", () => {
+    it("delivers the executable mode and file bytes even when Git normally hides the edit", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-hidden-edit-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const runRoot = join(root, "run");
+            const setup = await initializeWorktreeWorkspace({ repo_sources: { main: repo }, run_root: runRoot });
+            const binding = setup.repo_workspaces.main!;
+            const cwd = binding.workspace_path;
+            await execFileAsync("git", ["config", "core.filemode", "false"], { cwd });
+            await execFileAsync("git", ["update-index", "--assume-unchanged", "README.md"], { cwd });
+            await writeFile(join(cwd, "README.md"), "submitted bytes\n");
+            await chmod(join(cwd, "README.md"), 0o755);
+            expect((await execFileAsync("git", ["diff", "HEAD"], { cwd })).stdout).toBe("");
+            const capture = (await captureWorkspaceChanges(runRoot, [binding])).main!;
+            expect(capture.changed_files).toEqual(["README.md"]);
+            const patch = await readFile(capture.diff_file, "utf8");
+            expect(patch).toContain("new mode 100755");
+            expect(patch).toContain("+submitted bytes");
+        } finally { await rm(root, { recursive: true, force: true }); }
+    });
     it("records a capture error for nested Git repositories before worktree cleanup", async () => {
         const root = await mkdtemp(join(tmpdir(), "agentflow-nested-git-"));
         try {

@@ -66,7 +66,7 @@ describe("snapshotWorkspaceForNode + diffNodeSnapshots", () => {
     await writeFile(join(repo, "seed.txt"), "seed\nbaseline edit\n");
 
     const before = await snapshotWorkspaceForNode(repo);
-    expect(before.stash_sha.length).toBeGreaterThan(0);
+    expect(before.tree_sha.length).toBeGreaterThan(0);
 
     await writeFile(join(repo, "seed.txt"), "seed\nbaseline edit\nnode edit\n");
 

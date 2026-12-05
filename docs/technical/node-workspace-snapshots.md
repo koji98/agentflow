@@ -11,20 +11,9 @@ Agentflow captures a per-attempt git snapshot for every `agent` and `exec` node 
 
 ## Algorithm
 
-For every snapshot the engine runs:
+The engine copies the Git index to a temporary file, records its tree, and stages the current workspace into that private index. It records the resulting worktree tree, the original index tree, HEAD, Git status, and the non-ignored untracked path list. The caller's working files and real index stay in place. A nested run root is excluded from staging.
 
-1. `git rev-parse HEAD` — current head SHA.
-2. `git stash create` — produces a transient commit object representing the working tree and index without modifying state. Empty when the working tree is clean.
-3. `git ls-files --others --exclude-standard -z` — list of untracked-but-not-ignored files.
-4. `git status --porcelain=v1 --untracked-files=all` — human-readable status text persisted alongside the snapshot.
-
-The snapshot is the tuple `{ head_sha, stash_sha, untracked_files, status_text }`. If any git command fails, the snapshot returns with an empty SHA pair and `capture_error` set; the engine treats that as a degraded but non-fatal signal.
-
-The engine snapshots once before invoking the harness (the baseline), then snapshots again after the harness returns (the after-state). The diff is a tree delta between those two captured states and is computed as:
-
-- Tracked diff: `git diff --binary --no-renames <baselineRef> <afterRef>` where `Ref = stash_sha || head_sha`. `--no-renames` is intentional so renames surface as both a delete and an addition; the verifier sees both paths.
-- New untracked files: set difference `(after.untracked - baseline.untracked)`. For each new file the engine runs `git diff --binary --no-index -- /dev/null <path>` so the diff patch contains the new content.
-- Deleted untracked files: set difference `(baseline.untracked - after.untracked)`; reported as path-only deletes since the content is no longer present.
+The binary patch between the baseline and after-state trees includes existing untracked file edits, additions, deletions, mode changes, and symlink targets. Rename detection is disabled so changes list both paths. The changed-files list also records staged-only changes. A workspace repair compares each live file and its index entry with the recorded after-state before restoring the original staged and working versions. Changed entries, replaced directories, symlink ancestors, and missing proof are skipped with a reason.
 
 For internally isolated deep-research attempts, the same algorithm runs inside a disposable synthetic Git workspace. Runtime materializes the current source state into that workspace, commits it as the baseline, executes the research attempt there, records the after-state diff, and discards the workspace. Those diffs describe investigation-playground activity, not source workspace mutations.
 
@@ -36,7 +25,7 @@ Per-attempt artifacts live under `<attempt_dir>/workspace-changes/`:
 - `after.json` — snapshot taken after the harness returned (always written, even on failure paths).
 - `status.txt` — human-readable `git status` output captured with the after snapshot.
 - `diff.patch` — combined tracked + untracked unified diff in patch format.
-- `changed-files.json` — list of changed file paths (tracked diff names plus added and removed untracked files).
+- `changed-files.json` — list of changed file paths.
 - `capture_error.txt` — present only when capture failed; contains the error message.
 
 These artifacts are referenced from the attempt's metadata as `node_workspace_changes` so resume, delivery, apply, debugging, and the outcome verifier can find them without re-running git. The verifier receives a short summary and paths to these artifacts by default, not the full patch inline.
@@ -60,7 +49,7 @@ Deep-research investigation workspace diffs should be read as disposable explora
 
 Snapshot files are created during attempt execution and are immutable once written. On resume, the engine does not re-snapshot or recompute the diff for an attempt that already completed; it re-reads the `after.json` if needed.
 
-If a previously interrupted attempt is restarted, a fresh attempt directory is allocated and the snapshot pair is captured anew against the live workspace state.
+A restarted worker captures a new baseline. A verifier continuing a matching runtime submission reads its original captured evidence and independently rechecks the live workspace fingerprint.
 
 ## Inplace + Parallel Caveat
 
@@ -70,5 +59,5 @@ Nodes assigned to the same repo alias share its workspace during a run. A worktr
 
 - Large files (multi-megabyte) are diffed; the patch is written without loading the entire workspace into memory.
 - Binary files are recorded with `--binary` so the patch can be applied later if needed.
-- If `git stash create` itself fails (corrupt repo, no commits), the snapshot still records `head_sha`, status text, and untracked files, with `capture_error` set so downstream consumers know the diff is degraded.
+- A Git capture failure, such as a repository without a commit, records `capture_error`. The attempt can still receive fresh semantic verification.
 - Persistence failures are best-effort: if the engine cannot write the `workspace-changes/` artifacts, the in-memory snapshot is still available for that attempt and node completion is not blocked.

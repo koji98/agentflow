@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
 
+import type { OperationStatus, PendingOperation } from "../tools/operations.js";
 import { resolveExecutionHumanDebugToolDirectory } from "../../artifacts/paths.js";
 
 type Scope = { runId: string; executionId: string };
@@ -10,7 +11,7 @@ interface ToolReceipt {
   source: "codex_mcp" | "plugin_cli";
   server?: string;
   tool: string;
-  status: "completed" | "failed";
+  status: OperationStatus;
   compare: ReturnType<typeof resultFields>;
 }
 
@@ -105,6 +106,7 @@ interface ReceiptOptions extends Scope {
   pluginTools: string[];
   claims: string;
   native?: NativeToolReceipts | undefined;
+  pending?: PendingOperation[];
 }
 
 async function pluginReceipts(options: ReceiptOptions): Promise<{ calls: ToolReceipt[]; omitted: number }> {
@@ -119,7 +121,7 @@ async function pluginReceipts(options: ReceiptOptions): Promise<{ calls: ToolRec
   for (const record of records) {
     if (record.kind !== "plugin_tool" || record.run_id !== options.runId || record.execution_id !== options.executionId ||
         !isName(record.tool) || !options.pluginTools.includes(record.tool) || !Number.isInteger(record.exit_code) ||
-        !Array.isArray(record.argv) || record.argv.includes("--help") || record.argv.includes("-h")) continue;
+        !Array.isArray(record.argv) || (record.argv.length === 1 && ["--help", "-h"].includes(record.argv[0]))) continue;
     if (calls.length >= maxToolReceipts) {
       omitted++;
       continue;
@@ -130,8 +132,10 @@ async function pluginReceipts(options: ReceiptOptions): Promise<{ calls: ToolRec
         path === join(dir, basename(path)) && !records.some(other => other !== record && other.output_path === path)) {
       output = parse(await readLedgerFile(path, maxOutputBytes));
     }
+    const status = record.operation_status;
     calls.push({
-      source: "plugin_cli", tool: record.tool, status: record.exit_code === 0 ? "completed" : "failed",
+      source: "plugin_cli", tool: record.tool,
+      status: status === "running" || status === "unknown" ? status : record.exit_code === 0 ? "completed" : "failed",
       compare: resultFields(isObject(output) && output.exit_code === 0 ? parse(output.stdout) : undefined)
     });
   }
@@ -143,7 +147,7 @@ export async function buildToolReceiptEvidence(options: ReceiptOptions): Promise
     ? options.native : undefined;
   const plugins = await pluginReceipts(options);
   const receipts = [...(native?.calls ?? []), ...plugins.calls];
-  if (!receipts.length) return undefined;
+  if (!receipts.length && !options.pending?.length) return undefined;
 
   const tokens = new Set(options.claims.match(token));
   const calls = [];
@@ -155,5 +159,5 @@ export async function buildToolReceiptEvidence(options: ReceiptOptions): Promise
     calls.push(call);
   }
   const omitted_calls = plugins.omitted + (native?.omitted ?? 0) + receipts.length - calls.length;
-  return JSON.stringify({ calls, omitted_calls });
+  return JSON.stringify({ calls, omitted_calls, ...(options.pending?.length ? { unsettled_node_operations: options.pending } : {}) });
 }

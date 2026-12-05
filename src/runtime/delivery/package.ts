@@ -638,6 +638,7 @@ function buildDeliverySourcePacket(options: {
     changed_files: evidence.workspace_changes.map((change) => ({
       repo: change.repo_alias,
       workspace_path: change.workspace_path,
+      ...(change.patch_sha256 ? { patch_sha256: change.patch_sha256 } : {}),
       files: change.changed_files
     })),
     node_changed_files: evidence.node_workspace_changes.map((entry) => ({
@@ -998,17 +999,7 @@ function renderDecisionLog(evidence: DeliveryEvidence, model: DeliveryModel): st
   return lines.join("\n");
 }
 
-function buildChangeMap(workspaceChanges: WorkspaceChangeArtifacts[]): Array<{
-  repo_alias: string;
-  workspace_path: string;
-  changed_files: string[];
-  artifacts: {
-    status_file: string;
-    diff_file: string;
-    changed_files_file: string;
-    capture_error_file?: string;
-  };
-}> {
+function buildChangeMap(workspaceChanges: WorkspaceChangeArtifacts[]) {
   return workspaceChanges.map((artifact) => ({
     repo_alias: artifact.repo_alias,
     workspace_path: artifact.workspace_path,
@@ -1016,6 +1007,7 @@ function buildChangeMap(workspaceChanges: WorkspaceChangeArtifacts[]): Array<{
     artifacts: {
       status_file: artifact.status_file,
       diff_file: artifact.diff_file,
+      ...(artifact.patch_sha256 ? { patch_sha256: artifact.patch_sha256 } : {}),
       changed_files_file: artifact.changed_files_file,
       ...(artifact.capture_error_file ? { capture_error_file: artifact.capture_error_file } : {})
     }

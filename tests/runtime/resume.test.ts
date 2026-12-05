@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { RunWriteLock } from "../../src/artifacts/owner.js";
 import { dirname, join } from "node:path";
@@ -12,6 +12,7 @@ import { getHarnessCapabilities } from "../../src/graph/harness_capabilities.js"
 import { normalizeAuthoredGraphDocument } from "../../src/graph/normalize.js";
 import { resolveLaunchConfig } from "../../src/graph/profiles.js";
 import { readExecutionManifest, readRunExecutionAttempts } from "../../src/artifacts/reader.js";
+import { buildAttemptEvidenceBundleFromAttempt } from "../../src/runtime/attempt_evidence.js";
 import { peekNextAttemptIndexes } from "../../src/runtime/attempts.js";
 import { resolveExecutionArtifactsDirectory } from "../../src/artifacts/paths.js";
 import { resumeCompiledGraph, runCompiledGraph } from "../../src/runtime/core/engine.js";
@@ -186,7 +187,10 @@ function createWorkListResumeHarness(): HarnessAdapter {
 
 async function createResumeFixture(options: {
     document: AuthoredGraphDocument;
+    persistGraph?: boolean;
     setupRepo?: (repoDir: string) => Promise<void>;
+    expectedOutcome?: "failed";
+    onEvent?: Parameters<typeof runCompiledGraph>[0]["on_event"];
     interruptWorker?: HarnessAdapter["run"];
     interruptVerifier?: HarnessAdapter["run"];
     signal?: AbortSignal;
@@ -206,7 +210,7 @@ async function createResumeFixture(options: {
     await options.setupRepo?.(repoDir);
     const graph = compileGraph(options.document);
     const graphPath = join(repoDir, "graph.json");
-    if (options.interruptWorker) {
+    if (options.interruptWorker || options.persistGraph) {
         await writeFile(graphPath, JSON.stringify(withNodeIntentDefaults({
             intent: { goal: `Resume ${options.document.graph_id}.`, acceptance_criteria: ["Resume preserves only compatible completed work."] },
             ...options.document
@@ -215,8 +219,9 @@ async function createResumeFixture(options: {
     const deliveryHarness = createPassingDeliveryHarness("codex-cli");
     const result = await runCompiledGraph({
         run_root: runRoot,
-        ...(options.interruptWorker ? { graph_path: graphPath } : {}),
+        ...(options.interruptWorker || options.persistGraph ? { graph_path: graphPath } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.onEvent ? { on_event: options.onEvent } : {}),
         compiled_graph: graph,
         repo_sources: {
             main: repoDir
@@ -397,7 +402,7 @@ async function createResumeFixture(options: {
             } satisfies HarnessAdapter
         }
     });
-    expect(result.outcome).toBe(options.signal?.aborted ? "canceled" : "passed");
+    expect(result.outcome).toBe(options.expectedOutcome ?? (options.signal?.aborted ? "canceled" : "passed"));
     const manifest = await readExecutionManifest(runRoot);
     return {
         tempRoot,
@@ -421,6 +426,34 @@ async function buildResumedSession(fixture: Awaited<ReturnType<typeof createResu
     });
 }
 describe("runtime resume", () => {
+    it("delivers both workspace changes made by repeated checks after a verified worker", async () => {
+        const fixture = await createResumeFixture({
+            document: {
+                version: "1", graph_id: "delivery-repeat-chain", repos: { main: { path: "." } },
+                defaults: { launch_profile: "default", workspace_backend: "worktree" },
+                profiles: { default: { harness: "codex-cli" } },
+                graph: { type: "sequence", id: "root", steps: [
+                    { type: "agent", id: "work" },
+                    { type: "repeat", id: "loop", max_attempts: 2, until: { node: "advance" },
+                      body: { type: "sequence", id: "body", steps: [
+                          { type: "check", id: "advance", check_kind: "deterministic", command: process.execPath,
+                            args: ["-e", [
+                                "const fs = require('node:fs');",
+                                "fs.appendFileSync('iterations.txt', 'iteration\\n');",
+                                "process.exitCode = fs.readFileSync('iterations.txt', 'utf8').split('\\n').length === 3 ? 0 : 1;"
+                            ].join(" ")], pass_if: { exit_code: 0 } }
+                      ] } }
+                ] }
+            }
+        });
+        try {
+            expect(fixture.result.attempts.find(attempt => attempt.authored_id === "work")?.metadata.verified_tree).toBeTruthy();
+            expect(fixture.result.attempts.filter(attempt => attempt.authored_id === "advance")).toHaveLength(2);
+            const capture = fixture.result.state.workspace_change_artifacts.main!;
+            expect(capture.capture_error_file).toBeUndefined();
+            expect(await readFile(capture.diff_file, "utf8")).toContain("+iteration\n+iteration");
+        } finally { await rm(fixture.tempRoot, { recursive: true, force: true }); }
+    });
     it("finishes a scheduled upstream repair before retrying its downstream symptom across a passed step", async () => {
         const document = {
             version: "1", graph_id: "resume-scheduled-repair", repos: { main: { path: "." } },
@@ -834,6 +867,220 @@ describe("runtime resume", () => {
         } finally {
             await rm(fixture.tempRoot, { recursive: true, force: true });
         }
+    });
+    it.each(["workspace", "artifact", "before successor", "legitimate successor"] as const)("checks verified delivery with %s changes", async mode => {
+        let edited = "";
+        const fixture = await createResumeFixture({
+            document: {
+                version: "1", graph_id: "delivery-drift", repos: { main: { path: "." } },
+                defaults: { launch_profile: "default", workspace_backend: "worktree" }, profiles: { default: { harness: "codex-cli" } },
+                graph: { type: "sequence", id: "root", steps: [
+                    { type: "agent", id: "work", runtime: { repo: "main" } },
+                    { type: "check", id: "finish", check_kind: "deterministic", runtime: { repo: "main" }, command: process.execPath,
+                      args: ["-e", "require('node:fs').writeFileSync('consumer.txt', 'later output')"], pass_if: { exit_code: 0 } }
+                ] }
+            },
+            ...(mode === "legitimate successor" ? {} : { expectedOutcome: "failed" }),
+            async interruptWorker(invocation) {
+                edited = mode === "artifact" ? join(invocation.outputDir, "agent-response.md") : join(invocation.repoPath, "README.md");
+                await markInvocationRuntimeReady(invocation);
+                return { status: "passed", exitCode: 0, transcript: { last_message: "Verified baseline." } };
+            },
+            async onEvent(event) {
+                const trigger = mode === "before successor" ? "root__work" : "root__finish";
+                if (mode !== "legitimate successor" && event.type === "node.completed" && event.compiled_id === trigger) {
+                    await writeFile(edited, "Operator edit.\n");
+                }
+            }
+        });
+        try {
+            const capture = fixture.result.state.workspace_change_artifacts.main!;
+            if (mode === "legitimate successor") {
+                expect(capture.capture_error_file).toBeUndefined();
+                expect(await readFile(capture.diff_file, "utf8")).toContain("later output");
+                return;
+            }
+            expect(await readFile(edited, "utf8")).toBe("Operator edit.\n");
+            expect(await readFile(capture.capture_error_file!, "utf8")).toContain("Verified delivery changed");
+            expect(capture.revalidate_nodes).toEqual(["root__work"]);
+            const resumed = await buildResumedSession(fixture);
+            expect(resumed.restarted_node_count).toBe(2);
+            expect(resumed.preserved_node_count).toBe(0);
+        } finally { await rm(fixture.tempRoot, { recursive: true, force: true }); }
+    });
+    it.each([
+        ["worker.submitted", "unchanged", 0, 1],
+        ["verification.started", "unchanged", 0, 1],
+        ["verification.completed", "unchanged", 0, 0],
+        ["verification.completed", "untracked edit", 1, 1],
+        ["verification.completed", "ignored instructions", 1, 1],
+        ["verification.completed", "mode edit", 1, 1],
+        ["verification.completed", "artifact edit", 1, 1],
+        ["verification.completed", "missing journal commit", 1, 1],
+        ["verification.completed", "modified verdict", 0, 1]
+    ] as const)("resumes after %s with %s, invoking %i workers and %i verifiers", async (boundary, change, workers, verifiers) => {
+        const abort = new AbortController();
+        const fixture = await createResumeFixture({
+            document: {
+                version: "1", graph_id: "submission", repos: { main: { path: "." } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" }, profiles: { default: { harness: "codex-cli" } },
+                graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "work", runtime: { repo: "main" },
+                    artifacts: { readme: { from: "workspace", path: "README.md", description: "Submitted README." } } }] }
+            },
+            persistGraph: true, async setupRepo(repo) {
+                await writeFile(join(repo, "existing.bin"), Buffer.from([0, 1, 2]));
+                await writeFile(join(repo, ".gitignore"), "AGENTS.md\n");
+                await writeFile(join(repo, "AGENTS.md"), "Initial instructions");
+            },
+            signal: abort.signal, onEvent(event) { if (event.type === boundary) abort.abort(); }
+        });
+        try {
+            const first = fixture.result.attempts[0]!;
+            const file = join(fixture.repoDir, "existing.bin");
+            if (change === "ignored instructions") await writeFile(join(fixture.repoDir, "AGENTS.md"), "Operator changed instructions");
+            if (change === "mode edit") await chmod(file, 0o755);
+            if (change === "untracked edit") await writeFile(file, Buffer.from([0, 2, 1]));
+            if (change === "artifact edit") await writeFile(first.artifacts.agent_response!, "Operator's new response.");
+            if (change === "modified verdict") {
+                const path = join(first.execution_dir, "runtime", "verifier.json");
+                const receipt = JSON.parse(await readFile(path, "utf8"));
+                receipt.summary = "Edited after verification.";
+                await writeFile(path, JSON.stringify(receipt));
+            }
+            if (change === "missing journal commit") fixture.result.events = fixture.result.events.filter(event => event.type !== "worker.submitted");
+            if (change === "unchanged") {
+                const preview = await executeCli(["resume", "--run-root", fixture.runRoot, "--dry-run"], fixture.repoDir);
+                expect(JSON.parse(preview.stdout).resume_plan.start_nodes[0]).toMatchObject({
+                    submitted_execution_id: first.execution_id, resume_stage: verifiers ? "verify_submission" : "use_verified_submission"
+                });
+            }
+            const resumed = await buildResumedSession(fixture);
+            const delivery = createPassingDeliveryHarness("codex-cli");
+            let workerCalls = 0;
+            let verifierCalls = 0;
+            using lock = await RunWriteLock.tryAcquire(fixture.runRoot);
+            const result = await resumeCompiledGraph({
+                run_root: fixture.runRoot, compiled_graph: fixture.graph, repo_sources: { main: fixture.repoDir },
+                resumed_session: resumed.session, prior_events: fixture.result.events, previous_status: "canceled",
+                workspace: await resumeWorkspaceFromManifest(fixture.manifest, fixture.runRoot),
+                preserved_node_count: resumed.preserved_node_count, restarted_node_count: resumed.restarted_node_count,
+                harnesses: { "codex-cli": { ...delivery, async run(invocation) {
+                    if (invocation.promptKind === "delivery_curator") return delivery.run(invocation);
+                    if (invocation.promptKind === "outcome_verification") {
+                        verifierCalls++;
+                        return { status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({
+                            passed: true, summary: "Independent inspection passed.", findings: []
+                        }) } };
+                    }
+                    workerCalls++;
+                    await markInvocationRuntimeReady(invocation);
+                    return { status: "passed", exitCode: 0, transcript: { last_message: "Current evidence." } };
+                } } }
+            }, lock!);
+            expect(result.outcome).toBe("passed");
+            expect([workerCalls, verifierCalls]).toEqual([workers, verifiers]);
+            const accepted = result.attempts.at(-1)!;
+            expect(accepted.execution_id).not.toBe(first.execution_id);
+            if (!workers) {
+                expect(accepted.metadata.submitted_execution_id).toBe(first.execution_id);
+                expect(accepted.artifacts.agent_response).toBe(first.artifacts.agent_response);
+                const evidence = buildAttemptEvidenceBundleFromAttempt(accepted);
+                expect(evidence.agent_paths.response_path).toBe(join(first.execution_dir, "agent", "response.md"));
+                expect(evidence.audit_paths.verifier_json_path).toBe(join(accepted.execution_dir, "runtime", "verifier.json"));
+                const delivery = JSON.parse(await readFile(join(fixture.runRoot, "delivery/evidence/delivery-source.json"), "utf8"));
+                expect(delivery.final_declared_artifacts.map((artifact: { name: string }) => artifact.name)).toEqual(["readme"]);
+                expect(delivery.superseded_declared_artifacts).toEqual([]);
+            }
+            if (change === "untracked edit") expect(await readFile(file)).toEqual(Buffer.from([0, 2, 1]));
+        } finally { await rm(fixture.tempRoot, { recursive: true, force: true }); }
+    });
+    it.each(["unchanged", "edited"])("keeps the exact repair case when cancellation follows a passing verdict (%s)", async change => {
+        const abort = new AbortController();
+        const criterion = "Both advertised filter forms preserve literal labels.";
+        const witness = { criterion, input: "--from --help", expected: "select the literal label", observed: "usage error" };
+        const pass = (input: string) => ({ passed: true, summary: "Verified the repaired selection.", findings: [],
+            rechecks: [{ id: "W1", input, status: "satisfied", observed: "literal selected", evidence: "Ran the consumer fixture." }] });
+        const answer = (verdict: object) => ({ status: "passed" as const, exitCode: 0, transcript: { last_message: JSON.stringify(verdict) } });
+        let checks = 0;
+        const fixture = await createResumeFixture({
+            document: {
+                version: "1", graph_id: "interrupted-recheck", repos: { main: { path: "." } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" }, profiles: { default: { harness: "codex-cli" } },
+                supervision: { profile: "default", max_total_interventions: 1 },
+                graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "filter",
+                    intent: { goal: "Fix label selection.", acceptance_criteria: [criterion] } }] }
+            }, persistGraph: true, signal: abort.signal,
+            onEvent(event) {
+                if (event.type === "verification.completed" && event.attempt_index === 2) abort.abort();
+            },
+            async interruptVerifier(invocation) {
+                if (++checks === 1) return answer({ passed: false, summary: "Literal lost.", findings: [{
+                    severity: "blocker", category: "incorrect_output", evidence: "Space-separated form exits 2.",
+                    recommendation: "Repair literal argument handling.", witness
+                }] });
+                expect(invocation.rubric).toContain(JSON.stringify(witness.input));
+                return answer(pass(witness.input));
+            }
+        });
+        try {
+            const repair = fixture.result.attempts.at(-1)!;
+            expect(checks).toBe(2);
+            expect(repair.status).toBe("canceled");
+            expect(repair.metadata.outcome_verification).toMatchObject({ passed: true });
+            expect(fixture.result.state.repair_witnesses?.[repair.compiled_id]?.witnesses).toEqual([{ ...witness, id: "W1" }]);
+            if (change === "edited") await writeFile(join(fixture.repoDir, "README.md"), "Intervening content edit.\n");
+            const restored = await buildResumedSession(fixture, fixture.graph);
+            let workers = 0;
+            let rechecks = 0;
+            using lock = await RunWriteLock.tryAcquire(fixture.runRoot);
+            const delivery = createPassingDeliveryHarness("codex-cli");
+            const result = await resumeCompiledGraph({
+                run_root: fixture.runRoot, compiled_graph: fixture.graph, repo_sources: { main: fixture.repoDir },
+                resumed_session: restored.session, prior_events: fixture.result.events, previous_status: "canceled",
+                workspace: await resumeWorkspaceFromManifest(fixture.manifest, fixture.runRoot),
+                preserved_node_count: restored.preserved_node_count, restarted_node_count: restored.restarted_node_count,
+                harnesses: { "codex-cli": { ...delivery, async run(invocation) {
+                    if (invocation.promptKind === "delivery_curator") return delivery.run(invocation);
+                    if (invocation.promptKind === "outcome_verification") {
+                        expect(invocation.rubric).toContain(JSON.stringify(witness.input));
+                        return answer(pass(++rechecks === 1 ? "--from=--help" : witness.input));
+                    }
+                    workers++;
+                    const handoff = JSON.parse(await readFile(join(dirname(invocation.contextManifestPath!), "repair-witnesses.json"), "utf8"));
+                    expect(handoff.current_node).toEqual([{ ...witness, id: "W1" }]);
+                    await markInvocationRuntimeReady(invocation);
+                    return { status: "passed", exitCode: 0, transcript: { last_message: "Fresh submission." } };
+                } } }
+            }, lock!);
+            expect(result.outcome).toBe("passed");
+            expect([workers, rechecks]).toEqual(change === "unchanged" ? [0, 0] : [1, 2]);
+            expect(result.state.repair_witnesses?.[repair.compiled_id]).toBeUndefined();
+            const accepted = result.attempts.at(-1)!;
+            expect(accepted.metadata.outcome_verification).toMatchObject({ passed: true, rechecks: [{ id: "W1", input: witness.input }] });
+            if (change === "unchanged") expect(accepted.metadata.submitted_execution_id).toBe(repair.execution_id);
+        } finally { await rm(fixture.tempRoot, { recursive: true, force: true }); }
+    });
+    it("rejects a semantic pass when the submitted work changes during review", async () => {
+        const abort = new AbortController();
+        const fixture = await createResumeFixture({
+            document: {
+                version: "1", graph_id: "verification-drift", repos: { main: { path: "." } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" }, profiles: { default: { harness: "codex-cli" } },
+                graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "work", runtime: { repo: "main" } }] }
+            },
+            signal: abort.signal, onEvent(event) { if (event.type === "verification.completed") abort.abort(); },
+            async interruptVerifier(invocation) {
+                await writeFile(join(invocation.repoPath, "README.md"), "A concurrent operator edit.");
+                return { status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({
+                    passed: true, summary: "Passed the original submission.", findings: []
+                }) } };
+            }
+        });
+        try {
+            const verdict = fixture.result.attempts[0]!.metadata.outcome_verification;
+            expect(verdict).toMatchObject({ passed: false, blockers: [{ category: "submission_changed" }] });
+            expect(await readFile(join(fixture.repoDir, "README.md"), "utf8")).toBe("A concurrent operator edit.");
+        } finally { await rm(fixture.tempRoot, { recursive: true, force: true }); }
     });
     it("identifies a prior submitted response only for the worker that reached outcome verification", async () => {
         const abort = new AbortController();

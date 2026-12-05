@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { access, lstat, readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 
+import { createDigest } from "../../runtime/context/digests.js";
 import { readExecutionManifest, readRunState } from "../../artifacts/reader.js";
 import {
   createResumeCliInvocation,
@@ -31,9 +32,10 @@ async function git(cwd: string, args: string[]): Promise<string> {
   return result.stdout;
 }
 
-async function isGitWorktree(cwd: string): Promise<boolean> {
+async function isGitWorktreeRoot(cwd: string): Promise<boolean> {
   try {
-    return (await git(cwd, ["rev-parse", "--is-inside-work-tree"])).trim() === "true";
+    const [inside, prefix] = (await git(cwd, ["rev-parse", "--is-inside-work-tree", "--show-prefix"])).split(/\r?\n/u);
+    return inside === "true" && prefix === "";
   } catch {
     return false;
   }
@@ -161,13 +163,13 @@ export const applyCommand = {
       };
     }
 
-    if (!await isGitWorktree(target_path)) {
+    if (!await isGitWorktreeRoot(target_path)) {
       return {
         exitCode: 1,
         output: {
           command: "apply",
           status: "failed",
-          message: `Target path is not a git worktree: ${target_path}`,
+          message: `Target path must be the root of a Git worktree: ${target_path}`,
           run_root,
           repo_alias,
           target_path
@@ -177,25 +179,22 @@ export const applyCommand = {
 
     const { diff_file, changed_files } = changeArtifact;
 
+    let diff: Buffer;
     try {
-      await access(diff_file);
-    } catch {
+      diff = await readFile(diff_file);
+      if (createDigest(diff) !== changeArtifact.patch_sha256) {
+        throw new Error("The patch digest does not match the runtime's captured delivery.");
+      }
+    } catch (error) {
       return {
         exitCode: 1,
         output: {
-          command: "apply",
-          status: "failed",
-          message: `Captured patch file is missing: ${diff_file}`,
-          run_root,
-          repo_alias,
-          target_path,
-          diff_file
+          command: "apply", status: "failed", message: readErrorMessage(error),
+          run_root, repo_alias, target_path, diff_file
         }
       };
     }
-
-    const diff = await readFile(diff_file, "utf8");
-    if (diff.trim().length === 0) {
+    if (diff.length === 0) {
       return {
         exitCode: 0,
         output: {
@@ -252,8 +251,12 @@ export const applyCommand = {
     }
 
     try {
-      await git(target_path, ["apply", "--check", "--binary", diff_file]);
-      await git(target_path, ["apply", "--binary", diff_file]);
+      const apply = execFileAsync("git", ["apply", "--binary", "--whitespace=nowarn", "-"], {
+        cwd: target_path, maxBuffer: gitMaxBuffer
+      });
+      // Git's exit status reports validation errors even when it closes stdin early.
+      apply.child.stdin!.on("error", () => {}).end(diff);
+      await apply;
     } catch (error) {
       return {
         exitCode: 1,

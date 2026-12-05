@@ -296,3 +296,7 @@ agentflow plugin resolve --graph agentflow.graph.json
 agentflow validate --graph agentflow.graph.json
 agentflow validate --graph agentflow.graph.json --show-compiled
 ```
+
+## Recovering an external job
+
+Use `"operation_status": "tools/read-job-status"` beside the submit tool’s `executable` in the plugin manifest. The status executable takes no arguments. Both programs receive the same `AGENTFLOW_TOOL_OPERATION_ID` and credentials. Associate this UUID with the job when the external service accepts it so an interrupted submit can be looked up. Return JSON such as `{"operation_id":"<runtime UUID>","handle":"job-42","status":"running"}` with exit 0. Confirmed terminal states are `completed` and `failed`. Return `unknown` for inconclusive evidence. After a non-secret handle is bound, the observer receives `AGENTFLOW_TOOL_OPERATION_HANDLE` and must echo that handle. Keep the observer read-only. Test recovery after killing the submitter immediately after acceptance.

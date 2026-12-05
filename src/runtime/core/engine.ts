@@ -96,7 +96,9 @@ import {
   snapshotWorkspaceForNode
 } from "../workspace/node-snapshot.js";
 import { initializeWorktreeWorkspace } from "../workspace/worktree.js";
-import { runOutcomeVerification } from "../verification/verifier.js";
+import { collectRepairWitnesses, recordVerificationWitnesses } from "../verification/witnesses.js";
+import { bindWorkerSubmission, captureWorkerInputs, readMatchingSubmission, submissionMatches, writeSubmission, settledVerdictDigest, type WorkerSubmission } from "../verification/submission.js";
+import { persistVerificationResult, runOutcomeVerification } from "../verification/verifier.js";
 import type { OutcomeVerificationResult } from "../verification/types.js";
 import {
   isRuntimeFailureCode,
@@ -2949,6 +2951,7 @@ async function defaultAgentExecutor(
         run_id: context.run_id,
         graph_id: context.graph_id,
         execution_id: context.attempt.execution_id,
+        iteration_index: context.attempt.iteration_index,
         repo_alias: context.node.repo,
         ...(context.node.effective_policy.harness ? { harness: context.node.effective_policy.harness } : {}),
         ...(context.node.effective_policy.model ? { model: context.node.effective_policy.model } : {}),
@@ -3730,333 +3733,364 @@ async function executeNode(
 
     await ensureNodeReadiness(node, options, readinessCache);
 
-    if (usesEphemeralInvestigationWorkspace(node)) {
-      ephemeralWorkspaceLease = await createEphemeralInvestigationWorkspace({
-        source_path: workspace.workspace_path,
-        execution_dir: attempt.execution_dir,
-        repo_alias: node.repo,
-        context: node.context
-      });
-      executionWorkspacePath = ephemeralWorkspaceLease.workspace_path;
-      ephemeralWorkspaceMetadata = {
-        kind: "ephemeral_investigation_workspace",
-        source_path: ephemeralWorkspaceLease.source_path,
-        workspace_path: ephemeralWorkspaceLease.workspace_path,
-        manifest_path: ephemeralWorkspaceLease.manifest_path,
-        included_file_count: ephemeralWorkspaceLease.included_file_count,
-        explicit_context_file_count: ephemeralWorkspaceLease.explicit_context_file_count,
-        status: "active"
-      };
-      attempt.metadata = {
-        ...attempt.metadata,
-        ephemeral_investigation_workspace: ephemeralWorkspaceMetadata
-      };
-    }
-
-    executionRepoWorkspaces = Object.fromEntries(
-      Object.entries(session.manifest.repo_workspaces).map(([repoAlias, binding]) => [
-        repoAlias,
-        repoAlias === node.repo ? executionWorkspacePath : binding.workspace_path
-      ])
-    );
-
-    if (captureSnapshots) {
-      baselineSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath);
-      try {
-        await persistNodeBaselineSnapshot(attempt.execution_dir, baselineSnapshot);
-      } catch {
-        // Persistence is best-effort; the in-memory snapshot remains authoritative.
-      }
-    }
-
-    const activeRecoveryEnvelope = session.supervisor.active_recovery_envelopes[node.compiled_id];
-    if (activeRecoveryEnvelope) {
-      const priorAttempt = listAttemptsForCompiledNode(session.attempts, activeRecoveryEnvelope.compiled_id)
-        .find((candidate) => candidate.execution_id === activeRecoveryEnvelope.prior_execution_id);
-      const attemptMemory = await buildAttemptMemory({
-        runRoot: options.run_root,
-        node,
-        ...(priorAttempt ? { priorAttempt } : {}),
-        recoveryEnvelope: activeRecoveryEnvelope
-      });
-      const attemptMemoryPaths = await writeAttemptMemory({
-        executionDir: attempt.execution_dir,
-        memory: attemptMemory
-      });
-      attemptMemoryMetadata = {
-        attempt_memory_path: attemptMemoryPaths.runtime_path,
-        attempt_memory_markdown_path: attemptMemoryPaths.markdown_path
-      };
-      attempt.metadata = {
-        ...attempt.metadata,
-        ...attemptMemoryMetadata
-      };
-    }
-    const guidance = session.supervisor.operator_guidance?.compiled_id === node.compiled_id ? session.supervisor.operator_guidance : undefined;
-    const interruptedAttempt = session.interrupted_attempts?.get(node.compiled_id);
-    context = await resolveExecutionContext({
-      compiled_graph: session.graph,
-      node,
-      execution_id: attempt.execution_id,
-      execution_dir: attempt.execution_dir,
-      workspace_path: executionWorkspacePath,
-      repo_workspaces: executionRepoWorkspaces,
-      attempts: session.attempts,
-      ...(guidance ? { operator_guidance: guidance } : {}),
-      ...(interruptedAttempt ? { interrupted_attempt: interruptedAttempt } : {}),
-      ...(activeRecoveryEnvelope ? { recovery_envelope: activeRecoveryEnvelope } : {})
-    });
-
-    session.interrupted_attempts?.delete(node.compiled_id);
-    if (guidance) delete session.supervisor.operator_guidance;
-
-    await copyManagedArtifactForwards({
-      node,
-      session,
-      attempt,
-      workspacePath: executionWorkspacePath
-    });
-
-    const emitManagedProgress = async (payload: {
-      phase?: string;
-      status: string;
-      summary?: string;
-      item_id?: string;
-      criterion_id?: string;
-      attempt?: number;
-      max_attempts?: number;
-    }): Promise<void> => {
-      const managedRuntime = node.managed_runtime;
-      const parsed = parseManagedAuthoredId(node.authored_id, node.lowered_from);
-      await emitEvent(
-        session,
-        writer,
-        runOwner,
-        events,
-        options.on_event,
-        "managed.progress",
-        {
-          managed_kind: managedRuntime?.kind ?? parsed?.managed_kind ?? node.lowered_from ?? "pattern_work_list",
-          managed_authored_id: managedRuntime?.root_id ?? parsed?.managed_authored_id ?? node.authored_id,
-          phase: payload.phase ?? managedRuntime?.phase ?? parsed?.phase ?? "progress",
-          status: payload.status,
-          ...(payload.summary ? { summary: payload.summary } : {}),
-          ...(payload.item_id ? { item_id: payload.item_id } : {}),
-          ...(payload.criterion_id ? { criterion_id: payload.criterion_id } : {}),
-          ...(payload.attempt !== undefined ? { attempt: payload.attempt } : {}),
-          ...(payload.max_attempts !== undefined ? { max_attempts: payload.max_attempts } : {})
-        },
-        {
-          compiled_id: node.compiled_id,
-          execution_id: attempt.execution_id,
-          repeat_scope_id: attempt.repeat_scope_id,
-          iteration_index: attempt.iteration_index,
-          attempt_index: attempt.attempt_index
-        }
-      );
-    };
-
-    const executionContext = {
-      run_root: options.run_root,
-      run_id: session.run_id,
-      graph_id: session.graph.graph_id,
-      graph_intent: session.graph.intent,
-      credential_specs: session.graph.credential_specs ?? {},
-      attempt,
-      workspace_path: executionWorkspacePath,
-      execution_dir: attempt.execution_dir,
-      context_packet_path: context.packet_path,
-      context_manifest_path: context.manifest_path,
-      ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
-      ...attemptMemoryMetadata,
-      environment: runtimeEnvironment,
-      ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
-      signal
-    };
-    const output = { on_stdout_chunk: logSink.on_stdout_chunk, on_stderr_chunk: logSink.on_stderr_chunk };
-    const materials = context.packet.materials;
+    const candidate = session.verification_candidates?.get(node.compiled_id);
+    session.verification_candidates?.delete(node.compiled_id);
     const usedCustomAgentExecutor = node.kind === "agent" && Boolean(options.executors?.agent);
+    const resumed = candidate && candidate.repeat_scope_id === attempt.repeat_scope_id && candidate.iteration_index === attempt.iteration_index &&
+        node.kind === "agent" && !usedCustomAgentExecutor
+      ? await readMatchingSubmission(session, node, candidate, executionWorkspacePath, events) : undefined;
+    let submission: WorkerSubmission | undefined = resumed?.submission;
     let result: RuntimeNodeExecutionResult;
-    if (node.kind === "exec") {
-      const input = { ...executionContext, ...output, node, context_materials: materials };
-      result = options.executors?.exec
-        ? await options.executors.exec({ ...input, emit_managed_progress: emitManagedProgress })
-        : await defaultExecExecutor(input);
-    } else if (node.kind === "check") {
-      await emitEvent(
-        session,
-        writer,
-        runOwner,
-        events,
-        options.on_event,
-        "verification.started",
-        {
-          verifier_kind: "check",
-          check_kind: node.check_kind
-        },
-        {
-          compiled_id: node.compiled_id,
-          execution_id: attempt.execution_id,
-          repeat_scope_id: attempt.repeat_scope_id,
-          iteration_index: attempt.iteration_index,
-          attempt_index: attempt.attempt_index
+    let artifacts: Record<string, string>;
+    let completionPacket: CompletionPacket;
+    if (resumed) {
+      const worker = resumed.submission.worker;
+      context = {
+        ...worker.context,
+        packet: JSON.parse(await readFile(worker.context.packet_path, "utf8")),
+        provenance: JSON.parse(await readFile(worker.context.provenance_path, "utf8"))
+      };
+      attempt.prompt_path = resolveExecutionAgentPromptPath(worker.execution_dir);
+      result = {
+        status: "passed", outcome: "passed", result: worker.worker_result, stdout: undefined, stderr: undefined,
+        metadata: {
+          ...worker.worker_metadata,
+          submitted_execution_id: worker.execution_id, submitted_execution_dir: worker.execution_dir
         }
-      );
-      const input = { ...executionContext, ...output, node, context_materials: materials };
-      result = options.executors?.check
-        ? await options.executors.check(input)
-        : await defaultCheckExecutor({ ...input, emit_managed_progress: emitManagedProgress }, options.harnesses ?? {});
-    } else if (node.kind === "checkpoint") {
-      if (!options.executors?.checkpoint) {
-        throw new Error(`Checkpoint "${node.compiled_id}" requires a checkpoint executor.`);
-      }
-      result = await options.executors.checkpoint({ ...executionContext, ...output, node });
+      };
+      workspaceChangeArtifacts = worker.changes;
+      artifacts = worker.artifacts;
+      completionPacket = resumed.packet;
+      await writeSubmission(attempt.execution_dir, resumed.submission);
+      session.interrupted_attempts?.delete(node.compiled_id);
     } else {
-      const input = { ...executionContext, node, context_materials: materials, emit_managed_progress: emitManagedProgress };
-      result = options.executors?.agent
-        ? await options.executors.agent(input)
-        : await defaultAgentExecutor({ ...input, ...output }, options.harnesses ?? {});
-    }
-
-    if (node.kind === "check") {
-      await emitEvent(
-        session,
-        writer,
-        runOwner,
-        events,
-        options.on_event,
-        "verification.completed",
-        {
-          verifier_kind: "check",
-          check_kind: node.check_kind,
-          passed: result.status === "passed" && result.outcome !== "failed",
-          summary: result.check?.summary
-            ?? (typeof result.result === "object" && result.result && "summary" in result.result && typeof result.result.summary === "string"
-              ? result.result.summary
-              : undefined)
-        },
-        {
-          compiled_id: node.compiled_id,
-          execution_id: attempt.execution_id,
-          repeat_scope_id: attempt.repeat_scope_id,
-          iteration_index: attempt.iteration_index,
-          attempt_index: attempt.attempt_index
-        }
-      );
-    }
-
-    await logSink.flush();
-    result = withSilentAgentHarnessFailureDiagnostic(node, result);
-
-    if (captureSnapshots && baselineSnapshot) {
-      const afterSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath);
-      const diff = await diffNodeSnapshots(
-        executionWorkspacePath,
-        baselineSnapshot,
-        afterSnapshot
-      );
-      try {
-        workspaceChangeArtifacts = await persistNodeWorkspaceChanges(
-          attempt.execution_dir,
-          baselineSnapshot,
-          afterSnapshot,
-          diff
-        );
-      } catch {
-        // Persistence is best-effort; failures here must not block node completion.
+      if (usesEphemeralInvestigationWorkspace(node)) {
+        ephemeralWorkspaceLease = await createEphemeralInvestigationWorkspace({
+          source_path: workspace.workspace_path,
+          execution_dir: attempt.execution_dir,
+          repo_alias: node.repo,
+          context: node.context
+        });
+        executionWorkspacePath = ephemeralWorkspaceLease.workspace_path;
+        ephemeralWorkspaceMetadata = {
+          kind: "ephemeral_investigation_workspace",
+          source_path: ephemeralWorkspaceLease.source_path,
+          workspace_path: ephemeralWorkspaceLease.workspace_path,
+          manifest_path: ephemeralWorkspaceLease.manifest_path,
+          included_file_count: ephemeralWorkspaceLease.included_file_count,
+          explicit_context_file_count: ephemeralWorkspaceLease.explicit_context_file_count,
+          status: "active"
+        };
+        attempt.metadata = {
+          ...attempt.metadata,
+          ephemeral_investigation_workspace: ephemeralWorkspaceMetadata
+        };
       }
-    }
 
-    await writer.writeExecutionCompletion(attempt, {
-      result: result.result,
-      ...(result.stdout !== undefined ? { stdout: result.stdout } : {}),
-      ...(result.stderr !== undefined ? { stderr: result.stderr } : {})
-    });
+      executionRepoWorkspaces = Object.fromEntries(
+        Object.entries(session.manifest.repo_workspaces).map(([repoAlias, binding]) => [
+          repoAlias,
+          repoAlias === node.repo ? executionWorkspacePath : binding.workspace_path
+        ])
+      );
 
-    await ensureCheckpointPassFeedbackArtifact(node, attempt, result);
+      if (captureSnapshots) {
+        baselineSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath, options.run_root);
+        try {
+          await persistNodeBaselineSnapshot(attempt.execution_dir, baselineSnapshot);
+        } catch {
+          // Persistence is best-effort; the in-memory snapshot remains authoritative.
+        }
+      }
 
-    automaticArtifacts = await writeAutomaticArtifacts(node, attempt, result);
-    await copyManagedArtifactForwards({
-      node,
-      session,
-      attempt,
-      workspacePath: executionWorkspacePath
-    });
-    const materialized =
-      result.status !== "passed"
-        ? {
-            artifacts: await materializePresentDeclaredArtifacts({
+      const activeRecoveryEnvelope = session.supervisor.active_recovery_envelopes[node.compiled_id];
+      if (activeRecoveryEnvelope) {
+        const priorAttempt = listAttemptsForCompiledNode(session.attempts, activeRecoveryEnvelope.compiled_id)
+          .find((candidate) => candidate.execution_id === activeRecoveryEnvelope.prior_execution_id);
+        const attemptMemory = await buildAttemptMemory({
+          runRoot: options.run_root,
+          node,
+          ...(priorAttempt ? { priorAttempt } : {}),
+          recoveryEnvelope: activeRecoveryEnvelope
+        });
+        const attemptMemoryPaths = await writeAttemptMemory({
+          executionDir: attempt.execution_dir,
+          memory: attemptMemory
+        });
+        attemptMemoryMetadata = {
+          attempt_memory_path: attemptMemoryPaths.runtime_path,
+          attempt_memory_markdown_path: attemptMemoryPaths.markdown_path
+        };
+        attempt.metadata = {
+          ...attempt.metadata,
+          ...attemptMemoryMetadata
+        };
+      }
+      const guidance = session.supervisor.operator_guidance?.compiled_id === node.compiled_id ? session.supervisor.operator_guidance : undefined;
+      const interruptedAttempt = session.interrupted_attempts?.get(node.compiled_id);
+      context = await resolveExecutionContext({
+        compiled_graph: session.graph,
+        node,
+        execution_id: attempt.execution_id,
+        execution_dir: attempt.execution_dir,
+        workspace_path: executionWorkspacePath,
+        repo_workspaces: executionRepoWorkspaces,
+        attempts: session.attempts,
+        ...(guidance ? { operator_guidance: guidance } : {}),
+        ...(interruptedAttempt ? { interrupted_attempt: interruptedAttempt } : {}),
+        ...(activeRecoveryEnvelope ? { recovery_envelope: activeRecoveryEnvelope } : {})
+      });
+
+      session.interrupted_attempts?.delete(node.compiled_id);
+      if (guidance) delete session.supervisor.operator_guidance;
+
+      await copyManagedArtifactForwards({
+        node,
+        session,
+        attempt,
+        workspacePath: executionWorkspacePath
+      });
+
+      const emitManagedProgress = async (payload: {
+        phase?: string;
+        status: string;
+        summary?: string;
+        item_id?: string;
+        criterion_id?: string;
+        attempt?: number;
+        max_attempts?: number;
+      }): Promise<void> => {
+        const managedRuntime = node.managed_runtime;
+        const parsed = parseManagedAuthoredId(node.authored_id, node.lowered_from);
+        await emitEvent(
+          session,
+          writer,
+          runOwner,
+          events,
+          options.on_event,
+          "managed.progress",
+          {
+            managed_kind: managedRuntime?.kind ?? parsed?.managed_kind ?? node.lowered_from ?? "pattern_work_list",
+            managed_authored_id: managedRuntime?.root_id ?? parsed?.managed_authored_id ?? node.authored_id,
+            phase: payload.phase ?? managedRuntime?.phase ?? parsed?.phase ?? "progress",
+            status: payload.status,
+            ...(payload.summary ? { summary: payload.summary } : {}),
+            ...(payload.item_id ? { item_id: payload.item_id } : {}),
+            ...(payload.criterion_id ? { criterion_id: payload.criterion_id } : {}),
+            ...(payload.attempt !== undefined ? { attempt: payload.attempt } : {}),
+            ...(payload.max_attempts !== undefined ? { max_attempts: payload.max_attempts } : {})
+          },
+          {
+            compiled_id: node.compiled_id,
+            execution_id: attempt.execution_id,
+            repeat_scope_id: attempt.repeat_scope_id,
+            iteration_index: attempt.iteration_index,
+            attempt_index: attempt.attempt_index
+          }
+        );
+      };
+
+      const executionContext = {
+        run_root: options.run_root,
+        run_id: session.run_id,
+        graph_id: session.graph.graph_id,
+        graph_intent: session.graph.intent,
+        credential_specs: session.graph.credential_specs ?? {},
+        attempt,
+        workspace_path: executionWorkspacePath,
+        execution_dir: attempt.execution_dir,
+        context_packet_path: context.packet_path,
+        context_manifest_path: context.manifest_path,
+        ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
+        ...attemptMemoryMetadata,
+        environment: runtimeEnvironment,
+        ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
+        signal
+      };
+      const output = { on_stdout_chunk: logSink.on_stdout_chunk, on_stderr_chunk: logSink.on_stderr_chunk };
+      const materials = context.packet.materials;
+      if (node.kind === "exec") {
+        const input = { ...executionContext, ...output, node, context_materials: materials };
+        result = options.executors?.exec
+          ? await options.executors.exec({ ...input, emit_managed_progress: emitManagedProgress })
+          : await defaultExecExecutor(input);
+      } else if (node.kind === "check") {
+        await emitEvent(
+          session,
+          writer,
+          runOwner,
+          events,
+          options.on_event,
+          "verification.started",
+          {
+            verifier_kind: "check",
+            check_kind: node.check_kind
+          },
+          {
+            compiled_id: node.compiled_id,
+            execution_id: attempt.execution_id,
+            repeat_scope_id: attempt.repeat_scope_id,
+            iteration_index: attempt.iteration_index,
+            attempt_index: attempt.attempt_index
+          }
+        );
+        const input = { ...executionContext, ...output, node, context_materials: materials };
+        result = options.executors?.check
+          ? await options.executors.check(input)
+          : await defaultCheckExecutor({ ...input, emit_managed_progress: emitManagedProgress }, options.harnesses ?? {});
+      } else if (node.kind === "checkpoint") {
+        if (!options.executors?.checkpoint) {
+          throw new Error(`Checkpoint "${node.compiled_id}" requires a checkpoint executor.`);
+        }
+        result = await options.executors.checkpoint({ ...executionContext, ...output, node });
+      } else {
+        const input = { ...executionContext, node, context_materials: materials, emit_managed_progress: emitManagedProgress };
+        result = options.executors?.agent
+          ? await options.executors.agent(input)
+          : await defaultAgentExecutor({ ...input, ...output }, options.harnesses ?? {});
+      }
+
+      if (node.kind === "check") {
+        await emitEvent(
+          session,
+          writer,
+          runOwner,
+          events,
+          options.on_event,
+          "verification.completed",
+          {
+            verifier_kind: "check",
+            check_kind: node.check_kind,
+            passed: result.status === "passed" && result.outcome !== "failed",
+            summary: result.check?.summary
+              ?? (typeof result.result === "object" && result.result && "summary" in result.result && typeof result.result.summary === "string"
+                ? result.result.summary
+                : undefined)
+          },
+          {
+            compiled_id: node.compiled_id,
+            execution_id: attempt.execution_id,
+            repeat_scope_id: attempt.repeat_scope_id,
+            iteration_index: attempt.iteration_index,
+            attempt_index: attempt.attempt_index
+          }
+        );
+      }
+
+      await logSink.flush();
+      result = withSilentAgentHarnessFailureDiagnostic(node, result);
+
+      if (captureSnapshots && baselineSnapshot) {
+        const afterSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath, options.run_root);
+        const diff = await diffNodeSnapshots(
+          executionWorkspacePath,
+          baselineSnapshot,
+          afterSnapshot
+        );
+        try {
+          workspaceChangeArtifacts = await persistNodeWorkspaceChanges(
+            attempt.execution_dir,
+            baselineSnapshot,
+            afterSnapshot,
+            diff
+          );
+        } catch {
+          // Persistence is best-effort; failures here must not block node completion.
+        }
+      }
+
+      await writer.writeExecutionCompletion(attempt, {
+        result: result.result,
+        ...(result.stdout !== undefined ? { stdout: result.stdout } : {}),
+        ...(result.stderr !== undefined ? { stderr: result.stderr } : {})
+      });
+
+      await ensureCheckpointPassFeedbackArtifact(node, attempt, result);
+
+      automaticArtifacts = await writeAutomaticArtifacts(node, attempt, result);
+      await copyManagedArtifactForwards({
+        node,
+        session,
+        attempt,
+        workspacePath: executionWorkspacePath
+      });
+      const materialized =
+        result.status !== "passed"
+          ? {
+              artifacts: await materializePresentDeclaredArtifacts({
+                node,
+                attempt,
+                workspacePath: executionWorkspacePath,
+                automaticArtifacts
+              })
+            }
+          : await materializeDeclaredArtifactsWithRepair({
               node,
               attempt,
+              session,
+              writer,
+              runOwner,
+              events,
+              onEvent: options.on_event,
               workspacePath: executionWorkspacePath,
-              automaticArtifacts
-            })
+              automaticArtifacts,
+              contextPacketPath: context.packet_path,
+              contextManifestPath: context.manifest_path,
+              signal,
+              harnesses: options.harnesses ?? {}
+            });
+      artifacts = materialized.artifacts;
+      await copyManagedArtifactForwards({
+        node,
+        session,
+        attempt,
+        workspacePath: executionWorkspacePath
+      });
+      artifactRepairMetadata = materialized.repair_metadata;
+
+      if (materialized.canceled) {
+        result = {
+          ...result,
+          status: "canceled"
+        };
+        delete result.outcome;
+      }
+
+      completionPacket = await buildAndPersistAttemptCompletionPacket({
+        runRoot: options.run_root,
+        session,
+        node,
+        attempt,
+        workspacePath: executionWorkspacePath,
+        artifacts,
+        stdoutLogPath: executionPaths.stdout_log_path,
+        stderrLogPath: executionPaths.stderr_log_path,
+        resultPath: executionPaths.result_path,
+        ...(activeRecoveryEnvelope ? { supervisorRecoveryEnvelope: activeRecoveryEnvelope } : {})
+      });
+
+      if (
+        node.kind === "agent"
+        && result.status === "passed"
+        && result.outcome === "passed"
+        && completionPacket.completion_status !== "ready_for_verification"
+      ) {
+        const previousResult = isRecord(result.result) ? result.result : {};
+        result = {
+          ...result,
+          status: "failed",
+          outcome: "failed",
+          result: {
+            ...previousResult,
+            completion: {
+              completion_status: completionPacket.completion_status,
+              blocking_reasons: completionPacket.blocking_reasons,
+              packet_path: completionPacket.packet_path
+            }
           }
-        : await materializeDeclaredArtifactsWithRepair({
-            node,
-            attempt,
-            session,
-            writer,
-            runOwner,
-            events,
-            onEvent: options.on_event,
-            workspacePath: executionWorkspacePath,
-            automaticArtifacts,
-            contextPacketPath: context.packet_path,
-            contextManifestPath: context.manifest_path,
-            signal,
-            harnesses: options.harnesses ?? {}
-          });
-    const artifacts = materialized.artifacts;
-    await copyManagedArtifactForwards({
-      node,
-      session,
-      attempt,
-      workspacePath: executionWorkspacePath
-    });
-    artifactRepairMetadata = materialized.repair_metadata;
+        };
+      }
 
-    if (materialized.canceled) {
-      result = {
-        ...result,
-        status: "canceled"
-      };
-      delete result.outcome;
-    }
-
-    const completionPacket = await buildAndPersistAttemptCompletionPacket({
-      runRoot: options.run_root,
-      session,
-      node,
-      attempt,
-      workspacePath: executionWorkspacePath,
-      artifacts,
-      stdoutLogPath: executionPaths.stdout_log_path,
-      stderrLogPath: executionPaths.stderr_log_path,
-      resultPath: executionPaths.result_path,
-      ...(activeRecoveryEnvelope ? { supervisorRecoveryEnvelope: activeRecoveryEnvelope } : {})
-    });
-
-    if (
-      node.kind === "agent"
-      && result.status === "passed"
-      && result.outcome === "passed"
-      && completionPacket.completion_status !== "ready_for_verification"
-    ) {
-      const previousResult = isRecord(result.result) ? result.result : {};
-      result = {
-        ...result,
-        status: "failed",
-        outcome: "failed",
-        result: {
-          ...previousResult,
-          completion: {
-            completion_status: completionPacket.completion_status,
-            blocking_reasons: completionPacket.blocking_reasons,
-            packet_path: completionPacket.packet_path
-          }
-        }
-      };
     }
 
     let outcomeVerification: OutcomeVerificationResult | undefined;
@@ -4064,7 +4098,6 @@ async function executeNode(
       node.kind === "agent"
       && result.status === "passed"
       && result.outcome === "passed"
-      && !materialized.canceled
       && !usedCustomAgentExecutor
     ) {
       const verifierEventContext = {
@@ -4074,24 +4107,24 @@ async function executeNode(
         iteration_index: attempt.iteration_index,
         attempt_index: attempt.attempt_index
       };
-      await emitEvent(
-        session,
-        writer,
-        runOwner,
-        events,
-        options.on_event,
-        "verification.started",
-        {
-          verifier_kind: "outcome"
-        },
-        verifierEventContext
-      );
+      const verificationStarted = async () => {
+        if (submission) await emitEvent(session, writer, runOwner, events, options.on_event, "worker.submitted", {
+          submission_sha256: submission.sha256, submitted_execution_id: submission.worker.execution_id
+        }, verifierEventContext);
+        await emitEvent(session, writer, runOwner, events, options.on_event, "verification.started",
+          { verifier_kind: "outcome" }, verifierEventContext);
+      };
+      let verdictSha: string | undefined;
       const supervisorHarness = resolveSupervisorHarness(session, node, options.harnesses);
       const harnessName = supervisorHarness.harnessName;
       const verifierHarness = supervisorHarness.harness;
       let verificationError: string | undefined;
 
-      if (!verifierHarness) {
+      if (resumed?.verdict) {
+        outcomeVerification = resumed.verdict;
+        await verificationStarted();
+      } else if (!verifierHarness) {
+        await verificationStarted();
         const message = `Outcome verification requires harness "${harnessName ?? "unknown"}" but it is not available.`;
         outcomeVerification = {
           passed: false,
@@ -4127,7 +4160,29 @@ async function executeNode(
         };
       } else {
         const contextManifestText = await readContextManifestContent(context.manifest_path);
+        const worker = workspaceChangeArtifacts?.status === "captured" && !submission ? {
+          run_id: session.run_id, execution_id: attempt.execution_id, execution_dir: attempt.execution_dir,
+          compiled_id: node.compiled_id, workspace: executionWorkspacePath,
+          ...(attempt.iteration_index !== undefined ? { iteration_index: attempt.iteration_index } : {}),
+          context: { packet_path: context.packet_path, manifest_path: context.manifest_path, provenance_path: context.provenance_path },
+          artifacts, changes: workspaceChangeArtifacts, worker_result: result.result,
+          ...(result.metadata ? { worker_metadata: result.metadata } : {})
+        } : undefined;
+        // Sample the evidence before building the verifier prompt, and again before consuming its verdict.
+        const captured = worker ? await captureWorkerInputs(session, node, worker).catch((error: unknown) => {
+          result.metadata = { ...result.metadata, submission_capture_error: error instanceof Error ? error.message : String(error) };
+          return undefined;
+        }) : undefined;
         outcomeVerification = await runOutcomeVerification({
+          ...(submission ? { prepared: submission.worker.prepared } : {}),
+          onPrepared: async prepared => {
+            if (captured) {
+              submission = bindWorkerSubmission({ ...captured.worker, prepared }, captured.inputs);
+              await writeSubmission(attempt.execution_dir, submission);
+            }
+            await verificationStarted();
+          },
+          priorWitnesses: collectRepairWitnesses(session.attempts, attempt),
           toolReceipts: result.toolReceipts,
           onRetry: async retry => {
             await emitEvent(session, writer, runOwner, events, options.on_event, "verification.retry",
@@ -4159,6 +4214,26 @@ async function executeNode(
         });
       }
 
+      if (submission && outcomeVerification && !outcomeVerification.verifier_metadata.canceled) {
+        const stillMatches = await submissionMatches(session, node, submission).catch(() => false);
+        if (!stillMatches) {
+          const finding = { severity: "blocker" as const, category: "submission_changed",
+            evidence: "The submitted workspace or its verification inputs changed during review.",
+            recommendation: "Inspect the retained edits and submit the current work for verification." };
+          outcomeVerification = { ...outcomeVerification, passed: false, summary: finding.evidence, findings: [finding], blockers: [finding] };
+        } else if (outcomeVerification.verifier_metadata.parse_status !== "unparseable") {
+          verdictSha = settledVerdictDigest(submission.sha256, outcomeVerification);
+          if (outcomeVerification.passed) {
+            result.metadata = {
+              ...result.metadata,
+              verified_artifact_fingerprints: submission.artifact_fingerprints,
+              ...(submission.worker.tree ? { verified_tree: submission.worker.tree } : {})
+            };
+          }
+        }
+        if (!stillMatches || resumed?.verdict) await persistVerificationResult({ attempt, node, result: outcomeVerification });
+      }
+
       await emitEvent(
         session,
         writer,
@@ -4168,6 +4243,7 @@ async function executeNode(
         "verification.completed",
         {
           verifier_kind: "outcome",
+          ...(verdictSha ? { verdict_sha256: verdictSha } : {}),
           passed: outcomeVerification?.passed ?? false,
           summary: outcomeVerification?.summary ?? verificationError
         },
@@ -4226,8 +4302,8 @@ async function executeNode(
     const completedAttempt = closeNodeAttempt(session.attempts, attempt.execution_id, {
       status: result.status,
       ...(result.outcome ? { outcome: result.outcome } : {}),
-      stdout_log_path: executionPaths.stdout_log_path,
-      stderr_log_path: executionPaths.stderr_log_path,
+      stdout_log_path: resumed ? join(resolveExecutionHumanDebugHarnessDirectory(resumed.submission.worker.execution_dir), "stdout.log") : executionPaths.stdout_log_path,
+      stderr_log_path: resumed ? join(resolveExecutionHumanDebugHarnessDirectory(resumed.submission.worker.execution_dir), "stderr.log") : executionPaths.stderr_log_path,
       result_path: executionPaths.result_path,
       context_packet_path: context.packet_path,
       context_manifest_path: context.manifest_path,
@@ -4254,13 +4330,14 @@ async function executeNode(
         : {})
     });
 
+    if (outcomeVerification && result.status !== "canceled") recordVerificationWitnesses(session.attempts, attempt, outcomeVerification);
     await writer.writeExecutionCompletion(completedAttempt, {
       result: result.result,
       ...(result.stdout !== undefined ? { stdout: result.stdout } : {}),
       ...(result.stderr !== undefined ? { stderr: result.stderr } : {})
     });
 
-    delete session.supervisor.active_recovery_envelopes[node.compiled_id];
+    if (result.status !== "canceled") delete session.supervisor.active_recovery_envelopes[node.compiled_id];
 
     return {
       node,
@@ -4300,7 +4377,7 @@ async function executeNode(
 
     if (captureSnapshots && baselineSnapshot && executionPaths) {
       try {
-        const afterSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath);
+        const afterSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath, options.run_root);
         const diff = await diffNodeSnapshots(
         executionWorkspacePath,
           baselineSnapshot,
@@ -5017,14 +5094,15 @@ async function finalizeRunWithWorkspaceCleanup(
   if (workspace) {
     session.workspace_change_artifacts = await captureWorkspaceChanges(
       writer.run_root,
-      Object.values(workspace.repo_workspaces)
+      Object.values(workspace.repo_workspaces),
+      outcome === "passed" ? session : undefined
     );
 
-    const captureFailed = workspace.backend === "worktree" &&
-      Object.values(session.workspace_change_artifacts).some(artifact => artifact.capture_error_file);
+    const captureFailed = Object.values(session.workspace_change_artifacts).some(artifact =>
+      artifact.revalidate_nodes?.length || (workspace.backend === "worktree" && artifact.capture_error_file));
     if (outcome === "passed" && captureFailed) {
       finalOutcome = "failed";
-      finalReason = "Workspace capture failed. The worktrees have been retained for recovery.";
+      finalReason = "Workspace capture failed. Inspect capture-error.txt and resume from the retained workspace.";
     } else if (outcome === "passed") {
       try {
         await workspace.cleanup();

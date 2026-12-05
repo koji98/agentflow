@@ -231,7 +231,10 @@ describe("context resolution", () => {
             },
             created_at: "2026-04-24T00:00:02.000Z"
         };
-        const resolved = await resolveExecutionContext({
+        const attempts = createAttemptRegistry();
+        const witness = { id: "W1", criterion: "Every sum matches.", input: "row 7", expected: "3", observed: "4" };
+        attempts.repair_witnesses.set("downstream", { execution_id: "rejected", witnesses: [witness] });
+        const options = {
             compiled_graph: graph,
             node: consumerNode,
             execution_id: "exec__consumer__attempt_2",
@@ -240,13 +243,20 @@ describe("context resolution", () => {
             repo_workspaces: {
                 main: repoDir
             },
-            attempts: createAttemptRegistry(),
-            recovery_envelope: recoveryEnvelope
-        });
+            attempts,
+            recovery_envelope: { ...recoveryEnvelope, symptom_compiled_id: "downstream", symptom_execution_id: "rejected" }
+        };
+        const resolved = await resolveExecutionContext(options);
         expect(resolved.packet.materials.map((material) => material.key)).toEqual([
             "supervisor_recovery_envelope",
+            "repair_witnesses",
             "source_file"
         ]);
+        const handoff = JSON.parse(await readFile(resolved.packet.materials[1]!.pointer_path, "utf8"));
+        expect(handoff).toEqual({ downstream_symptom: [witness] });
+        const stale = await resolveExecutionContext({ ...options, execution_dir: join(tempRoot, "stale"),
+            recovery_envelope: { ...options.recovery_envelope, symptom_execution_id: "superseded" } });
+        expect(stale.packet.materials.some(material => material.key === "repair_witnesses")).toBe(false);
         expect(resolved.packet.materials[0]?.source).toEqual(expect.objectContaining({
             name: "supervisor_recovery_envelope",
             from: "runtime_supervisor_recovery"
