@@ -8,6 +8,7 @@ import type { HarnessCapabilities } from "../../graph/harness_capabilities.js";
 import type { EffectiveHarnessConfig } from "../../graph/profiles.js";
 import type { ReasoningEffort } from "../../graph/schema.js";
 import type { NativeToolReceipts } from "../verification/tool_receipts.js";
+import { withoutParentExecutionBindings } from "../tools/environment.js";
 import type {
   SupervisorEvidenceGatherKind,
   SupervisorRecoveryEnvelope
@@ -190,12 +191,7 @@ export function buildHarnessSpawnEnv(
   invocation: AgentInvocation,
   baseEnv: NodeJS.ProcessEnv = invocation.baseEnv ?? process.env
 ): NodeJS.ProcessEnv {
-  const scrubbedBaseEnv = Object.fromEntries(
-    Object.entries(baseEnv).filter(([key]) =>
-      !key.startsWith("AGENTFLOW_CREDENTIAL_") &&
-      !key.startsWith("AGENTFLOW_TOOL_")
-    )
-  ) as NodeJS.ProcessEnv;
+  const scrubbedBaseEnv = withoutParentExecutionBindings(baseEnv);
   const merged: NodeJS.ProcessEnv = {
     ...scrubbedBaseEnv,
     AGENTFLOW_WORKSPACE: invocation.repoPath,

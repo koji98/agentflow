@@ -48,6 +48,8 @@ process.stdin.on("end", () => {
       AGENTFLOW_CONTEXT_PACKET: process.env.AGENTFLOW_CONTEXT_PACKET,
       AGENTFLOW_CONTEXT_MANIFEST: process.env.AGENTFLOW_CONTEXT_MANIFEST,
       AGENTFLOW_RUNTIME_DIR: process.env.AGENTFLOW_RUNTIME_DIR,
+      AGENTFLOW_RUNTIME_METADATA: process.env.AGENTFLOW_RUNTIME_METADATA,
+      AGENTFLOW_AF_BROKER_DIR: process.env.AGENTFLOW_AF_BROKER_DIR,
       CODEX_HOME: process.env.CODEX_HOME,
       AGENTFLOW_CODEX_NETWORK_ACCESS: process.env.AGENTFLOW_CODEX_NETWORK_ACCESS,
       CODEX_CI: process.env.CODEX_CI,
@@ -1060,6 +1062,8 @@ process.exitCode = ${failed ? 1 : 0};
         model: "gpt-5-codex",
         baseEnv: {
           ...process.env,
+          AGENTFLOW_RUNTIME_METADATA: join(tempRoot, "parent", "runtime.json"),
+          AGENTFLOW_AF_BROKER_DIR: join(tempRoot, "parent", "broker"),
           CODEX_HOME: userCodexHome
         },
         nodeGoal: "Verify the outcome.",
@@ -1089,6 +1093,8 @@ process.exitCode = ${failed ? 1 : 0};
       expect(env.CODEX_HOME).toContain("agentflow-codex-home-");
       expect(env.CODEX_HOME).not.toBe(userCodexHome);
       expect(argv).not.toContain("mcp_servers={ docs = { command = \"docs-server\" } }");
+      expect(env.AGENTFLOW_RUNTIME_METADATA).toBeUndefined();
+      expect(env.AGENTFLOW_AF_BROKER_DIR).toBeUndefined();
     } finally {
       if (previousArgvPath === undefined) {
         delete process.env.MOCK_ARGV_PATH;

@@ -67,6 +67,13 @@ async function createRuntime(tempRoot: string, artifacts: Record<string, Artifac
         description: "Durable handoff."
     }
 }, metadataOverrides: Record<string, unknown> = {}): Promise<TestRuntimePaths> {
+    // Brokered fixtures install their own routing after creating the local runtime.
+    delete process.env.AGENTFLOW_AF_BROKER_DIR;
+    delete process.env.AGENTFLOW_AF_BROKER_CHILD;
+    delete process.env.AGENTFLOW_AF_RUNNER;
+    delete process.env.AGENTFLOW_AF_CLI;
+    delete process.env.AGENTFLOW_SPAWN_MODE;
+    delete process.env.AGENTFLOW_INTERNAL_HELPER_RUN;
     const root = join(tempRoot, "run");
     const runtimeDir = join(root, "runtime");
     const workspace = join(tempRoot, "workspace");
@@ -1118,6 +1125,7 @@ describe("af runtime CLI", () => {
         await rm(brokerDir, { recursive: true, force: true });
     });
     it("preserves concurrent milestone logs and paired af tool logs", async () => {
+        process.env.AGENTFLOW_AF_BROKER_DIR = join(tempRoot, "enclosing-worker-broker");
         const runtime = await createRuntime(tempRoot);
         process.env.AGENTFLOW_RUNTIME_METADATA = runtime.metadata;
         await expect(executeAfCli([

@@ -49,6 +49,8 @@ The harness environment includes:
 
 It explicitly does not include `AGENTFLOW_CREDENTIAL_*` values or raw `AGENTFLOW_TOOL_<NAME>_<KEY>` config values.
 
+When a worker launches a nested graph, each new harness starts with its own execution bindings. A role without a tool grant, such as an outcome verifier or delivery curator, receives no parent `af` metadata or broker address. Harnesses and local exec/check commands also remove the parent's generated tool directory from the inherited `PATH`. Other executable directories and public configuration such as `AGENTFLOW_RUNS_ROOT` remain available under the usual environment rules.
+
 ## Harness Config Isolation
 
 Primitive worker harnesses preserve the native Codex/Cursor experience by default. Normal `agent` nodes and artifact-repair workers inherit the user's harness config unless a profile explicitly sets `harness_config.isolation: "isolated"`. Node definitions still do not carry their own `harness_config`.

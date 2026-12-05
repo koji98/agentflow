@@ -14,6 +14,7 @@ import type { ResolvedPlugin } from "../../src/plugins/workflows.js";
 import { runCompiledGraph } from "../../src/runtime/core/engine.js";
 import { getHarnessCapabilities } from "../../src/graph/harness_capabilities.js";
 import { buildHarnessSpawnEnv, formatToolContract, renderHarnessPrompt } from "../../src/runtime/harness/types.js";
+import { withoutParentExecutionBindings } from "../../src/runtime/tools/environment.js";
 import type { AgentInvocation, HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { collectMissingToolCredentialAuthorityRequests, prepareAgentTools } from "../../src/runtime/tools/setup.js";
 import { markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
@@ -579,6 +580,20 @@ describe("prepareAgentTools", () => {
     afterEach(async () => {
         await rm(tempRoot, { recursive: true, force: true });
     });
+    it("respects Windows environment key casing when removing an outer tool directory", () => {
+        const tools = String.raw`C:\outer\runtime\tools`;
+        const env = withoutParentExecutionBindings({
+            Path: String.raw`C:\apps;${tools}\bin;${tools}\bin-other`,
+            Agentflow_Runtime_Metadata: String.raw`${tools}\runtime.json`,
+            Agentflow_Tool_State: String.raw`${tools}\state.json`,
+            Agentflow_Af_Broker_Dir: String.raw`C:\mailbox`,
+            Systemroot: String.raw`C:\Windows`
+        }, "win32");
+        expect(env).toEqual({
+            PATH: String.raw`C:\apps;${tools}\bin-other`,
+            Systemroot: String.raw`C:\Windows`
+        });
+    });
     it("installs plugin tool wrappers, writes runtime tool state, and emits env vars", async () => {
         const executionDir = join(tempRoot, "executions/001");
         const workspacePath = join(tempRoot, "workspace");
@@ -721,15 +736,39 @@ describe("prepareAgentTools", () => {
                 summary: { path: "summary.md" }
             }
         });
-        const spawnEnv = buildHarnessSpawnEnv({
-            toolBinDir: setup.bin_dir,
-            toolEnv: setup.env,
+        const invocation = {
             repoPath: workspacePath,
             outputDir: artifactsRoot,
             contextPacketPath: join(executionDir, "context.json"),
             contextManifestPath: join(executionDir, "manifest.md")
-        } as unknown as AgentInvocation, { PATH: "/usr/local/bin" });
-        expect(spawnEnv.PATH).toBe(`${setup.bin_dir}${delimiter}/usr/local/bin`);
+        } as AgentInvocation;
+        const otherBin = setup.bin_dir + "-other";
+        const ambient = {
+            ...setup.env,
+            AGENTFLOW_INTERNAL_HELPER_RUN: "1",
+            AGENTFLOW_AF_BROKER_CHILD: "1",
+            AGENTFLOW_PARENT_AGENT_ID: "outer-helper",
+            AGENTFLOW_RUNS_ROOT: join(tempRoot, "all-runs"),
+            AGENTFLOW_CODEX_CLI_BIN: "user-codex",
+            AGENTFLOW_CODEX_MODEL: "user-model",
+            PATH: [otherBin, setup.bin_dir, "/usr/local/bin"].join(delimiter)
+        };
+        const unbound = buildHarnessSpawnEnv(invocation, ambient);
+        for (const key of [...Object.keys(setup.env), "AGENTFLOW_INTERNAL_HELPER_RUN", "AGENTFLOW_AF_BROKER_CHILD", "AGENTFLOW_PARENT_AGENT_ID"]) {
+            expect(unbound[key], key).toBeUndefined();
+        }
+        expect(unbound).toMatchObject({
+            AGENTFLOW_WORKSPACE: workspacePath,
+            AGENTFLOW_RUNS_ROOT: ambient.AGENTFLOW_RUNS_ROOT,
+            AGENTFLOW_CODEX_CLI_BIN: "user-codex",
+            AGENTFLOW_CODEX_MODEL: "user-model",
+            PATH: [otherBin, "/usr/local/bin"].join(delimiter)
+        });
+
+        const spawnEnv = buildHarnessSpawnEnv({ ...invocation, toolBinDir: setup.bin_dir, toolEnv: setup.env }, ambient);
+        expect(spawnEnv).toMatchObject(setup.env);
+        expect(spawnEnv.AGENTFLOW_AF_BROKER_CHILD).toBeUndefined();
+        expect(spawnEnv.PATH).toBe([setup.bin_dir, otherBin, "/usr/local/bin"].join(delimiter));
         expect(spawnEnv.AGENTFLOW_TOOL_STATE).toBe(setup.tool_state_path);
         expect(spawnEnv.AGENTFLOW_RUNTIME_METADATA).toBe(setup.env.AGENTFLOW_RUNTIME_METADATA);
         expect(spawnEnv.AGENTFLOW_TOOL_BABYSIT_POLL_MODE).toBeUndefined();
