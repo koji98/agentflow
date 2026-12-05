@@ -48,6 +48,7 @@ Agentflow keeps a layered eval system:
 
 - `evals/agentflow-validation`: five broad sentinel scenarios that prove the full product mission end to end.
 - [Engineering parity](../../evals/agentflow-engineering-parity/README.md) compares primitive and managed workers with direct Codex. Each submitted patch is validated against the same clean fixture and graded against its task criteria.
+- [Engineering behavior](../../evals/agentflow-engineering-behavior/README.md) compares supervised and direct implementations on three frozen local tasks. Separate behavioral checks run after the pairwise review.
 - Focused suites such as prompt regression, workflow quality, capability workflows, and real-world issues: smaller regression and capability coverage.
 - Repeated trials: stochastic reliability measurement before releases.
 - Human QA runs: periodic checks that scenarios remain fair, solvable, and hard to game.

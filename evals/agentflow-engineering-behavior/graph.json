@@ -1,0 +1,79 @@
+{
+  "version": "1",
+  "graph_id": "behavior-{{scenario.id}}-{{trial.index}}",
+  "intent": {
+    "goal": "Implement the public contract in task.md.",
+    "acceptance_criteria": [
+      "The implementation satisfies task.md and passes npm test."
+    ],
+    "constraints": [
+      "Do not edit files outside src/.",
+      "Do not use network access or add dependencies."
+    ]
+  },
+  "repos": {
+    "main": {
+      "path": "{{environment.repo}}"
+    }
+  },
+  "defaults": {
+    "launch_profile": "default",
+    "workspace_backend": "{{workflow.workspace_backend}}"
+  },
+  "profiles": {
+    "default": {
+      "harness": "{{workflow.harness}}",
+      "model": "{{variant.env.AGENTFLOW_CODEX_MODEL}}",
+      "reasoning_effort": "{{variant.env.AGENTFLOW_CODEX_REASONING_EFFORT}}",
+      "sandbox": "workspace-write"
+    },
+    "supervisor": {
+      "harness": "codex-cli",
+      "model": "{{variant.env.AGENTFLOW_CODEX_MODEL}}",
+      "reasoning_effort": "{{variant.env.AGENTFLOW_CODEX_REASONING_EFFORT}}",
+      "sandbox": "read-only"
+    }
+  },
+  "supervision": {
+    "profile": "supervisor",
+    "max_total_interventions": 2
+  },
+  "graph": {
+    "type": "sequence",
+    "id": "root",
+    "steps": [
+      {
+        "type": "agent",
+        "id": "implement",
+        "intent": {
+          "goal": "Implement the requirements in task.md and validate the result.",
+          "acceptance_criteria": [
+            "The code satisfies task.md and passes npm test.",
+            "The handoff identifies changes, validation results and remaining risks."
+          ]
+        },
+        "runtime": {
+          "repo": "main"
+        },
+        "support": {
+          "context": [
+            {
+              "name": "task",
+              "kind": "workspace_file",
+              "path": "task.md",
+              "what": "Public task specification.",
+              "why": "Defines the interface, behavior and acceptance conditions."
+            }
+          ]
+        },
+        "artifacts": {
+          "handoff": {
+            "from": "output_dir",
+            "path": "handoff.md",
+            "description": "Concise engineering handoff with changed files, validation evidence, and remaining risks."
+          }
+        }
+      }
+    ]
+  }
+}

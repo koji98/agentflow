@@ -1,0 +1,8 @@
+{
+  "id": "supervised",
+  "description": "One implementation agent with independent outcome verification and bounded repair.",
+  "env": {
+    "AGENTFLOW_CODEX_MODEL": "gpt-6.2-sol",
+    "AGENTFLOW_CODEX_REASONING_EFFORT": "medium"
+  }
+}

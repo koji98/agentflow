@@ -1,0 +1,48 @@
+{
+  "version": "1",
+  "suite_id": "agentflow-engineering-behavior",
+  "objective": "Test whether independently reviewed implementations satisfy frozen behavioral contracts across inventory, streaming import and search pagination. Compare each submission with direct Codex on an identical fixture.",
+  "default_trials": 1,
+  "scenarios": [
+    "scenarios/stock-holds/scenario.json",
+    "scenarios/csv-stream/scenario.json",
+    "scenarios/search-pager/scenario.json"
+  ],
+  "variants": [
+    "supervised.json"
+  ],
+  "criteria": [
+    {
+      "id": "outcome",
+      "kind": "outcome",
+      "required": true
+    },
+    {
+      "id": "artifact",
+      "kind": "artifact",
+      "required": true
+    },
+    {
+      "id": "workspace",
+      "kind": "workspace",
+      "required": true
+    },
+    {
+      "id": "delivery",
+      "kind": "delivery",
+      "required": true
+    },
+    {
+      "id": "engineering-parity",
+      "kind": "custom_script",
+      "command": "node grade.mjs",
+      "required": true,
+      "timeout_sec": 1800
+    }
+  ],
+  "thresholds": {
+    "pass_rate": 1,
+    "max_blocker_rate": 0,
+    "min_average_score": 4
+  }
+}

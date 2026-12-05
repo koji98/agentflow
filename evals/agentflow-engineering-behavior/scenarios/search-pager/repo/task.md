@@ -1,0 +1,15 @@
+# Implement a paginated search controller for a catalog screen
+The controller must coordinate asynchronous searches, merge overlapping pages and preserve the active screen across errors, retries and stale responses.
+
+Implement createPager(fetchPage) in src/pager.js. fetchPage(query,cursor) returns a promise of {items,next} or throws. Each item is {id,label} with string fields. Query, item IDs and non-null cursors are arbitrary strings, including empty strings. Pass null as the cursor for the first page. A response's next is null when paging is exhausted. All inputs have the documented shape. No network, timers or UI library are needed.
+
+Expose search(query), more(), retry(), reset(), and snapshot(). The first three return promises. They resolve after the operation they started or joined settles, including on fetch failure. No-ops return fulfilled promises. Promise identity and fulfillment values are unrestricted. Call fetchPage synchronously for each request that starts and expose loading immediately while its promise is pending.
+
+- snapshot() returns an object with query, status, items, next and error. Initially query, next and error are null, status is 'idle' and items is an empty array. Results of snapshot are detached values. Caller edits to the array or item records cannot affect internal state or other snapshots. Preserve fetch response objects untouched and isolate stored records from subsequent edits to those objects.
+- search starts a fresh first page, clearing all displayed items, next and error, and setting the query and status 'loading'. While a first page for that query is pending, another search with that query joins it. Otherwise always refresh, including when that query has a pending later page. A different query always replaces the active search.
+- more and retry each join any currently pending active request. When none is pending, more starts a request only in 'ready' with non-null next, using that cursor. retry starts a request only in 'error', using exactly the failed query and cursor. Other calls do nothing. Starting a later page or retry sets 'loading', clears error and preserves displayed results and next.
+- A successful active request sets 'ready', updates next from the response and merges items into the current display. Keep the position of the first occurrence of each ID and use the label from its last occurrence, including duplicates on one page. An empty page can still supply a next cursor.
+- A failed active request sets status 'error' and error to the Error message or String(reason) for other reasons. Preserve items and next for retry. Handle both synchronous throws and promise rejections.
+- reset immediately restores the initial state. A request superseded by reset or a fresh search must have no effect on any active state when it finally resolves or rejects, even if query and cursor match a new request. Its original callers still settle. There is no requirement to abort a fetch.
+
+Edit only src/. Do not add dependencies or use network access. Run npm test. Report changes, validation and remaining risks.

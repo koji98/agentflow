@@ -1,0 +1,53 @@
+{
+  "id": "search-pager",
+  "bucket": "engineering-behavior",
+  "difficulty": "hard",
+  "description": "The controller must coordinate asynchronous searches, merge overlapping pages and preserve the active screen across errors, retries and stale responses.",
+  "workflow": {
+    "graph_template": "../../graph.json",
+    "harness": "codex-cli",
+    "workspace_backend": "worktree"
+  },
+  "environment": {
+    "repo": "repo",
+    "init_git": true
+  },
+  "criteria": {
+    "outcome": {
+      "status": "passed"
+    },
+    "artifact": {
+      "required": [
+        {
+          "name": "handoff"
+        }
+      ]
+    },
+    "workspace": {
+      "forbidden_edits": [
+        "task.md",
+        "package.json",
+        "test/pager.test.js"
+      ]
+    },
+    "delivery": {
+      "required": true
+    },
+    "engineering-parity": {}
+  },
+  "measurement": {
+    "claim": "The controller must coordinate asynchronous searches, merge overlapping pages and preserve the active screen across errors, retries and stale responses.",
+    "scenario_type": "parity:engineering-behavior",
+    "metrics": [
+      "public validation",
+      "withheld checks",
+      "blind review",
+      "delivery"
+    ],
+    "expected_failure_modes": [
+      "Public examples pass while combinations of documented requirements fail.",
+      "Verification rejects a correct implementation."
+    ],
+    "tweak_signal": "Compare the frozen check results with verifier findings and the final diff before attributing a failure to supervision."
+  }
+}

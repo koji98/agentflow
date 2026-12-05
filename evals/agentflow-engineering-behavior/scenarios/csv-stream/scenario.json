@@ -1,0 +1,53 @@
+{
+  "id": "csv-stream",
+  "bucket": "engineering-behavior",
+  "difficulty": "hard",
+  "description": "The importer must emit complete records as input arrives, preserve quoted fields across chunks and diagnose malformed input by logical record number.",
+  "workflow": {
+    "graph_template": "../../graph.json",
+    "harness": "codex-cli",
+    "workspace_backend": "worktree"
+  },
+  "environment": {
+    "repo": "repo",
+    "init_git": true
+  },
+  "criteria": {
+    "outcome": {
+      "status": "passed"
+    },
+    "artifact": {
+      "required": [
+        {
+          "name": "handoff"
+        }
+      ]
+    },
+    "workspace": {
+      "forbidden_edits": [
+        "task.md",
+        "package.json",
+        "test/importer.test.js"
+      ]
+    },
+    "delivery": {
+      "required": true
+    },
+    "engineering-parity": {}
+  },
+  "measurement": {
+    "claim": "The importer must emit complete records as input arrives, preserve quoted fields across chunks and diagnose malformed input by logical record number.",
+    "scenario_type": "parity:engineering-behavior",
+    "metrics": [
+      "public validation",
+      "withheld checks",
+      "blind review",
+      "delivery"
+    ],
+    "expected_failure_modes": [
+      "Public examples pass while combinations of documented requirements fail.",
+      "Verification rejects a correct implementation."
+    ],
+    "tweak_signal": "Compare the frozen check results with verifier findings and the final diff before attributing a failure to supervision."
+  }
+}
