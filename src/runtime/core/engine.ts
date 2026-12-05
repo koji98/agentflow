@@ -105,8 +105,7 @@ import {
   type RuntimeFailureCode
 } from "../failure.js";
 import {
-  buildCompletionPacket,
-  persistCompletionPacket,
+  finalizeCompletionPacket,
   type CompletionManagedSummary,
   type CompletionPacket
 } from "../completion/index.js";
@@ -3679,7 +3678,7 @@ async function buildAndPersistAttemptCompletionPacket(options: {
     attempt: packetAttempt,
     artifacts: options.artifacts
   });
-  const packet = await buildCompletionPacket({
+  return finalizeCompletionPacket({
     runRoot: options.runRoot,
     node: options.node,
     attempt: packetAttempt,
@@ -3690,8 +3689,6 @@ async function buildAndPersistAttemptCompletionPacket(options: {
     ...(managed ? { managed } : {}),
     ...(options.supervisorRecoveryEnvelope ? { supervisorRecoveryEnvelope: options.supervisorRecoveryEnvelope } : {})
   });
-  await persistCompletionPacket(packet);
-  return packet;
 }
 
 async function executeNode(

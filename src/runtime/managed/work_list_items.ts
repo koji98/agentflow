@@ -26,8 +26,7 @@ import type { RuntimeNodeAttempt } from "../attempts.js";
 import { runAiCheck } from "../checks/ai.js";
 import { runDeterministicCheck } from "../checks/deterministic.js";
 import {
-  buildCompletionPacket,
-  persistCompletionPacket,
+  finalizeCompletionPacket,
   type CompletionPacket
 } from "../completion/index.js";
 import { renderContextManifest } from "../context/manifest.js";
@@ -1647,7 +1646,7 @@ async function buildManagedWorkListItemCompletionPacket(options: {
       attempt.compiled_id === options.itemNode.compiled_id
     );
   const runtimeDir = join(options.context.run_root, "runtime");
-  const packet = await buildCompletionPacket({
+  return finalizeCompletionPacket({
     runRoot: options.context.run_root,
     node: options.itemNode,
     attempt: options.itemAttempt,
@@ -1657,8 +1656,7 @@ async function buildManagedWorkListItemCompletionPacket(options: {
     runtimeDir,
     sandbox: options.itemNode.effective_policy.sandbox ?? "workspace-write",
     observations: await readOperatorObservations(options.context.run_root)
-  });
-  const finalPacket: CompletionPacket = options.runtimeManagedReady &&
+  }, packet => options.runtimeManagedReady &&
     packet.missing_artifacts.length === 0 &&
     packet.artifact_findings.length === 0
     ? {
@@ -1667,9 +1665,7 @@ async function buildManagedWorkListItemCompletionPacket(options: {
         ready_for_verification: true,
         blocking_reasons: []
       }
-    : packet;
-  await persistCompletionPacket(finalPacket);
-  return finalPacket;
+    : packet);
 }
 
 async function verifyManagedWorkListItemAttempt(options: {

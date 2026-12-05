@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { access, readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
 
+import { withFileLock } from "../../artifacts/file_lock.js";
+import { writeJson } from "../../artifacts/json.js";
 import { resolveSubpathWithinRoot } from "../../path_rules.js";
 import {
   resolveExecutionArtifactsDirectory,
@@ -1182,8 +1184,18 @@ export async function buildCompletionPacket(options: BuildCompletionPacketOption
   };
 }
 
-export async function persistCompletionPacket(packet: CompletionPacket): Promise<string> {
-  await mkdir(dirname(packet.packet_path), { recursive: true });
-  await writeFile(packet.packet_path, `${JSON.stringify(packet, null, 2)}\n`, "utf8");
-  return packet.packet_path;
+export function withCompletionLock<T>(executionDir: string, operation: () => Promise<T>): Promise<T> {
+  return withFileLock(`${completionPacketPath(executionDir)}.lock`, operation);
+}
+
+export async function finalizeCompletionPacket(
+  options: BuildCompletionPacketOptions,
+  transform?: (packet: CompletionPacket) => CompletionPacket
+): Promise<CompletionPacket> {
+  return withCompletionLock(options.attempt.execution_dir, async () => {
+    const packet = await buildCompletionPacket(options);
+    const final = transform ? transform(packet) : packet;
+    await writeJson(final.packet_path, final);
+    return final;
+  });
 }

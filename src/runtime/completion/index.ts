@@ -9,7 +9,8 @@ export {
 } from "./types.js";
 export {
   buildCompletionPacket,
-  persistCompletionPacket
+  finalizeCompletionPacket,
+  withCompletionLock
 } from "./builder.js";
 export {
   buildCompletionProjection
