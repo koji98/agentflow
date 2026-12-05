@@ -419,8 +419,8 @@ function assessEndState(result, completionBlocker, withheldPassed, score, findin
   if (!result.handoff?.trim()) blockers.push("The final handoff is missing or empty.");
   if (!result.passed || !result.validation?.length) blockers.push("Public validation or scope checks did not pass.");
   if (!withheldPassed) blockers.push("Withheld behavior checks did not pass.");
-  if (score < 4) blockers.push("The implementation did not meet the absolute quality threshold (4/5).");
-  blockers.push(...findings);
+  if (score < 4) blockers.push(`The blind judge scored this submission ${score}/5, below the 4/5 threshold.`);
+  blockers.push(...findings.map(finding => `Blind judge finding: ${finding}`));
   return { accepted: blockers.length === 0, blockers };
 }
 

@@ -14,7 +14,7 @@ Both workers and the pairwise judge use the same `repo/task.md` as their contrac
 
 Read `end_state` in `parity-verdict.json` to see whether each submission was acceptable on its own. Both arms need successful completion, a nonempty handoff, passing public validation and scope checks, passing withheld checks when configured, and a judge score of at least 4/5 with no contract blocker. For Agentflow, completion includes a passed graph and a review-ready delivery with passing curation. For direct Codex, it means a successful CLI exit. Runtime is recorded separately and carries no quality penalty.
 
-The overall parity result also requires Agentflow to match or beat direct Codex on both score and preference. Two acceptable submissions can have a clear winner. A preferred submission can still have a material defect. Compare the judge's reasoning across repeated trials before attributing differences to a pattern. Missing captures, failed baseline invocations and invalid judge results make the comparison unavailable.
+The overall parity result also requires Agentflow to match or beat direct Codex on both score and preference. Two acceptable submissions can have a clear winner. A preferred submission can still have a material defect. The blind judge reads a packet and can misinterpret correct code. Its findings are labeled in the verdict. To audit one, replay the stated input against the captured patch and inspect what the consumer sees. Record the reproduction or disagreement alongside the original judgment. Compare repeated trials before attributing differences to a pattern. Missing captures, failed baseline invocations and invalid judge results make the comparison unavailable.
 
 Each scenario owns:
 

@@ -331,6 +331,7 @@ describe("engineering parity grader helpers", () => {
       pairwiseJudge: { parsed: { preferred_candidate: "B", scores: { A: 3, B: 5 }, blockers: { A: ["Missing a required result."], B: [] } } }
     });
     expect(evaluate(false)).toMatchObject({ passed: true, end_state: { agentflow: { accepted: true }, direct_codex: { accepted: false } } });
+    expect(evaluate(false).end_state.direct_codex.blockers).toContain("Blind judge finding: Missing a required result.");
     expect(evaluate(true)).toMatchObject({ passed: false, blockers: ["Direct Codex did not complete successfully."] });
   });
 
