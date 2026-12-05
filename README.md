@@ -111,7 +111,9 @@ agentflow --help
 agentflow graph-help
 ```
 
-`npm run setup:link` links the built package so local usage matches how operators invoke Agentflow: `agentflow ...`. The linked CLI uses the `node` executable on your current `PATH`, so run `nvm use` before invoking `agentflow` in a new shell, or set Node 24 as your default. The repository still has development scripts, but examples and docs should use the linked CLI for Agentflow commands.
+`npm run setup:link` links the built package for the active Node installation. Check `node --version` and `agentflow --help` from the shell that will launch the run. The linked CLI uses the `node` on `PATH`. If you keep a different default Node version for other projects, use `nvm exec 24 agentflow --help` from any directory after linking under Node 24.
+
+When you have several Codex installations, export `AGENTFLOW_CODEX_CLI_BIN` in the shell used to validate and launch. Use the absolute path to a binary that supports the graph's selected model. Export it again when resuming from a new shell. See [Codex models and permissions](docs/technical/codex-permissions.md).
 
 To remove the linked CLI:
 
