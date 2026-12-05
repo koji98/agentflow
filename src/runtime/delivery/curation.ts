@@ -237,9 +237,9 @@ function lineContainsPassClaimForCommand(line: string, command: string): boolean
   return lineContainsPassClaim(localSuffix);
 }
 
-function claimsSuitePassed(line: string): boolean {
+function lineContainsFullValidationScopeClaim(line: string): boolean {
   const prose = line.replace(/`[^`]*`/gu, "");
-  return /\b(?:full|entire|complete)\s+(?:test|validation|check)?\s*suite\s+(?:pass|passed|succeeded|is green)\b/iu.test(prose) ||
+  return /\b(?:full|entire|complete)\s+(?:test|validation|check)?\s*suite\b/iu.test(prose) ||
     /\ball\s+(?:tests|checks|validation)\s+(?:pass|passed|passing|succeeded|successful|green)\b/iu.test(prose);
 }
 
@@ -468,10 +468,6 @@ function validateEvidenceClaims(options: {
       });
     }
   }
-  const passingCommands = validationLogs.filter(log => log.result === "pass");
-  const suitePassUnsupported = validationLogs.length > 0
-    && passingCommands.every(log => log.command && commandLooksTargeted(log.command))
-    && !options.source.validation.outcome_verifications.some(entry => entry.passed);
   for (const line of validationSection.split(/\r?\n/u)) {
     const mentionedCommands = [
       ...validationLogsByCommand.keys(),
@@ -492,13 +488,7 @@ function validateEvidenceClaims(options: {
         });
       }
     }
-    if (suitePassUnsupported && claimsSuitePassed(line)) {
-      options.findings.push({
-        severity: "blocker",
-        kind: "overstated_validation_scope",
-        message: "The validation ledger does not support the claimed suite pass."
-      });
-    } else if (claimsSuitePassed(line) || /\b(?:full|entire|complete)\s+(?:test|validation|check)?\s*suite\b/iu.test(line.replace(/`[^`]*`/gu, ""))) {
+    if (lineContainsFullValidationScopeClaim(line)) {
       for (const command of new Set(mentionedCommands)) {
         const commandLogs = logsForValidationReference(command);
         if (

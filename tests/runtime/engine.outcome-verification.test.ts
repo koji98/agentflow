@@ -13,7 +13,6 @@ import {
     resolveExecutionArtifactsDirectory,
     resolveExecutionHumanDebugVerifierDirectory,
     resolveExecutionRuntimeCompletionPacketPath,
-    resolveExecutionRuntimeSupervisorDirectory,
     resolveExecutionRuntimeVerifierPath
 } from "../../src/artifacts/paths.js";
 import { createAttemptRegistry, openNodeAttempt } from "../../src/runtime/attempts.js";
@@ -445,7 +444,11 @@ describe("runtime engine outcome verification", () => {
         expect(payload.verifier_metadata.decision_log_count).toBe(1);
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("routes an actionable verifier defect to the worker without another helper decision", async () => {
+    it.each([
+        { count: 1, mixed: false },
+        { count: 2, mixed: false },
+        { count: 2, mixed: true }
+    ])("routes $count verifier defects directly only for a clear worker repair (mixed categories $mixed)", async ({ count, mixed }) => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-fail-then-pass-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run");
@@ -454,7 +457,11 @@ describe("runtime engine outcome verification", () => {
         const graph = makeAgentGraph("verify-fail-then-pass");
         graph.supervision.max_total_interventions = 1;
         let helperCalls = 0;
-        let agentCalls = 0;
+        const workerCalls: AgentInvocation[] = [];
+        const blockers = [
+            { severity: "blocker", category: "incorrect_output", evidence: "A failed task persisted a partial result.", recommendation: "Isolate runner results and repeat the failed task." },
+            { severity: "blocker", category: mixed ? "ambiguous_configuration_mismatch" : "incorrect_output", evidence: "The report hides task identifiers.", recommendation: "Escape identifiers and check the rendered report." }
+        ].slice(0, count);
         let verifierCalls = 0;
         const harness = buildHarness(async (invocation) => {
             if (invocation.promptKind === "delivery_curator") {
@@ -463,7 +470,7 @@ describe("runtime engine outcome verification", () => {
             if (invocation.promptKind === "outcome_verification") {
                 verifierCalls += 1;
                 return harnessOk(invocation, verifierCalls === 1
-                    ? failingVerification("incorrect_output", "Agent claimed success but the work is wrong.")
+                    ? fencedJson({ passed: false, summary: "Agent claimed success but the work is wrong.", findings: blockers })
                     : passingVerification("Verifier accepts the corrected attempt."));
             }
             if (invocation.promptKind === "supervisor_evidence") {
@@ -472,8 +479,8 @@ describe("runtime engine outcome verification", () => {
                     authority_findings: [{ kind: "sandbox_expansion", summary: "Sandbox capability was observed. The repair requires only local execution.", evidence: [] }]
                 } };
             }
-            agentCalls += 1;
-            await writeFile(join(invocation.outputDir, "agent-response.md"), `Agent attempt ${agentCalls}\n`, "utf8");
+            workerCalls.push(invocation);
+            await writeFile(join(invocation.outputDir, "agent-response.md"), `Agent attempt ${workerCalls.length}\n`, "utf8");
             return harnessOk(invocation);
         });
         const run = await runCompiledGraph({
@@ -482,8 +489,24 @@ describe("runtime engine outcome verification", () => {
             repo_sources: { main: repoDir },
             harnesses: { "codex-cli": harness }
         });
+        if (mixed) {
+            expect(run.outcome).toBe("failed");
+            expect(helperCalls).toBeGreaterThan(0);
+            expect(workerCalls).toHaveLength(1);
+            await rm(tempRoot, { recursive: true, force: true });
+            return;
+        }
         expect(run.outcome).toBe("passed");
-        expect(agentCalls).toBe(2);
+        expect(workerCalls).toHaveLength(2);
+        const [original, retry] = workerCalls;
+        expect(retry!.sandbox).toBe(original!.sandbox);
+        expect(retry!.repoPath).toBe(original!.repoPath);
+        expect(retry!.harnessConfig).toEqual(original!.harnessConfig);
+        expect(retry!.nodeConstraints).toEqual(original!.nodeConstraints);
+        for (const blocker of blockers) {
+            expect(retry!.supervisorRecoveryEnvelope?.required_next_action).toContain(blocker.evidence);
+            expect(retry!.supervisorRecoveryEnvelope?.required_next_action).toContain(blocker.recommendation);
+        }
         expect(helperCalls).toBe(0);
         expect(verifierCalls).toBe(2);
         const verifiedEvents = run.events.filter((event) => event.type === "outcome.verified");
@@ -501,11 +524,9 @@ describe("runtime engine outcome verification", () => {
             passed: boolean;
         };
         expect(failingPayload.passed).toBe(false);
-        const planPath = join(resolveExecutionRuntimeSupervisorDirectory(failingAttempt.execution_dir), `${failingAttempt.execution_id}__semantic_evaluation`, "recovery-plan.json");
-        const planText = await readFile(planPath, "utf8").catch(() => undefined);
-        if (planText) {
-            expect(planText).toContain("Agent claimed success but the work is wrong.");
-        }
+        const plan = JSON.parse(await readFile(retry!.supervisorRecoveryEnvelope!.recovery_plan_path, "utf8"));
+        expect(plan.apply_action).toBe("retry_with_evidence");
+        expect(plan.retry_directive).toEqual(retry!.supervisorRecoveryEnvelope!.retry_directive);
         await rm(tempRoot, { recursive: true, force: true });
     });
     it.each([

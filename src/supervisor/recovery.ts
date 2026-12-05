@@ -682,28 +682,39 @@ async function writeEvidencePatch(options: {
   return patch;
 }
 
-function canRepairFromVerifier(options: {
+function directVerifierGuidance(options: {
   classification: FailureClassification;
   attempt: RuntimeNodeAttempt;
   repeated_fingerprint_count: number;
   causal_context?: SupervisorCausalContext;
-}): boolean {
+}): string | undefined {
   const target = options.causal_context?.selected_target;
   if (
     options.classification.class !== "semantic_misalignment" ||
     !options.classification.retryable ||
     options.repeated_fingerprint_count !== 1 ||
+    options.attempt.attempt_index !== 1 ||
     target?.operation !== "repair_current_node" ||
     target.target_compiled_id !== options.attempt.compiled_id ||
     target.requires_investigation
-  ) return false;
+  ) return undefined;
 
   const verdict = options.attempt.metadata.outcome_verification;
-  if (!isRecord(verdict) || verdict.passed !== false || !Array.isArray(verdict.blockers) || verdict.blockers.length !== 1) return false;
-  const [blocker] = verdict.blockers;
-  return isRecord(blocker) && blocker.category === "incorrect_output" &&
-    typeof blocker.evidence === "string" && blocker.evidence.trim().length > 0 &&
-    typeof blocker.recommendation === "string" && blocker.recommendation.trim().length > 0;
+  if (!isRecord(verdict) || verdict.passed !== false || !Array.isArray(verdict.blockers) || !verdict.blockers.length) return undefined;
+
+  const guidance = [
+    "Verify and fix the reported defects within the original node contract. Inspect prior results before repeating an operation with external effects."
+  ];
+  for (const blocker of verdict.blockers) {
+    if (
+      !isRecord(blocker) || blocker.category !== "incorrect_output" ||
+      typeof blocker.evidence !== "string" || !blocker.evidence.trim() ||
+      typeof blocker.recommendation !== "string" || !blocker.recommendation.trim()
+    ) return undefined;
+    guidance.push(`- ${blocker.evidence} The verifier suggests the following remedy. ${blocker.recommendation}`);
+  }
+  const text = guidance.join("\n");
+  return isAgentFacingGuidance(text) ? text : undefined;
 }
 
 function selectApplyAction(options: {
@@ -1605,6 +1616,7 @@ function firstOutcomeFindingSummary(value: unknown): string | undefined {
 }
 
 function recoveryGuidanceFromFailure(options: {
+  verifierGuidance?: string;
   classification: FailureClassification;
   runtimeOverlay?: SupervisorRuntimeOverlay;
 }): {
@@ -1639,7 +1651,7 @@ function recoveryGuidanceFromFailure(options: {
   }
 
   if (outcomeSummary) {
-    mustDo.push(`Address verifier finding: ${outcomeSummary}`);
+    mustDo.push(options.verifierGuidance ?? `Address verifier finding: ${outcomeSummary}`);
     validationFocus.push("The next completion evidence must directly answer the verifier finding before final response.");
   }
 
@@ -1664,16 +1676,14 @@ function recoveryGuidanceFromFailure(options: {
 }
 
 function buildRetryDirective(options: {
+  verifierGuidance?: string;
   classification: FailureClassification;
   caseFile: SupervisorCaseFile;
   patches: SupervisorEvidencePatch[];
   runtimeOverlay?: SupervisorRuntimeOverlay;
   requirementEvidenceMapPath?: string;
 }): SupervisorRecoveryEnvelope["retry_directive"] {
-  const derivedGuidance = recoveryGuidanceFromFailure({
-    classification: options.classification,
-    ...(options.runtimeOverlay ? { runtimeOverlay: options.runtimeOverlay } : {})
-  });
+  const derivedGuidance = recoveryGuidanceFromFailure(options);
   const retryGuidance = options.patches.flatMap((patch) => patch.retry_guidance).filter(isAgentFacingGuidance);
   const overlayGuidance = options.runtimeOverlay?.context_repair
     ? [
@@ -1792,6 +1802,7 @@ function renderRecoveryPlanMarkdown(plan: SupervisorRecoveryPlan): string {
 }
 
 function buildRecoveryPlan(options: {
+  verifierGuidance?: string;
   planId: string;
   action: SupervisorActionKind;
   classification: FailureClassification;
@@ -1811,16 +1822,7 @@ function buildRecoveryPlan(options: {
   });
   const conflicts = options.patches.flatMap((patch) => patch.conflicts);
   const mergedClaims = [...new Set(options.patches.flatMap((patch) => patch.claims))];
-  const retryDirective =
-    retryableApplyAction(applyAction)
-      ? buildRetryDirective({
-          classification: options.classification,
-          caseFile: options.caseFile,
-          patches: options.patches,
-          ...(options.runtimeOverlay ? { runtimeOverlay: options.runtimeOverlay } : {}),
-          ...(options.requirementEvidenceMapPath ? { requirementEvidenceMapPath: options.requirementEvidenceMapPath } : {})
-        })
-      : undefined;
+  const retryDirective = retryableApplyAction(applyAction) ? buildRetryDirective(options) : undefined;
 
   return {
     plan_id: options.planId,
@@ -2163,7 +2165,8 @@ export async function runSupervisorRecoveryCycle(options: {
     ? await readFile(options.context_manifest_path, "utf8").catch(() => undefined)
     : undefined;
   // The verifier already supplies the defect and repair guidance for the retry directive.
-  const gatherPlan = canRepairFromVerifier(options) ? { max_parallel: 0, gathers: [] } : options.classification.gather_plan;
+  const verifierGuidance = directVerifierGuidance(options);
+  const gatherPlan = verifierGuidance ? { max_parallel: 0, gathers: [] } : options.classification.gather_plan;
   const gathers = gatherPlan.gathers.slice(0, evidenceConcurrencyCap);
   const evidencePatches = await Promise.all(
     gathers.map((gatherRequest) =>
@@ -2225,6 +2228,7 @@ export async function runSupervisorRecoveryCycle(options: {
   }
 
   let recoveryPlan = buildRecoveryPlan({
+    ...(verifierGuidance ? { verifierGuidance } : {}),
     planId: `${options.intervention_id}__plan`,
     action: options.action,
     classification: options.classification,

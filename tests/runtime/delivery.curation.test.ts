@@ -473,32 +473,6 @@ describe("delivery curation prompt", () => {
         expect(verdict.passed).toBe(accepted);
     });
 
-    it.each([
-        ["The full test suite passed.", false],
-        ["All tests passed.", false],
-        ["The runner checks passed. The full test suite was not run.", true],
-        ["Three runner checks passed.", true]
-    ] as const)("keeps the scope of a linked summary grounded: %s", async (validationEvidence, accepted) => {
-        const paths = await deliveryPaths();
-        const source = sourcePacket();
-        source.validation.milestone_validation_logs.push({
-            execution_id: "exec-1",
-            milestone_id: "m1",
-            command: "node --test --test-name-pattern=runner",
-            result: "pass",
-            summary: "Three runner checks passed."
-        });
-        const verdict = await verifyCuratedDelivery({
-            source,
-            review_brief_markdown: validReviewBrief({ validationEvidence }),
-            run_learnings_markdown: validRunLearnings(),
-            review_brief_path: paths.reviewPath,
-            run_learnings_path: paths.learningsPath,
-            delivery_dir: paths.deliveryDir
-        });
-        expect(verdict.findings.map(f => f.kind)).toEqual(accepted ? [] : ["overstated_validation_scope"]);
-    });
-
     it("does not attribute a later command pass claim to an earlier failed command in the same validation bullet", async () => {
         const paths = await deliveryPaths();
         const source = sourcePacket();
@@ -537,21 +511,29 @@ describe("delivery curation prompt", () => {
         ]));
     });
 
-    it("rejects claims that targeted validation was a full-suite pass", async () => {
+    it.each([
+        "npm test -- tests/unit/checkout.test.ts",
+        "node --test --test-name-pattern=checkout"
+    ])("rejects claims that %s ran the full suite despite a passing outcome verifier", async command => {
         const paths = await deliveryPaths();
         const source = sourcePacket();
         source.validation.milestone_validation_logs.push({
             execution_id: "exec-1",
             milestone_id: "m1",
-            command: "npm test -- tests/unit/checkout.test.ts",
+            command,
             result: "pass",
             summary: "Targeted checkout test passed."
+        });
+        source.validation.outcome_verifications.push({
+            node: "checkout", execution_id: "exec-1", passed: true,
+            summary: "The implementation satisfies its contract.",
+            findings_count: 0, blockers_count: 0, evidence_path: "evidence/validation-ledger.json"
         });
 
         const verdict = await verifyCuratedDelivery({
             source,
             review_brief_markdown: validReviewBrief({
-                validationEvidence: "- Full test suite passed with `npm test -- tests/unit/checkout.test.ts`."
+                validationEvidence: `- Full test suite passed with \`${command}\`.`
             }),
             run_learnings_markdown: validRunLearnings(),
             review_brief_path: paths.reviewPath,

@@ -609,6 +609,7 @@ export function renderHarnessPrompt(invocation: AgentInvocation): string {
       "You are a supervisor diagnostic/audit helper.",
       "Gather read-only evidence for a failed node attempt. Do not change graph intent, acceptance criteria, repo authority, sandbox authority, or declared artifacts.",
       "You may inspect audit/debug evidence because this is a diagnostic helper prompt, not normal worker context.",
+      "Report sandbox_expansion or repo_scope_expansion only when the repair requires additional authority. Record discrepancies in observed capabilities under conflicts.",
       "Your output feeds a retry plan, so prefer concrete, source-backed guidance over generic advice.",
       "",
       "## Gather Request",
