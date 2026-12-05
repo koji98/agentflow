@@ -30,7 +30,7 @@ import {
 import { prepareAgentTools } from "../runtime/tools/setup.js";
 import { startSpawnBroker } from "../runtime/harness/spawn_broker.js";
 import { buildCodexPermissionArgs, codexNetworkAccessEnv } from "../runtime/harness/codex_permissions.js";
-import { buildHarnessSpawnEnv, formatToolContract } from "../runtime/harness/types.js";
+import { buildHarnessSpawnEnv, formatToolContract, renderArtifactTable } from "../runtime/harness/types.js";
 import type { AgentInvocation } from "../runtime/harness/types.js";
 import {
   extractOrientationModeFromStdout,
@@ -854,20 +854,6 @@ function markdownCell(value: string | undefined): string {
   return (value ?? "").replace(/\r?\n/gu, " ").replace(/\|/gu, "\\|").trim();
 }
 
-function renderArtifactTable(metadata: RuntimeMetadata): string[] {
-  const entries = Object.entries(metadata.declared_artifacts).sort(([left], [right]) => left.localeCompare(right));
-  if (entries.length === 0) {
-    return ["No declared artifacts."];
-  }
-  return [
-    "| Name | Write Command | Type | Description |",
-    "| --- | --- | --- | --- |",
-    ...entries.map(([name, definition]) =>
-      `| \`${name}\` | \`af artifact write ${name}\` | ${definition.content_type ? `\`${markdownCell(definition.content_type)}\`` : "auto-detect"} | ${markdownCell(definition.description)} |`
-    )
-  ];
-}
-
 function renderToolSummary(metadata: RuntimeMetadata, node: CompiledExecutableNode | undefined): string[] {
   const cli = node?.cli ?? [];
   const tools = metadata.tools ?? [];
@@ -1232,7 +1218,7 @@ async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
     ...renderManagedContractFailureOrientation(metadata, managedContractFailure),
     "",
     "## Declared Artifacts",
-    ...renderArtifactTable(metadata),
+    ...renderArtifactTable(metadata.declared_artifacts),
     "",
     "## Support",
     ...renderToolSummary(metadata, node),

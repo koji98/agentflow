@@ -7,6 +7,8 @@ Plugins provide two surfaces:
 - workflow nodes that lower into primitive graph subgraphs
 - tool exports that place vetted CLIs on an agent node `PATH`
 
+For a worker using a native MCP server, configure the consuming graph’s harness profile. Codex reads `profiles.<name>.harness_config.codex.mcp_servers`. Select that profile on the agent with `runtime.profile`. The native harness owns discovery and tool calls. Use a plugin CLI when the workflow needs Agentflow’s per-tool grants, credential handling and invocation ledger. [Native MCP example](../technical/runtime-tooling.md#native-mcp-tools)
+
 ## Plugin Resolution
 
 Consumer graph:
@@ -303,7 +305,7 @@ Runtime behavior:
 - Generated tool launchers resolve credentials just before starting the plugin tool subprocess and inject `AGENTFLOW_CREDENTIAL_<SCOPE>_<FIELD>` only into that child process.
 - Generated tool launchers do not resolve credentials for `--help`; they pass non-secret config defaults and append a `Runtime configured defaults` section with secret-looking keys redacted.
 - Missing required credentials are emitted as typed runtime authority requests by Agentflow-owned preflight before the agent runs. Generated launcher credential failures are paired audit logs only; agents, verifier text, stderr, helper prose, and debug files cannot turn credential-looking text into a pause by themselves.
-- The harness prompt includes each tool's description, origin, credential scope names, and configured default keys, but never configured values.
+- The harness prompt includes each callable name, description and plugin export.
 - Tools share the node sandbox.
 
 For the full implementation flow from compiled tool declaration to generated wrapper, launcher, credential resolution, harness prompt, and invocation ledger, see `../technical/runtime-tooling.md`.

@@ -1,3 +1,4 @@
+import type { AuthorityRequest } from "../authority.js";
 import type { RuntimeFailureCode } from "../failure.js";
 
 export const outcomeVerificationFindingSeverities = ["blocker", "high", "medium", "low"] as const;
@@ -25,6 +26,8 @@ export interface OutcomeVerificationVerifierMetadata {
   parse_error?: string;
   raw_response_excerpt?: string;
   failure_code?: RuntimeFailureCode;
+  canceled?: boolean;
+  authority_requests?: AuthorityRequest[];
 }
 
 export interface OutcomeVerificationResult {

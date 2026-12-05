@@ -17,4 +17,6 @@ Use CLI hints for ordinary local tools such as `git`, `rg`, `jq`, `npm`, `node`,
 
 Use managed plugin tools when reuse, credentials, policy, stable I/O, or auditability matter. Plain CLI hints do not get wrappers, credential isolation, config, or ledgers.
 
+For a native Codex MCP tool, define `profiles.<name>.harness_config.codex.mcp_servers` on a dedicated worker profile and select it with `runtime.profile`. Set the server’s `required` flag to `true` when essential to the task and use `enabled_tools` to limit its catalog. Inspect the worker’s `effective_policy` with `validate --show-compiled`. Codex checks the connection at launch. If a verifier needs the result, have the worker return evidence or publish an artifact it can inspect locally.
+
 Only selected skills from a skill source should appear in prompts. If a skill must be used, say so in `intent.acceptance_criteria`; otherwise skills are optional support.

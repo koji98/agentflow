@@ -7,6 +7,7 @@ import type { ResolvedSkill, ResolvedTool } from "../../graph/compiled.js";
 import type { HarnessCapabilities } from "../../graph/harness_capabilities.js";
 import type { EffectiveHarnessConfig } from "../../graph/profiles.js";
 import type { ReasoningEffort } from "../../graph/schema.js";
+import type { NativeToolReceipts } from "../verification/tool_receipts.js";
 import type {
   SupervisorEvidenceGatherKind,
   SupervisorRecoveryEnvelope
@@ -84,6 +85,7 @@ export interface AgentInvocation {
 }
 
 export interface HarnessResult {
+  toolReceipts?: NativeToolReceipts;
   status: "passed" | "failed" | "canceled";
   exitCode: number;
   stdout?: string;
@@ -213,15 +215,6 @@ export function buildHarnessSpawnEnv(
   return merged;
 }
 
-function describeToolOrigin(tool: ResolvedTool): string {
-  switch (tool.source.kind) {
-    case "plugin":
-      return `from plugin "${tool.source.alias}" (tool: ${tool.source.tool})`;
-    default:
-      return "";
-  }
-}
-
 export function formatToolContract(tools: ResolvedTool[] | undefined): string[] {
   if (!tools || tools.length === 0) {
     return [];
@@ -233,19 +226,14 @@ export function formatToolContract(tools: ResolvedTool[] | undefined): string[] 
 
   const lines: string[] = [
     "## Managed Plugin Tools",
-    "These managed plugin CLIs are on PATH. Use a tool only when it directly fits the node task.",
-    "The entries below are selection hints, not full docs; run `<tool> --help` before first use.",
+    "For each relevant CLI on PATH, run `<tool> --help` before first use.",
     "",
-    "| Callable | Description | Usage |",
+    "| Callable | Description | Plugin export |",
     "| --- | --- | --- |"
   ];
 
   for (const tool of sortedTools) {
-    const origin = describeToolOrigin(tool);
-    const description = tool.description
-      ? `${tool.description} Origin: ${origin}.`
-      : `Origin: ${origin}.`;
-    lines.push(`| \`${tool.callable_name}\` | ${description} | Run \`${tool.callable_name} --help\` before first use. |`);
+    lines.push(`| \`${tool.callable_name}\` | ${markdownCell(tool.description)} | ${tool.source.alias}/${tool.source.tool} |`);
   }
 
   return lines;
@@ -258,15 +246,14 @@ function formatSkillContract(skills: ResolvedSkill[] | undefined): string[] {
 
   const lines = [
     "## Optional Skills",
-    "These skills are available for this node. Open the SKILL.md only when it is relevant to the node task.",
-    "If the node contract requires a skill, that requirement appears in the node intent or acceptance criteria.",
+    "Open the relevant SKILL.md when needed.",
     "",
     "| Skill | Description | Open |",
     "| --- | --- | --- |"
   ];
 
   for (const skill of [...skills].sort((left, right) => left.name.localeCompare(right.name))) {
-    lines.push(`| ${skill.name} | ${skill.description} | \`${skill.path}\` |`);
+    lines.push(`| ${markdownCell(skill.name)} | ${markdownCell(skill.description)} | \`${markdownCell(skill.path)}\` |`);
   }
 
   return lines;
@@ -279,73 +266,54 @@ function formatCliContract(cli: CliHint[] | undefined): string[] {
 
   const lines = [
     "## Ambient CLI Hints",
-    "These are normal shell commands available in the environment. They are not managed plugin tools and have no injected config, credentials, wrappers, or invocation ledger.",
     "",
     "| Command | Description |",
     "| --- | --- |"
   ];
 
   for (const hint of [...cli].sort((left, right) => left.cmd.localeCompare(right.cmd))) {
-    lines.push(`| \`${hint.cmd}\` | ${hint.description ?? ""} |`);
+    lines.push(`| \`${markdownCell(hint.cmd)}\` | ${markdownCell(hint.description)} |`);
   }
 
   return lines;
-}
-
-function formatRuntimeCliContract(): string[] {
-  return [
-    "## Task Runtime CLI",
-    "`af` is the task runtime CLI on PATH. Use it to orient, record progress, publish declared artifacts, and check completion readiness.",
-    "",
-    "| Command | Purpose |",
-    "| --- | --- |",
-    "| `af orient` | Read the current node operating picture before material work. |",
-    "| `af milestone add --title <text> --goal <text>` | Declare a meaningful phase of work. |",
-    "| `af milestone log <id> --kind finding\\|decision\\|validation --summary <text>` | Attach evidence to an active or completed milestone. Validation logs also use `--command \"<exact command with args>\"` and `--result pass\\|fail\\|blocked`. |",
-    "| `af milestone complete <id> --evidence <text>` | Close a milestone with evidence for why it is complete. |",
-    "| `af milestone block <id> --blocked-on <text> --recoverable-by <text> --evidence <text>` | Record a true blocker outside this node's ability to resolve. |",
-    "| `af artifact write <name>` | Publish declared artifact content from stdin. |",
-    "| `af complete check` | Verify mechanical readiness before final response; fix any reported incompleteness and rerun. |"
-  ];
 }
 
 function markdownCell(value: string | undefined): string {
   return (value ?? "").replace(/\r?\n/gu, " ").replace(/\|/gu, "\\|").trim();
 }
 
-function artifactWriteCommand(name: string): string {
-  return `af artifact write ${name}`;
-}
-
-function describeSandbox(sandbox: AgentInvocation["sandbox"]): string {
-  switch (sandbox) {
-    case "read-only":
-      return "read only; no workspace or artifact writes.";
-    case "workspace-write":
-      return "edit this workspace and publish artifacts through the task runtime; no out-of-scope writes.";
-    case "danger-full-access":
-      return "full filesystem and command access.";
+export function renderArtifactTable(artifacts: Record<string, ArtifactDefinition>): string[] {
+  const entries = Object.entries(artifacts).sort(([left], [right]) => left.localeCompare(right));
+  if (entries.length === 0) {
+    return ["No declared artifacts."];
   }
+  return [
+    "| Name | Write Command | Type | Description |",
+    "| --- | --- | --- | --- |",
+    ...entries.map(([name, artifact]) => {
+      const file = artifact.from === "workspace" ? ` (workspace file \`${markdownCell(artifact.path)}\`)` : "";
+      const type = artifact.content_type ? `\`${markdownCell(artifact.content_type)}\`` : "auto-detect";
+      return `| \`${name}\` | \`af artifact write ${name}\` | ${type} | ${markdownCell(artifact.description)}${file} |`;
+    })
+  ];
 }
 
 function formatArtifactContract(
   artifacts: Record<string, ArtifactDefinition>,
-  _outputDir: string,
-  _repoPath: string,
-  sandbox: AgentInvocation["sandbox"]
+  sandbox: AgentInvocation["sandbox"],
+  heading = "## Declared Artifacts"
 ): string[] {
-  const entries = Object.entries(artifacts).sort(([left], [right]) => left.localeCompare(right));
-
-  if (entries.length === 0) {
+  if (Object.keys(artifacts).length === 0) {
     return [
-      "## Declared Artifacts",
-      "No declared handoff artifacts. The runtime still captures your final response as `agent_response`."
+      heading,
+      "Your final response is the handoff (`agent_response`)."
     ];
   }
 
   if (sandbox === "read-only") {
+    const entries = Object.entries(artifacts).sort(([left], [right]) => left.localeCompare(right));
     return [
-      "## Declared Artifacts",
+      heading,
       "This node has declared artifacts, but the read-only sandbox prevents file writes.",
       "- Treat this as a blocker and explain it instead of attempting writes.",
       ...entries.map(([name, artifact]) => `- \`${name}\` (from \`${artifact.from}\`): ${artifact.description}`)
@@ -353,14 +321,10 @@ function formatArtifactContract(
   }
 
   return [
-    "## Declared Artifacts",
-    "Names/descriptions are binding. Use each table command; append `--file <path>` for existing files/binaries.",
+    heading,
+    "Names/descriptions are binding. Publish each from stdin or with `--file <path>`.",
     "",
-    "| Name | Write Command | Type | Description |",
-    "| --- | --- | --- | --- |",
-    ...entries.map(([name, artifact]) =>
-      `| \`${name}\` | \`${artifactWriteCommand(name)}\` | ${artifact.content_type ? `\`${markdownCell(artifact.content_type)}\`` : "auto-detect"} | ${markdownCell(artifact.description)} |`
-    )
+    ...renderArtifactTable(artifacts)
   ];
 }
 
@@ -372,7 +336,7 @@ function formatWorkspaceContract(invocation: AgentInvocation): string[] {
   ];
 
   if (invocation.sandbox === "read-only") {
-    lines.push(`- ${describeSandbox(invocation.sandbox)} Inspect and report only.`);
+    lines.push("- Inspect and report only.");
   }
 
   return lines;
@@ -450,9 +414,7 @@ function formatSupervisorRecoveryEnvelope(invocation: AgentInvocation): string[]
   const directive = envelope.retry_directive;
   return [
     "## Supervisor Recovery Case",
-    "Run `af orient` before material work; it contains the detailed retry orientation, attempt memory, preserve/discard guidance, and validation focus.",
-    "Recovery context pointer: `supervisor_recovery_envelope`.",
-    "Continue from the selected recovery boundary without changing the original node contract.",
+    "Use `af orient` for what to preserve, discard and verify at this recovery boundary.",
     "",
     `- Classification: \`${envelope.classification}\``,
     `- Resume point: \`${envelope.resume_point}\``,
@@ -473,21 +435,13 @@ function formatContextContract(invocation: AgentInvocation, target: "task" | "ev
   ];
 }
 
-function formatOperatingBrief(invocation: AgentInvocation): string[] {
-  const hasSupervisorRecoveryEnvelope = Boolean(invocation.supervisorRecoveryEnvelope);
+function formatOperatingBrief(): string[] {
   return [
     "## Operating Brief",
-    "`af` is the task runtime CLI. Run `af orient` before material work and whenever the goal, context, artifact expectations, retry state, or next action becomes unclear; rerun after compaction, a long pause, or drift.",
-    hasSupervisorRecoveryEnvelope
-      ? "This is a retry; detailed recovery orientation, preserve/discard guidance, and validation focus live in `af orient`."
-      : "- Plan narrowly; substantial planning belongs in a milestone.",
-    "- Satisfy the task contract, not only the visible tests; handle edge cases directly implied by the goal, acceptance criteria, and local code.",
-    "- Keep edits scoped; add/edit tests only when the task asks or repo contract expects them.",
-    '- Log substantial plans, findings, decisions, and validation with `af milestone add`/`af milestone log`; quote command evidence as one `--command "..."` value; use existing milestones for late evidence.',
-    "- Publish declared artifacts with `af artifact write <name>` or `af artifact write <name> --file <path>`.",
-    "- Use `af --help` when needed; prefer exact task commands before fallbacks.",
-    "- Before final response, run `af complete check`; if incomplete, repair and rerun it until ready or truly blocked. When ready, stop and respond. Do not paste raw/stale check JSON into deliverables.",
-    "- If the same tactic fails twice with the same symptom, change strategy. Stop early only for a concrete blocker and block the active milestone with evidence."
+    "Run `af orient` before material work. Refresh after compaction or when unsure. See `af --help` for syntax.",
+    '- Use `af milestone add` for substantive work. Record findings and observed validation with `af milestone log`, quoting the full `--command "..."`. Close milestones with evidence.',
+    "- Change tactics if a failure repeats. Block a milestone with evidence only when you cannot proceed.",
+    "- Before final response, run `af complete check`. Resolve gaps and rerun until ready or blocked. Return the requested response."
   ];
 }
 
@@ -720,11 +674,13 @@ export function renderHarnessPrompt(invocation: AgentInvocation): string {
     const agentFacingAttemptEvidence = repair.previousAttemptEvidencePaths.filter((path) =>
       !path.replace(/\\/gu, "/").includes("/human-debug/")
     );
+    const missingArtifacts = Object.fromEntries(repair.missingArtifacts.map((artifact) => [
+      artifact.name, invocation.artifacts[artifact.name] ?? artifact
+    ]));
 
     return [
       "## Role",
-      "You are repairing one previously executed graph node. Do not redo unrelated work.",
-      "Your only job is to produce the missing declared artifacts through the task runtime.",
+      "Repair only the missing artifacts. Reuse prior work after checking it against each description.",
       "",
       ...formatNodeTask(invocation, {
         title: "Repair Task",
@@ -737,14 +693,7 @@ export function renderHarnessPrompt(invocation: AgentInvocation): string {
       ...(graphContext.length > 0 ? [""] : []),
       ...formatWorkspaceContract(invocation),
       "",
-      "## Missing Artifacts",
-      ...repair.missingArtifacts.flatMap((artifact) => [
-        `- \`${artifact.name}\``,
-        `  - from: \`${artifact.from}\``,
-        `  - declared path: \`${artifact.path}\``,
-        `  - write command: \`${artifactWriteCommand(artifact.name)}\``,
-        `  - expected content: ${artifact.description}`
-      ]),
+      ...formatArtifactContract(missingArtifacts, invocation.sandbox, "## Missing Artifacts"),
       "",
       "## Available Evidence",
       `- Repair brief: ${repair.repairBriefPath}`,
@@ -758,26 +707,11 @@ export function renderHarnessPrompt(invocation: AgentInvocation): string {
       `- Repair attempt: ${repair.repairAttempt} of ${repair.maxAttempts}`,
       "",
       ...formatContextContract(invocation, "repair task"),
-      "",
-      ...formatRuntimeCliContract(),
-      "",
-      ...formatArtifactContract(invocation.artifacts, invocation.outputDir, invocation.repoPath, invocation.sandbox),
       ...(skillContract.length > 0 ? ["", ...skillContract] : []),
       ...(cliContract.length > 0 ? ["", ...cliContract] : []),
       ...(toolContract.length > 0 ? ["", ...toolContract] : []),
       "",
-      "## Repair Instructions",
-      ...(invocation.sandbox === "read-only"
-        ? [
-            "- Inspect the workspace, context, repair brief, and agent-facing evidence pointers as needed.",
-            "- The read-only sandbox cannot produce missing artifacts. Report the concrete blocker without claiming repair success.",
-            "- Do not attempt artifact writes, source edits, or mutating shell commands."
-          ]
-        : [
-            "- Run `af orient`, create a repair milestone, inspect only evidence needed to repair the missing artifact, publish each missing artifact with the exact command listed above, complete the milestone with evidence, then run `af complete check`.",
-            "- If artifact content exists in prior evidence, use it only after checking it still satisfies the current artifact description.",
-            "- Finish only after every missing artifact exists and `af complete check` reports ready."
-          ])
+      ...formatOperatingBrief()
     ].join("\n");
   }
 
@@ -794,10 +728,7 @@ export function renderHarnessPrompt(invocation: AgentInvocation): string {
   return [
     "## Role",
     "You are working one graph node as part of a larger mission.",
-    hasSupervisorRecoveryEnvelope
-      ? "The node task still controls; use the supervisor recovery case without changing the contract."
-      : "The node success contract controls; graph context explains the larger mission and is not permission to expand scope.",
-    "The runner and CLI support your work; they are not the work target.",
+    "Meet this node's success contract, including implied edge cases. Keep changes within its scope.",
     "",
     ...nodeTask,
     "",
@@ -813,13 +744,14 @@ export function renderHarnessPrompt(invocation: AgentInvocation): string {
     ...(skillContract.length > 0 ? ["", ...skillContract] : []),
     ...(cliContract.length > 0 ? ["", ...cliContract] : []),
     ...(toolContract.length > 0 ? ["", ...toolContract] : []),
-    ...formatArtifactContract(invocation.artifacts, invocation.outputDir, invocation.repoPath, invocation.sandbox),
-    ...(hasSupervisorRecoveryEnvelope
+    "",
+    ...formatArtifactContract(invocation.artifacts, invocation.sandbox),
+    ...(hasSupervisorRecoveryEnvelope && Object.keys(invocation.artifacts).length > 0
       ? [
           "- Prior attempt artifacts are evidence only. This retry must publish every current-attempt declared artifact before finishing."
         ]
       : []),
     "",
-    ...formatOperatingBrief(invocation)
+    ...formatOperatingBrief()
   ].join("\n");
 }

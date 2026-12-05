@@ -682,6 +682,30 @@ async function writeEvidencePatch(options: {
   return patch;
 }
 
+function canRepairFromVerifier(options: {
+  classification: FailureClassification;
+  attempt: RuntimeNodeAttempt;
+  repeated_fingerprint_count: number;
+  causal_context?: SupervisorCausalContext;
+}): boolean {
+  const target = options.causal_context?.selected_target;
+  if (
+    options.classification.class !== "semantic_misalignment" ||
+    !options.classification.retryable ||
+    options.repeated_fingerprint_count !== 1 ||
+    target?.operation !== "repair_current_node" ||
+    target.target_compiled_id !== options.attempt.compiled_id ||
+    target.requires_investigation
+  ) return false;
+
+  const verdict = options.attempt.metadata.outcome_verification;
+  if (!isRecord(verdict) || verdict.passed !== false || !Array.isArray(verdict.blockers) || verdict.blockers.length !== 1) return false;
+  const [blocker] = verdict.blockers;
+  return isRecord(blocker) && blocker.category === "incorrect_output" &&
+    typeof blocker.evidence === "string" && blocker.evidence.trim().length > 0 &&
+    typeof blocker.recommendation === "string" && blocker.recommendation.trim().length > 0;
+}
+
 function selectApplyAction(options: {
   action: SupervisorActionKind;
   classification: FailureClassification;
@@ -2138,7 +2162,9 @@ export async function runSupervisorRecoveryCycle(options: {
   const contextManifest = options.context_manifest_path
     ? await readFile(options.context_manifest_path, "utf8").catch(() => undefined)
     : undefined;
-  const gathers = options.classification.gather_plan.gathers.slice(0, evidenceConcurrencyCap);
+  // The verifier already supplies the defect and repair guidance for the retry directive.
+  const gatherPlan = canRepairFromVerifier(options) ? { max_parallel: 0, gathers: [] } : options.classification.gather_plan;
+  const gathers = gatherPlan.gathers.slice(0, evidenceConcurrencyCap);
   const evidencePatches = await Promise.all(
     gathers.map((gatherRequest) =>
       writeEvidencePatch({
@@ -2415,7 +2441,7 @@ export async function runSupervisorRecoveryCycle(options: {
       repeated_fingerprint_count: options.repeated_fingerprint_count,
       symptom_compiled_id: options.node.compiled_id,
       symptom_execution_id: options.attempt.execution_id,
-      gather_plan: options.classification.gather_plan,
+      gather_plan: gatherPlan,
       recovery_plan: {
         plan_id: recoveryPlan.plan_id,
         apply_action: recoveryPlan.apply_action,

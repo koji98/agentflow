@@ -17,7 +17,7 @@ Graph JSON is prompt source code. Prompt-facing fields should contain only the r
 | `support.skills` and capability skills | Optional skills table with skill name, description, and `SKILL.md` path. | Skills are optional support. Do not rely on skill presence to make a requirement mandatory. |
 | capability `cli` | Ambient CLI hints table. | Use for ordinary commands the agent may run; required command evidence belongs in acceptance criteria or managed criteria. |
 | managed `tools` | Managed plugin tool table with callable, description, and `--help` reminder. | Use only for reusable audited tools, credential isolation, policy, or stable I/O. |
-| declared `artifacts` | Declared artifact table, byte-safe artifact contract, and verifier evidence row. | Any downstream or human handoff must be a declared artifact; final response alone is not durable. Add `content_type` when the expected format matters, such as JSON, screenshots, PDFs, traces, or archives. |
+| declared `artifacts` | Declared artifact table, byte-safe artifact contract, and verifier evidence row. | A read-only worker hands off its captured final response through `producer_id.agent_response`. For named files, declare an artifact on a writable producer and set `content_type` when the format matters. |
 
 ## AI-Backed Node Shapes
 

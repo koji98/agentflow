@@ -125,6 +125,68 @@ process.kill(process.pid, "SIGKILL");
 }
 
 describe("codex cli harness", () => {
+  it.each(["answer file", "stream only", "failed turn"])("keeps MCP payloads private and handles the %s", async mode => {
+    const dir = await mkdtemp(join(tmpdir(), "agentflow-mcp-events-"));
+    try {
+      const item = {
+        id: "item_2", type: "mcp_tool_call", server: "sample_palette", tool: "sample_color",
+        arguments: { query: "private-argument" }, status: "completed", error: null,
+        result: {
+          content: [{ type: "text", text: '{"sample":"private-result","receipt":"sample-19"}' }],
+          structured_content: null
+        }
+      };
+      const answer = '{"receipt":"sample-19"}';
+      const failed = mode === "failed turn";
+      const events = [
+        { type: "thread.started", thread_id: "thread-1" },
+        { type: "item.started", item: { ...item, status: "in_progress" } },
+        { type: "item.completed", item },
+        { type: "item.completed", item: { ...item, status: "failed", error: { message: "private-error" } } },
+        { type: "item.completed", item: { type: "agent_message", text: mode === "stream only" ? answer : "Progress" } },
+        failed ? { type: "turn.failed", error: { message: "provider request failed" } } : { type: "turn.completed" }
+      ].map(event => JSON.stringify(event)).join("\n");
+      const binary = join(dir, "codex.mjs");
+      await writeFile(binary, `#!/usr/bin/env node
+import {writeFileSync} from "node:fs";
+if (!process.argv.includes("--json")) process.exit(1);
+if (${mode === "answer file"}) writeFileSync(process.argv[process.argv.indexOf("--output-last-message")+1], ${JSON.stringify(answer)});
+const events = ${JSON.stringify(events)};
+process.stdin.resume();
+for (let i=0; i<events.length; i+=83) {
+  process.stdout.write(events.slice(i, i+83));
+  await new Promise(resolve=>setTimeout(resolve, 1));
+}
+process.exitCode = ${failed ? 1 : 0};
+`, { mode: 0o755 });
+      const live: string[] = [];
+      const result = await createCodexCliHarness({ binary }).run({
+        runId: "run", executionId: "attempt", promptKind: "agent", repoAlias: "main", repoPath: dir,
+        harnessConfig: { isolation: "inherit_user", codex: { mcp_servers: { sample_palette: { command: "palette" } } } },
+        sandbox: "read-only", model: "auto", nodeGoal: "Return the receipt.",
+        contextPacketPath: join(dir, "packet"), contextManifestPath: join(dir, "manifest"), contextManifest: "",
+        outputDir: join(dir, "outputs"), artifacts: {}, timeoutSec: 10, signal: undefined,
+        onStdoutChunk: chunk => live.push(chunk), onStderrChunk: chunk => live.push(chunk)
+      });
+      expect(result.status).toBe(failed ? "failed" : "passed");
+      expect(result.exitCode).toBe(failed ? 1 : 0);
+      expect(result.stdout).toBe(failed ? undefined : answer);
+      expect(result.outputJson).toEqual(failed ? undefined : { receipt: "sample-19" });
+      if (failed) expect(result.metadata?.error).toBe("provider request failed");
+      expect(live.join("")).toContain("thread-1");
+      expect(result.toolReceipts).toMatchObject({
+        runId: "run", executionId: "attempt", omitted: 0,
+        calls: [
+          { source: "codex_mcp", server: item.server, tool: item.tool, status: "completed" },
+          { source: "codex_mcp", server: item.server, tool: item.tool, status: "failed" }
+        ]
+      });
+      expect(JSON.stringify(result) + live.join("")).not.toMatch(/private-(argument|result|error)/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     ["read-only", ":read-only"],
     ["workspace-write", ":workspace"],
@@ -250,6 +312,7 @@ describe("codex cli harness", () => {
       expect(argv).toContain(`permissions.agentflow_judge_permissions={ extends = ":read-only", network = { enabled = ${networkAccess} } }`);
       expect(argv.join(" ")).not.toContain("danger-full-access");
       expect(argv.join(" ")).not.toContain("must-not-run");
+      expect(argv).not.toContain("--json");
       expect(argv).not.toContain("--add-dir");
       expect(argv).not.toContain("--sandbox");
       expect(argv).toEqual(expect.arrayContaining(["--ignore-user-config", "--ignore-rules"]));
@@ -441,6 +504,7 @@ describe("codex cli harness", () => {
         ])
       );
       expect(argv).not.toContain("mcp_servers={}");
+      expect(argv).not.toContain("--json");
       expect(argv).not.toContain("--ignore-user-config");
       expect(argv).not.toContain("--ignore-rules");
       expect(argv).not.toContain("plugins={}");

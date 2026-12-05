@@ -32,6 +32,17 @@ The verifier receives:
 
 Text artifact prompt contents are truncated above a fixed byte budget. Truncation is reported in the verifier metadata via `truncated_artifacts` so reviewers know the verifier judged from a partial view. Non-text artifacts are never inlined or base64 encoded; the verifier judges their presence and relevance from metadata, pointers, completion-packet facts, and worker-provided milestone or handoff evidence. Workspace diffs are not inlined by default; the verifier receives the changed-file count and artifact paths, and should read the full diff only when investigating a concrete contradiction.
 
+### Evidence from tool calls
+
+When a worker reports a value from a tool, the judge can compare it with the result of the relevant call. The verifier prompt includes a short record of observed calls from the current attempt when available. This handoff gives the judge no additional tool permissions.
+
+- For workers with MCP servers configured in `harness_config.codex.mcp_servers`, Agentflow requests the [Codex CLI JSON event stream](https://learn.chatgpt.com/docs/non-interactive-mode). It records completed and failed `mcp_tool_call` events in memory with the run and execution IDs. Direct MCP events in the worker diagnostics retain the server, tool and status. Launches relying entirely on inherited user configuration keep their usual output mode and supply no native call records.
+- For plugin CLI tools, Agentflow reads the existing wrapper log under the attempt's `human-debug/tools/` directory. It selects granted tools with matching run and execution IDs, excludes help requests, and uses the recorded exit code. The log is local and potentially writable by the worker. A successful exit alone gives limited evidence about the operation.
+
+The runtime examines small JSON objects from successful results for short scalar values. `matched` identifies values also present as whole tokens in the response or declared artifact excerpts shown to the verifier. `absent_from_excerpts` names fields whose values occur nowhere in those excerpts, even as substrings. For example, when an exact receipt ID is required, a submitted UUID and an absent receipt value can establish a mismatch if the relevant call and complete answer are both in view. The judge must check which call, claim and field correspond. Formatting, truncated excerpts, omitted calls and other representations can limit the comparison.
+
+The summary retains at most eight calls per source, six fields per call and about 4 KiB of call records. It omits arguments, raw errors, opaque content, credential-like fields and values absent from the excerpts. The existing plugin debug files, worker messages and shell diagnostics can still contain sensitive data. Missing evidence is inconclusive. Verifying a durable external effect requires an independent observation of that effect.
+
 ## Verification Posture
 
 The verifier leans passing unless it has strong, concrete, actionable blocker evidence. Ambiguous, incomplete, or lower-confidence evidence should usually become a non-blocker finding rather than a retry.
@@ -84,7 +95,11 @@ The parser tolerates the JSON block being surrounded by an opening or closing fe
 - JSON that does not validate against the schema (wrong types, missing required fields, invalid `severity` values).
 - Semantically inconsistent verdicts (e.g. `passed: true` while `findings` contain a `blocker`).
 
-When the parser rejects a response, the verifier is invoked again up to a bounded retry budget. If it still cannot parse, the engine writes a fail-closed result with a `verifier_unparseable` blocker and surfaces the raw response excerpt in the verifier metadata.
+After a launch failure, an unsuccessful exit, or an unreadable verdict, the runtime can call the verifier again with the same prompt. Each call has its own output directory. The runtime allows up to three calls, waiting 250 ms before the second and 1 s before the third. Each call gets the smaller of its configured timeout (capped at 600 s) and the remaining allowance. The allowance for all calls and waits is twice that capped timeout plus 250 ms. Process shutdown and file writes can take additional time. Cancellation, a typed authority request, or a harness reporting an unavailable or unsupported configuration ends local retries immediately.
+
+For an agent node, each scheduled retry emits `verification.retry`. Local retries leave the shared supervisor intervention budget intact. If the verifier still cannot return a verdict, the runtime persists the failure and call count in `runtime/verifier.json`. The run stops before any automatic retry of the worker or its enclosing repeat. A trusted authority request follows the supervisor's approval path. A parsed verdict goes directly to the engine for the decision described below.
+
+If preparing the verifier prompt or saving the verifier's files fails, the engine retains the completed worker's artifacts and stops automatic recovery. When the attempt record can still be written, it includes `verifier_unavailable` and the error. Verifier files may be incomplete. Inspect the attempt result before starting another run.
 
 ## Persistence
 
@@ -101,13 +116,13 @@ The attempt's metadata records the verifier result as `outcome_verification` so 
 
 After an `agent` attempt's harness exits clean, the engine builds and persists `runtime/completion-packet.json`. If the packet is `incomplete` or `blocked`, the engine records the packet on attempt metadata and routes the attempt through supervisor recovery without invoking the semantic verifier. If the packet is `ready_for_verification`, the engine emits `verification.started`, calls `runOutcomeVerification`, emits `verification.completed`, and also emits `outcome.verified` with `passed`, `findings_count`, `blockers_count`, `verifier_harness`, `parse_status`, `duration_ms`, and the on-disk `verify_outcome_path`.
 
-If completion is incomplete, the classifier treats it as `completion_contract_failure` and retries the responsible node with concrete missing evidence. A `blocked` completion packet is valid only when it carries trusted typed `AuthorityRequest` entries; otherwise blockers remain `incomplete` and recover or fail contractually. If the verifier rejects a mechanically ready packet, the engine sets `result.outcome = "failed"`, attaches the verifier payload to `result.result.outcome_verification`, and falls through to the supervisor recovery path. The classifier treats ordinary verifier rejections as `semantic_misalignment`; structured verifier categories can route specific cases such as `missing_dependency_docs`, `unprovable_requirement`, `graph_contract_gap`, `workspace_pollution`, `policy_or_scope_risk`, and `non_recoverable_contract`. Verifier summaries and prose remain evidence only. Verification substrate failures use structured `failure_code: "verification_substrate_failure"` and route to `rerun_verification`, preserving completed worker output unless a later structured verdict identifies an actual work defect. The recovery loop writes a case file, gathers semantic/local/external evidence as needed, merges a recovery plan, writes attempt memory, and injects a `SupervisorRecoveryEnvelope` into the next attempt while preserving the original node contract.
+If completion is incomplete, the classifier treats it as `completion_contract_failure` and retries the responsible node with concrete missing evidence. A `blocked` completion packet is valid only when it carries trusted typed `AuthorityRequest` entries; otherwise blockers remain `incomplete` and recover or fail contractually. If the verifier rejects a mechanically ready packet, the engine sets `result.outcome = "failed"`, attaches the verifier payload to `result.result.outcome_verification`, and falls through to the supervisor recovery path. The classifier treats ordinary verifier rejections as `semantic_misalignment`; structured verifier categories can route specific cases such as `missing_dependency_docs`, `unprovable_requirement`, `graph_contract_gap`, `workspace_pollution`, `policy_or_scope_risk`, and `non_recoverable_contract`. Verifier summaries and prose remain evidence only. The recovery loop writes a case file, gathers semantic/local/external evidence as needed, merges a recovery plan, writes attempt memory, and injects a `SupervisorRecoveryEnvelope` into the next attempt while preserving the original node contract.
 
 If the relevant supervisor action budget is exhausted, the run fails with the recovery classification and the failed verifier verdict in the delivery package.
 
 ## Resume Safety
 
-Verifier verdicts are file-backed under the attempt directory. Resumed runs reuse a previously verified attempt's verdict directly; the verifier is not re-invoked for an attempt that already produced `runtime/verifier.json`.
+Resume uses persisted node state to preserve completed work. The verdict under the attempt directory records what the verifier observed. An attempt interrupted before completion or selected for a manual retry can run its worker again. Inspect its output and any external effects before resuming.
 
 ## What This Replaces
 

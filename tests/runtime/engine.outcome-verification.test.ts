@@ -16,6 +16,9 @@ import {
     resolveExecutionRuntimeSupervisorDirectory,
     resolveExecutionRuntimeVerifierPath
 } from "../../src/artifacts/paths.js";
+import { createAttemptRegistry, openNodeAttempt } from "../../src/runtime/attempts.js";
+import { runOutcomeVerification } from "../../src/runtime/verification/verifier.js";
+import { createAuthorityRequest } from "../../src/runtime/authority.js";
 import { runCompiledGraph } from "../../src/runtime/core/engine.js";
 import { createResumedRuntimeSession } from "../../src/runtime/resume.js";
 import { readExecutionManifest } from "../../src/artifacts/reader.js";
@@ -429,7 +432,7 @@ describe("runtime engine outcome verification", () => {
         expect(verifierPrompt).toContain("Workspace diffs are audit/provenance evidence.");
         expect(verifierPrompt).toContain("Diff excerpt: (not inlined by default");
         expect(verifierPrompt).not.toContain("misleading workspace diff body");
-        expect(verifierPrompt).toContain("Prefer investigative recommendations over restating blockers.");
+        expect(verifierPrompt).toContain("Explain how a retry could demonstrate recovery.");
         expect(verifierPrompt).toContain("ambiguous_configuration_mismatch");
         expect(verifierPrompt).toContain("irreducible_external_blocker");
         const attempt = run.attempts.find((entry) => entry.authored_id === "publish_pr");
@@ -442,13 +445,15 @@ describe("runtime engine outcome verification", () => {
         expect(payload.verifier_metadata.decision_log_count).toBe(1);
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("retries the agent once when the verifier rejects, then passes after a corrected attempt", async () => {
+    it("routes an actionable verifier defect to the worker without another helper decision", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-fail-then-pass-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run");
         await mkdir(repoDir, { recursive: true });
         await initGitRepo(repoDir);
         const graph = makeAgentGraph("verify-fail-then-pass");
+        graph.supervision.max_total_interventions = 1;
+        let helperCalls = 0;
         let agentCalls = 0;
         let verifierCalls = 0;
         const harness = buildHarness(async (invocation) => {
@@ -462,12 +467,10 @@ describe("runtime engine outcome verification", () => {
                     : passingVerification("Verifier accepts the corrected attempt."));
             }
             if (invocation.promptKind === "supervisor_evidence") {
-                return harnessOk(invocation, JSON.stringify({
-                    claims: ["Verifier rejection is actionable without changing the graph contract."],
-                    retry_guidance: ["Fix the incorrect output before the next handoff."],
-                    conflicts: [],
-                    confidence: "high"
-                }));
+                helperCalls++;
+                return { status: "passed", exitCode: 0, outputJson: {
+                    authority_findings: [{ kind: "sandbox_expansion", summary: "Sandbox capability was observed. The repair requires only local execution.", evidence: [] }]
+                } };
             }
             agentCalls += 1;
             await writeFile(join(invocation.outputDir, "agent-response.md"), `Agent attempt ${agentCalls}\n`, "utf8");
@@ -481,6 +484,7 @@ describe("runtime engine outcome verification", () => {
         });
         expect(run.outcome).toBe("passed");
         expect(agentCalls).toBe(2);
+        expect(helperCalls).toBe(0);
         expect(verifierCalls).toBe(2);
         const verifiedEvents = run.events.filter((event) => event.type === "outcome.verified");
         expect(verifiedEvents.map((event) => (event.payload as {
@@ -489,7 +493,7 @@ describe("runtime engine outcome verification", () => {
             false,
             true
         ]);
-        expect(run.state.supervisor.intervention_count).toBeGreaterThanOrEqual(1);
+        expect(run.state.supervisor.intervention_count).toBe(1);
         const implementAttempts = run.attempts.filter((attempt) => attempt.authored_id === "implement");
         expect(implementAttempts.map((attempt) => attempt.outcome)).toEqual(["failed", "passed"]);
         const failingAttempt = implementAttempts[0]!;
@@ -503,6 +507,127 @@ describe("runtime engine outcome verification", () => {
             expect(planText).toContain("Agent claimed success but the work is wrong.");
         }
         await rm(tempRoot, { recursive: true, force: true });
+    });
+    it.each([
+        { budget: 0, expected: "passed", calls: 3 },
+        { budget: 3, expected: "failed", calls: 3 },
+        { budget: 3, expected: "paused", calls: 1 },
+        { budget: 3, expected: "canceled", calls: 1 },
+        { budget: 3, expected: "failed", calls: 1, obstruct: "verdict" },
+        { budget: 3, expected: "failed", calls: 0, obstruct: "prompt" }
+    ])("keeps verifier recovery local to a parallel repeat worker ($expected after $calls verifier calls)", async ({ budget, expected, calls, obstruct }) => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-verifier-retry-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = compileGraph({
+                version: "1", graph_id: "verifier-retry",
+                profiles: { default: { harness: "codex-cli" } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" },
+                graph: { type: "sequence", id: "root", steps: [
+                    { type: "repeat", id: "review", max_attempts: 2, until: { node: "gate" },
+                      body: { type: "sequence", id: "body", steps: [
+                          { type: "exec", id: "start", command: process.execPath, args: ["--version"] },
+
+                          { type: "parallel", id: "pair", steps: [
+                              { type: "agent", id: "once" },
+                              { type: "exec", id: "sibling", command: process.execPath, args: ["--version"] }
+                          ] },
+                          { type: "check", id: "gate", check_kind: "deterministic", command: process.execPath, args: ["--version"] }
+                      ] } },
+                    { type: "exec", id: "finish", command: process.execPath, args: ["--version"] }
+                ] }
+            });
+            graph.supervision.max_total_interventions = budget;
+            const prompts: string[] = [];
+            const directories = new Set<string>();
+            let workers = 0;
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "outcome_verification") {
+                    prompts.push(invocation.rubric!);
+                    directories.add(invocation.outputDir);
+                    if (obstruct) return harnessOk(invocation, passingVerification());
+                    if (expected === "canceled") return { status: "canceled", exitCode: 1 };
+                    if (expected === "paused") return {
+                        status: "failed", exitCode: 1,
+                        metadata: { authority_requests: [createAuthorityRequest({
+                            kind: "missing_harness_auth", source: "harness", summary: "Verifier needs authentication."
+                        })] }
+                    };
+                    if (expected === "failed" || prompts.length <= 2) throw new Error("Verifier service interrupted.");
+                    return harnessOk(invocation, passingVerification());
+                }
+                if (invocation.promptKind === "supervisor_evidence") return harnessOk(invocation, "{}");
+                workers++;
+                await writeFile(join(repo, "receipt"), "operation completed", { flag: "wx" });
+                const executionDir = join(invocation.outputDir, "..");
+                if (obstruct === "verdict") await mkdir(resolveExecutionRuntimeVerifierPath(executionDir), { recursive: true });
+                if (obstruct === "prompt") await mkdir(join(resolveExecutionHumanDebugVerifierDirectory(executionDir), "prompt.md"), { recursive: true });
+                return harnessOk(invocation, "Operation completed.");
+            });
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                executors: { exec: async ({node, signal}) => {
+                    if (node.authored_id === "sibling" && expected === "failed" && !obstruct) {
+                        if (!signal?.aborted) await new Promise(resolve => signal!.addEventListener("abort", resolve, { once: true }));
+                        return { status: "failed", outcome: "failed", result: {}, stdout: "", stderr: "Interrupted" };
+                    }
+                    return { status: "passed", outcome: "passed", result: {}, stdout: "", stderr: "" };
+                } },
+                harnesses: { "codex-cli": harness }
+            });
+            expect(run.events.filter(event => event.type === "repeat.iteration.started")).toHaveLength(1);
+            expect(workers).toBe(1);
+            expect(prompts).toHaveLength(calls);
+            expect(new Set(prompts).size).toBe(calls ? 1 : 0);
+            expect(run.outcome).toBe(expected);
+            expect(directories.size).toBe(calls);
+            expect(run.events.filter(event => event.type === "verification.retry")).toHaveLength(Math.max(0, calls - 1));
+            expect(run.attempts.some(attempt => attempt.authored_id === "finish")).toBe(expected === "passed");
+            const spent = expected === "paused" ? 1 : 0;
+            expect(run.state.supervisor.intervention_count).toBe(spent);
+            expect(run.state.supervisor.budget_remaining.max_total_interventions).toBe(budget - spent);
+            const worker = run.attempts.find(attempt => attempt.authored_id === "once")!;
+            if (obstruct) {
+                const error = expect.stringContaining(obstruct === "verdict" ? "verifier.json" : "prompt.md");
+                expect(JSON.parse(await readFile(worker.result_path!, "utf8"))).toMatchObject({ failure_code: "verifier_unavailable", error });
+                expect(await readFile(worker.artifacts.agent_response!, "utf8")).toContain("Operation completed.");
+                expect(run.events.find(event => event.type === "verification.completed")?.payload).toMatchObject({ passed: false, summary: error });
+                expect(run.events.some(event => event.type === "outcome.verified")).toBe(false);
+                return;
+            }
+            const verdict = JSON.parse(await readFile(resolveExecutionRuntimeVerifierPath(worker.execution_dir), "utf8"));
+            expect(verdict.verifier_metadata.attempt_count).toBe(calls);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+    it("caps local verifier retries at the original two-call time allowance", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-verifier-window-"));
+        try {
+            const graph = makeAgentGraph("time-allowance");
+            const node = graph.nodes[0]!;
+            if (node.kind !== "agent") throw new Error("Expected worker");
+            const attempt = openNodeAttempt(createAttemptRegistry(), node, root);
+            let clock = 0;
+            const timeouts: number[] = [];
+            const harness = buildHarness(async invocation => {
+                timeouts.push(invocation.timeoutSec);
+                clock += 4_000;
+                return harnessOk(invocation, "invalid");
+            });
+            const result = await runOutcomeVerification({
+                graph, node, attempt, workspacePath: root, outputDir: root, contextPacketPath: "", contextManifestPath: "",
+                contextManifest: "", declaredArtifactPaths: {}, harness, runId: "fixture",
+                supervisorPolicy: { ...graph.supervisor_effective_policy!, timeout_sec: 4 }, now: () => clock,
+                onRetry: async () => { clock += 1_250; }
+            });
+            expect(timeouts).toEqual([4, 3]);
+            expect(result.verifier_metadata.attempt_count).toBe(2);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
     });
     it("fails the run when verifier keeps rejecting until retry budget is exhausted", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-exhaust-"));

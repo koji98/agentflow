@@ -4228,7 +4228,7 @@ describe("runtime engine", () => {
         const secondPrompt = renderHarnessPrompt(nodeInvocations[1]!);
         expect(secondPrompt).toContain("## Supervisor Recovery Case");
         expect(secondPrompt).not.toContain("## Attempt Memory");
-        expect(secondPrompt).toContain("Run `af orient` before material work; it contains the detailed retry orientation, attempt memory, preserve/discard guidance, and validation focus.");
+        expect(secondPrompt).toContain("af orient");
         expect(nodeInvocations[1]!.attemptMemoryMarkdown).toContain("# Attempt Memory");
         expect(nodeInvocations[1]!.attemptMemoryPath).toContain("attempt-memory.json");
         expect(nodeInvocations[1]!.attemptMemoryMarkdownPath).toContain("attempt-memory.md");
@@ -4236,12 +4236,13 @@ describe("runtime engine", () => {
         await expect(readFile(nodeInvocations[1]!.attemptMemoryMarkdownPath!, "utf8")).resolves.toContain("Resume point");
         expect(secondPrompt).toContain("## Success Contract (Original Authored Node Task)");
         expect(secondPrompt.indexOf("## Supervisor Recovery Case")).toBeLessThan(secondPrompt.indexOf("## Graph Context"));
-        expect(secondPrompt).toContain("Continue from the selected recovery boundary without changing the original node contract.");
-        expect(secondPrompt).toContain("Prior attempt artifacts are evidence only");
+        expect(secondPrompt).toContain(nodeInvocations[1]!.supervisorRecoveryEnvelope!.required_next_action);
+        expect(secondPrompt).toContain("agent_response");
+        expect(secondPrompt).not.toContain("af artifact write");
         const thirdPrompt = renderHarnessPrompt(nodeInvocations[2]!);
         expect(thirdPrompt).toContain("Repeated symptom count: `2`");
         expect(thirdPrompt).toContain("The previous retry missed the recovery directive");
-        expect(thirdPrompt).toContain("run `af orient`");
+        expect(thirdPrompt).toContain("af orient");
         const retryManifest = await readFile(nodeInvocations[1]!.contextManifestPath, "utf8");
         expect(retryManifest).toContain("supervisor_recovery_envelope");
         const retryPacket = JSON.parse(await readFile(nodeInvocations[1]!.contextPacketPath, "utf8")) as {

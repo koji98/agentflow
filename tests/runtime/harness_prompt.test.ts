@@ -67,14 +67,9 @@ describe("harness prompt rendering", () => {
       }
     }));
 
-    expect(prompt.length).toBeLessThan(2600);
-    expect(prompt).toContain("## Operating Brief");
-    expect(prompt).toContain("Run `af orient` before material work and whenever the goal, context, artifact expectations, retry state, or next action becomes unclear; rerun after compaction");
-    expect(prompt).toContain("Use `af --help` when needed; prefer exact task commands before fallbacks.");
-    expect(prompt).toContain("Before final response, run `af complete check`");
-    expect(prompt).toContain("if incomplete, repair and rerun it until ready or truly blocked");
-    expect(prompt).toContain("Do not paste raw/stale check JSON into deliverables");
-    expect(prompt).toContain("Names/descriptions are binding");
+    expect(prompt.length).toBeLessThan(1600);
+    expect(prompt).toContain("The full workflow validates.");
+    expect(prompt).toContain("Review handoff.");
     expect(prompt).toContain("`handoff`");
     expect(prompt).not.toContain("## Agentflow Runtime CLI");
     expect(prompt).not.toContain("## Completion Gate");
@@ -121,9 +116,8 @@ describe("harness prompt rendering", () => {
 
     expect(prompt).toContain("You are working one graph node as part of a larger mission.");
     expect(prompt.indexOf("## Success Contract")).toBeLessThan(prompt.indexOf("## Graph Context"));
-    expect(prompt).toContain("The node success contract controls");
-    expect(prompt).toContain("graph context explains the larger mission");
     expect(prompt).toContain("## Graph Context");
+    expect(prompt).toContain("Stay within the repo.");
     expect(prompt).not.toContain("## Diagnostics");
   });
 
@@ -135,9 +129,6 @@ describe("harness prompt rendering", () => {
 
     expect(prompt).toContain("one graph node");
     expect(prompt).toContain("larger mission");
-    expect(prompt).toContain("The node success contract controls");
-    expect(prompt).toContain("graph context explains the larger mission");
-    expect(prompt).toContain("The runner and CLI support your work; they are not the work target.");
     expect(prompt).not.toContain("Agentflow");
     expect(prompt).not.toContain(".agentflow");
     expect(prompt).not.toContain("agentflow.skills.lock.json");
@@ -179,7 +170,8 @@ describe("harness prompt rendering", () => {
         }]
       }
     }));
-    expect(repairPrompt).toContain("## Task Runtime CLI");
+    expect(repairPrompt).toContain("af orient");
+    expect(repairPrompt).toContain("af complete check");
     expect(repairPrompt).not.toContain("Agentflow");
 
     const supervisorPrompt = renderHarnessPrompt(baseInvocation({
@@ -244,7 +236,7 @@ describe("harness prompt rendering", () => {
     }));
 
     expect(prompt).toContain("## Declared Artifacts");
-    expect(prompt).toContain("Use each table command; append `--file <path>` for existing files/binaries.");
+    expect(prompt).toContain("`--file <path>`");
     expect(prompt).not.toContain("include that exact wording in the artifact instead of only paraphrasing it");
     expect(prompt).not.toContain("include those exact labels with punctuation in the artifact text");
     expect(prompt).not.toContain("asks for named sections without exact label text");
@@ -257,55 +249,23 @@ describe("harness prompt rendering", () => {
     expect(prompt).toContain("--file <path>");
   });
 
-  it("renders an Operating Brief section that anchors iterate-until-done behavior on the agent path", () => {
-    const prompt = renderHarnessPrompt(baseInvocation());
+  it("gives workers the runtime commands in execution order and delegates syntax to help", () => {
+    const prompt = renderHarnessPrompt(baseInvocation({ sandbox: "read-only" }));
+    const brief = prompt.slice(prompt.indexOf("## Operating Brief"));
 
-    expect(prompt).toContain("## Operating Brief");
-    expect(prompt).toContain("Run `af orient` before material work and whenever the goal, context, artifact expectations, retry state, or next action becomes unclear; rerun after compaction");
-    expect(prompt).toContain("a long pause, or drift");
-    expect(prompt).toContain("Plan narrowly; substantial planning belongs in a milestone.");
-    expect(prompt).toContain("Satisfy the task contract, not only the visible tests");
-    expect(prompt).toContain("add/edit tests only when the task asks or repo contract expects them");
-    expect(prompt).not.toContain("Preserve API semantics with nullish or explicit checks");
-    expect(prompt).not.toContain("round money with integer cents or Number.EPSILON");
-    expect(prompt).toContain("Log substantial plans, findings, decisions, and validation with `af milestone add`/`af milestone log`");
-    expect(prompt).toContain('quote command evidence as one `--command "..."` value');
-    expect(prompt).toContain("use existing milestones for late evidence");
-    expect(prompt).toContain("Publish declared artifacts with `af artifact write <name>`");
-    expect(prompt).toContain("prefer exact task commands before fallbacks");
-    expect(prompt).toContain("af complete check");
-    expect(prompt).toContain("if incomplete, repair and rerun it until ready or truly blocked");
-    expect(prompt).toContain("rerun it until ready or truly blocked");
-    expect(prompt).toContain("Do not paste raw/stale check JSON into deliverables");
-    expect(prompt).toContain("block the active milestone with evidence");
-    expect(prompt).not.toContain("af log --type");
-    expect(prompt).not.toContain("Every `af log --evidence` JSON value");
-    expect(prompt).toContain("If the same tactic fails twice with the same symptom");
-    expect(prompt).toContain("The runner and CLI support your work; they are not the work target.");
-    expect(prompt).toContain("graph context explains the larger mission");
-    expect(prompt).not.toContain("ambient skills");
-    expect(prompt).not.toContain("Agentflow playbooks");
-    expect(prompt).not.toContain("AGENTS.md files outside");
-    expect(prompt).not.toContain("unrelated Agentflow docs");
-    expect(prompt).not.toContain("af context show");
-    expect(prompt).not.toContain("af status");
-    expect(prompt).toContain("stop and respond");
-    expect(prompt).not.toContain("Use `af --help` only when the options below are insufficient.");
-    expect(prompt).not.toContain("af artifact list");
-    expect(prompt).not.toContain("af diagnose");
-    expect(prompt).not.toContain("af learn");
-    expect(prompt).not.toContain("af spawn");
-    expect(prompt).toContain("If the same tactic fails twice with the same symptom");
-    expect(prompt).not.toContain(
-      "Outcome verification grades your work against the acceptance criteria after this node finishes; declaring done before the criteria are met will be rejected."
-    );
-    const workingLoopIdx = prompt.indexOf("## Operating Brief");
-    const nodeTaskIdx = prompt.indexOf("## Success Contract");
-    expect(workingLoopIdx).toBeGreaterThan(-1);
-    expect(nodeTaskIdx).toBeLessThan(workingLoopIdx);
+    expect(brief.match(/af orient|af milestone add|af milestone log|af complete check/g)).toEqual([
+      "af orient", "af milestone add", "af milestone log", "af complete check"
+    ]);
+    expect(brief).toContain("compaction");
+    expect(brief).toContain("af --help");
+    expect(brief).toContain('--command "..."');
+    expect(brief).toContain("until ready or blocked");
+    expect(prompt).toContain("agent_response");
+    expect(prompt).not.toContain("af artifact write");
+    expect(brief).not.toContain("af spawn");
   });
 
-  it("does not include the Working Loop on read-only ai_check or outcome_verification prompts", () => {
+  it("does not include the operating brief on read-only ai_check or outcome_verification prompts", () => {
     const aiCheckPrompt = renderHarnessPrompt(
       baseInvocation({
         promptKind: "ai_check",
@@ -313,7 +273,7 @@ describe("harness prompt rendering", () => {
         artifacts: {}
       })
     );
-    expect(aiCheckPrompt).not.toContain("## Working Loop");
+    expect(aiCheckPrompt).not.toContain("## Operating Brief");
 
     const repairPrompt = renderHarnessPrompt(
       baseInvocation({
@@ -354,7 +314,7 @@ describe("harness prompt rendering", () => {
       })
     );
     expect(verifierPrompt).toBe("Pre-rendered verifier prompt body.");
-    expect(verifierPrompt).not.toContain("## Working Loop");
+    expect(verifierPrompt).not.toContain("## Operating Brief");
 
     const deliveryPrompt = renderHarnessPrompt(
       baseInvocation({
@@ -365,47 +325,48 @@ describe("harness prompt rendering", () => {
       })
     );
     expect(deliveryPrompt).toBe("Pre-rendered delivery curation prompt body.");
-    expect(deliveryPrompt).not.toContain("## Working Loop");
+    expect(deliveryPrompt).not.toContain("## Operating Brief");
   });
 
-  it("renders artifact repair as a dedicated prompt kind", () => {
+  it("gives repair workers a single publication command for each missing artifact", () => {
     const prompt = renderHarnessPrompt(baseInvocation({
       promptKind: "artifact_repair",
       nodeGoal: "Produce the missing artifact while preserving the original task.",
       artifacts: {
+        existing: { from: "output_dir", path: "existing.md", description: "Already published." },
         handoff: {
-          from: "output_dir",
-          path: "handoff.md",
+          from: "workspace",
+          path: "reports/handoff.md",
           description: "Markdown handoff."
         }
       },
       repair: {
-	        repairAttempt: 1,
-	        maxAttempts: 2,
-	        repairBriefPath: "/tmp/run/agent/artifact-repair.md",
-	        priorResponsePath: "/tmp/run/output/agent-response.md",
-	        previousAttemptEvidencePaths: [],
+        repairAttempt: 1,
+        maxAttempts: 2,
+        repairBriefPath: "/tmp/run/agent/artifact-repair.md",
+        priorResponsePath: "/tmp/run/output/agent-response.md",
+        previousAttemptEvidencePaths: [],
         missingArtifacts: [{
           name: "handoff",
-          from: "output_dir",
-          path: "handoff.md",
+          from: "workspace",
+          path: "reports/handoff.md",
           description: "Markdown handoff.",
-          expectedPath: "/tmp/run/output/handoff.md"
+          expectedPath: "/tmp/workspace/reports/handoff.md"
         }]
       }
     }));
 
-	    expect(prompt).toContain("## Repair Task");
-	    expect(prompt).toContain("## Missing Artifacts");
-	    expect(prompt).toContain("Repair brief: /tmp/run/agent/artifact-repair.md");
-	    expect(prompt).not.toContain("expected absolute path");
-	    expect(prompt).not.toContain("/tmp/run/output/handoff.md");
-	    expect(prompt).toContain("create a repair milestone");
-	    expect(prompt).toContain("publish each missing artifact with the exact command listed above");
-	    expect(prompt).toContain("`af artifact write handoff`");
-	    expect(prompt).not.toContain("human-debug");
-	    expect(prompt).not.toContain("stdout.log");
-	    expect(prompt).not.toContain("stderr.log");
+    expect(prompt).toContain("## Repair Task");
+    expect(prompt).toContain("## Missing Artifacts");
+    expect(prompt).toContain("Repair brief: /tmp/run/agent/artifact-repair.md");
+    expect(prompt).toContain("`reports/handoff.md`");
+    expect(prompt).not.toContain("/tmp/workspace/reports/handoff.md");
+    expect(prompt.match(/af artifact write [a-z]+/g)).toEqual(["af artifact write handoff"]);
+    expect(prompt).toContain("af complete check");
+    expect(prompt).toContain("--file <path>");
+    expect(prompt).not.toContain("human-debug");
+    expect(prompt).not.toContain("stdout.log");
+    expect(prompt).not.toContain("stderr.log");
     expect(prompt).not.toContain("Keep artifact drafts inside the output directory");
     expect(prompt).not.toContain("Do not use `/tmp`, `/private/tmp`, or another external temp directory");
     expect(prompt).not.toContain("## Diagnostics");
@@ -483,15 +444,18 @@ describe("harness prompt rendering", () => {
 
     const prompt = renderHarnessPrompt(baseInvocation({
       supervisorRecoveryEnvelope: envelope,
+      artifacts: { handoff: { from: "output_dir", path: "handoff.md", description: "Current findings." } },
       graphAcceptanceCriteria: ["The original graph acceptance criteria stay intact."],
       nodeAcceptanceCriteria: ["The original node acceptance criteria stay intact."],
       nodeConstraints: ["Do not broaden scope."]
     }));
 
     expect(prompt).toContain("## Supervisor Recovery Case");
-    expect(prompt).toContain("Run `af orient` before material work; it contains the detailed retry orientation, attempt memory, preserve/discard guidance, and validation focus.");
-    expect(prompt).toContain("Recovery context pointer: `supervisor_recovery_envelope`.");
-    expect(prompt).toContain("Continue from the selected recovery boundary without changing the original node contract.");
+    expect(prompt).toContain("af artifact write handoff");
+    expect(prompt).toContain("publish every current-attempt declared artifact");
+    expect(prompt).toContain("af orient");
+    expect(prompt).toContain("The original node acceptance criteria stay intact.");
+    expect(prompt).toContain("Do not broaden scope.");
     expect(prompt).not.toContain("Prior Attempt Evidence");
     expect(prompt).not.toContain("/tmp/run/prior-attempt/agent/response.md");
     expect(prompt).not.toContain("/tmp/run/prior-attempt/artifacts");

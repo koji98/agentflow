@@ -156,6 +156,7 @@ import {
 } from "../supervisor/recovery_runtime.js";
 
 export interface RuntimeNodeExecutionResult {
+  toolReceipts?: HarnessResult["toolReceipts"];
   status: "passed" | "failed" | "canceled";
   outcome?: GraphOutcome;
   result: unknown;
@@ -3069,6 +3070,7 @@ async function defaultAgentExecutor(
       metadata
     },
     stdout: harnessResult.stdout,
+    toolReceipts: harnessResult.toolReceipts,
     stderr: harnessResult.stderr,
     agent_response: harnessResult.transcript?.last_message ?? harnessResult.stdout ?? "",
     metadata
@@ -4076,6 +4078,13 @@ async function executeNode(
       && !materialized.canceled
       && !usedCustomAgentExecutor
     ) {
+      const verifierEventContext = {
+        compiled_id: node.compiled_id,
+        execution_id: attempt.execution_id,
+        repeat_scope_id: attempt.repeat_scope_id,
+        iteration_index: attempt.iteration_index,
+        attempt_index: attempt.attempt_index
+      };
       await emitEvent(
         session,
         writer,
@@ -4086,17 +4095,12 @@ async function executeNode(
         {
           verifier_kind: "outcome"
         },
-        {
-          compiled_id: node.compiled_id,
-          execution_id: attempt.execution_id,
-          repeat_scope_id: attempt.repeat_scope_id,
-          iteration_index: attempt.iteration_index,
-          attempt_index: attempt.attempt_index
-        }
+        verifierEventContext
       );
       const supervisorHarness = resolveSupervisorHarness(session, node, options.harnesses);
       const harnessName = supervisorHarness.harnessName;
       const verifierHarness = supervisorHarness.harness;
+      let verificationError: string | undefined;
 
       if (!verifierHarness) {
         const message = `Outcome verification requires harness "${harnessName ?? "unknown"}" but it is not available.`;
@@ -4135,6 +4139,11 @@ async function executeNode(
       } else {
         const contextManifestText = await readContextManifestContent(context.manifest_path);
         outcomeVerification = await runOutcomeVerification({
+          toolReceipts: result.toolReceipts,
+          onRetry: async retry => {
+            await emitEvent(session, writer, runOwner, events, options.on_event, "verification.retry",
+              { verifier_kind: "outcome", ...retry }, verifierEventContext);
+          },
           graph: session.graph,
           node: node as CompiledAgentNode,
           attempt,
@@ -4153,6 +4162,11 @@ async function executeNode(
           baseEnv: options.environment ?? process.env,
           ...(signal ? { signal } : {}),
           runtimeDir: join(options.run_root, "runtime")
+        }).catch((error: unknown) => {
+          // The worker has completed. Keep its result and artifacts when
+          // preparing or recording the verdict fails.
+          verificationError = `Outcome verification did not finish: ${error instanceof Error ? error.message : String(error)}`;
+          return undefined;
         });
       }
 
@@ -4165,19 +4179,13 @@ async function executeNode(
         "verification.completed",
         {
           verifier_kind: "outcome",
-          passed: outcomeVerification.passed,
-          summary: outcomeVerification.summary
+          passed: outcomeVerification?.passed ?? false,
+          summary: outcomeVerification?.summary ?? verificationError
         },
-        {
-          compiled_id: node.compiled_id,
-          execution_id: attempt.execution_id,
-          repeat_scope_id: attempt.repeat_scope_id,
-          iteration_index: attempt.iteration_index,
-          attempt_index: attempt.attempt_index
-        }
+        verifierEventContext
       );
 
-      await emitEvent(
+      if (outcomeVerification) await emitEvent(
         session,
         writer,
         runOwner,
@@ -4193,28 +4201,14 @@ async function executeNode(
           parse_status: outcomeVerification.verifier_metadata.parse_status,
           duration_ms: outcomeVerification.verifier_metadata.duration_ms
         },
-        {
-          compiled_id: node.compiled_id,
-          execution_id: attempt.execution_id,
-          repeat_scope_id: attempt.repeat_scope_id,
-          iteration_index: attempt.iteration_index,
-          attempt_index: attempt.attempt_index
-        }
+        verifierEventContext
       );
 
-      if (!outcomeVerification.passed) {
-        const verifierFailureCode: RuntimeFailureCode | undefined =
-          outcomeVerification.verifier_metadata.failure_code ??
-          (outcomeVerification.blockers.some((blocker) => blocker.category === "verifier_unavailable")
-            ? "verifier_unavailable"
-            : undefined);
-        const verifierPayload = {
-          passed: false,
-          summary: outcomeVerification.summary,
-          blockers: outcomeVerification.blockers,
-          findings: outcomeVerification.findings,
-          verifier_metadata: outcomeVerification.verifier_metadata
-        };
+      if (signal?.aborted || outcomeVerification?.verifier_metadata.canceled) {
+        result = { ...result, status: "canceled" };
+        delete result.outcome;
+      } else if (!outcomeVerification?.passed) {
+        const verifierFailureCode = outcomeVerification ? outcomeVerification.verifier_metadata.failure_code : "verifier_unavailable";
         const previousResult = isRecord(result.result) ? result.result : {};
         result = {
           ...result,
@@ -4222,12 +4216,15 @@ async function executeNode(
           outcome: "failed",
           metadata: {
             ...(result.metadata ?? {}),
-            ...(verifierFailureCode ? { failure_code: verifierFailureCode } : {})
+            ...(verificationError ? { error: verificationError } : {}),
+            ...(verifierFailureCode ? { failure_code: verifierFailureCode } : {}),
+            ...(outcomeVerification?.verifier_metadata.authority_requests
+              ? { authority_requests: outcomeVerification.verifier_metadata.authority_requests } : {})
           },
           result: {
             ...previousResult,
             ...(verifierFailureCode ? { failure_code: verifierFailureCode } : {}),
-            outcome_verification: verifierPayload
+            ...(outcomeVerification ? { outcome_verification: outcomeVerification } : { error: verificationError })
           }
         };
       }
@@ -5354,6 +5351,10 @@ async function executeRunLoop(
       outcome
     });
 
+    // A sibling may finish while the scheduler is draining a stopped run.
+    const statusAtCompletion = session.status;
+    if (statusAtCompletion !== "running") continue;
+
     if (outcome === "passed") {
       const recoveryChain = session.supervisor.active_recovery_chains[node.compiled_id];
       if (recoveryChain) {
@@ -5396,7 +5397,9 @@ async function executeRunLoop(
     const repeatScopeId = node.repeat_scope_id;
     const repeatScope = repeatScopeId ? session.repeat_scopes.get(repeatScopeId) : undefined;
 
-    if (repeatScope && repeatScopeId && attempt.iteration_index !== undefined) {
+    const verifierFailed = attempt.metadata.failure_code === "verifier_unavailable" ||
+      (attempt.metadata.outcome_verification !== undefined && attempt.metadata.failure_code === "verification_substrate_failure");
+    if (!verifierFailed && repeatScope && repeatScopeId && attempt.iteration_index !== undefined) {
       const until = node.compiled_id === repeatScope.until_compiled_id;
       const bodyFailed = !until && outcome === "failed" && !hasFailureContinuation(topology, node)
         && !hasActiveExecutionInRepeatIteration(activeExecutions, repeatScopeId, attempt.iteration_index);
@@ -5469,7 +5472,7 @@ async function executeRunLoop(
       }
     }
 
-    if (outcome === "failed" && !hasFailureContinuation(topology, node)) {
+    if (outcome === "failed" && (verifierFailed || !hasFailureContinuation(topology, node))) {
       const retried = await handleFailedNodeWithSupervisor({
         runOptions: options,
         session,

@@ -1,8 +1,10 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join } from "node:path";
 
 import type { CompiledAgentNode, CompiledGraph } from "../../graph/compiled.js";
 import type { EffectiveSupervisorPolicy } from "../../graph/profiles.js";
+import { normalizeAuthorityRequests } from "../authority.js";
 import type { RuntimeNodeAttempt } from "../attempts.js";
 import {
   resolveExecutionHumanDebugVerifierDirectory,
@@ -16,6 +18,7 @@ import type { AgentInvocation, HarnessAdapter } from "../harness/types.js";
 import { writePromptDiagnostics } from "../harness/prompt_diagnostics.js";
 import type { CompletionPacket } from "../completion/index.js";
 import type { NodeWorkspaceChangeArtifacts } from "../workspace/types.js";
+import { buildToolReceiptEvidence, type NativeToolReceipts } from "./tool_receipts.js";
 import {
   parseOutcomeVerificationResponse,
   type OutcomeVerificationParseResult
@@ -36,12 +39,12 @@ import type {
 const verifierExecutionIdSuffix = "__verifier";
 const maxArtifactPromptBytes = 24 * 1024;
 const maxExecutionEvidencePromptBytes = 14 * 1024;
-const verifierMaxAttempts = 2;
 const verifierTimeoutSec = 600;
-const verifierRetryDelayMs = 250;
+const retryDelaysMs = [250, 1000] as const;
 const maxDecisionLogEntries = 40;
 
 export interface RunOutcomeVerificationOptions {
+  toolReceipts?: NativeToolReceipts | undefined;
   graph: CompiledGraph;
   node: CompiledAgentNode;
   attempt: RuntimeNodeAttempt;
@@ -61,6 +64,7 @@ export interface RunOutcomeVerificationOptions {
   signal?: AbortSignal;
   runtimeDir?: string;
   now?: () => number;
+  onRetry?: (retry: { attempt: number; delay_ms: number; summary: string }) => Promise<void>;
 }
 
 async function buildArtifactSnippet(
@@ -456,7 +460,7 @@ function buildFailureClosedResult(options: {
 }
 
 function nowMs(now: (() => number) | undefined): number {
-  return (now ?? Date.now)();
+  return now ? now() : Math.floor(performance.now());
 }
 
 function selectRawResponse(harnessResult: Awaited<ReturnType<HarnessAdapter["run"]>>): string {
@@ -474,13 +478,6 @@ function selectHarnessFailureDetail(harnessResult: Awaited<ReturnType<HarnessAda
     return harnessResult.metadata.error.trim();
   }
   return undefined;
-}
-
-async function delay(ms: number): Promise<void> {
-  if (ms <= 0) {
-    return;
-  }
-  await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
 function collectTruncatedArtifactNames(snippets: OutcomeVerificationPromptArtifactSnippet[]): string[] {
@@ -572,6 +569,14 @@ export async function runOutcomeVerification(
 
   const workspaceDiffSnippet = await buildWorkspaceDiffSnippet(options.workspaceChangeArtifacts);
   const executionEvidence = await buildExecutionEvidenceSnippet(options.attempt);
+  const toolEvidence = await buildToolReceiptEvidence({
+    runId: options.runId,
+    executionId: options.attempt.execution_id,
+    executionDir: options.attempt.execution_dir,
+    pluginTools: options.node.tools.map(tool => tool.callable_name),
+    claims: [agentResponseSnippet, ...declaredArtifactSnippets].map(snippet => snippet.content).join("\n"),
+    native: options.toolReceipts
+  });
   const decisionLogEntries = await readDecisionLogEntries({
     executionId: options.attempt.execution_id,
     ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {})
@@ -593,6 +598,7 @@ export async function runOutcomeVerification(
     declared_artifact_snippets: declaredArtifactSnippets,
     decision_log_entries: decisionLogEntries,
     ...(executionEvidence ? { execution_evidence: executionEvidence } : {}),
+    ...(toolEvidence ? { tool_receipts: toolEvidence } : {}),
     ...(options.completionPacket ? { completion_packet: buildPromptCompletionPacket(options.completionPacket) } : {}),
     workspace_diff_snippet: workspaceDiffSnippet,
     workspace_path: options.workspacePath,
@@ -607,22 +613,23 @@ export async function runOutcomeVerification(
 
   await mkdir(dirname(promptPath), { recursive: true });
   await writeFile(promptPath, prompt, "utf8");
+  const invocation = buildVerifierInvocation({
+    prompt,
+    attempt: options.attempt,
+    node: options.node,
+    workspacePath: options.workspacePath,
+    contextPacketPath: options.contextPacketPath,
+    contextManifestPath: options.contextManifestPath,
+    contextManifest: options.contextManifest,
+    outputDir: buildVerifierOutputDir(options.attempt),
+    runId: options.runId,
+    ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
+    ...(options.supervisorPolicy ? { supervisorPolicy: options.supervisorPolicy } : {})
+  });
   await writePromptDiagnostics({
-    invocation: buildVerifierInvocation({
-      prompt,
-      attempt: options.attempt,
-      node: options.node,
-      workspacePath: options.workspacePath,
-      contextPacketPath: options.contextPacketPath,
-      contextManifestPath: options.contextManifestPath,
-      contextManifest: options.contextManifest,
-      outputDir: buildVerifierOutputDir(options.attempt),
-      runId: options.runId,
-      ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-      ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
-      ...(options.supervisorPolicy ? { supervisorPolicy: options.supervisorPolicy } : {})
-    }),
+    invocation,
     prompt,
     renderer: "renderOutcomeVerificationPrompt",
     promptPath,
@@ -648,89 +655,91 @@ export async function runOutcomeVerification(
     decision_log_count: decisionLogEntries.length
   };
 
-  let lastParseError = "Verifier never returned a response.";
-  let lastRaw = "";
   let attemptCount = 0;
-
-  for (let attemptIndex = 0; attemptIndex < verifierMaxAttempts; attemptIndex += 1) {
-    attemptCount += 1;
-    const verifierOutputDir = buildVerifierOutputDir(options.attempt);
-    await mkdir(verifierOutputDir, { recursive: true });
-    const invocation = buildVerifierInvocation({
-      prompt,
-      attempt: options.attempt,
-      node: options.node,
-      workspacePath: options.workspacePath,
-      contextPacketPath: options.contextPacketPath,
-      contextManifestPath: options.contextManifestPath,
-      contextManifest: options.contextManifest,
-      outputDir: verifierOutputDir,
-      runId: options.runId,
-      ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-      ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
-      ...(options.supervisorPolicy ? { supervisorPolicy: options.supervisorPolicy } : {})
-    });
-
+  const elapsed = () => nowMs(options.now) - startedAt;
+  // Share the original two-call timeout allowance across all local attempts.
+  const windowMs = invocation.timeoutSec * 2_000 + retryDelaysMs[0];
+  const remainingMs = () => windowMs - elapsed();
+  const failure = (parseError: string, raw = "") => buildFailureClosedResult({
+    parseError, raw, attemptCount,
+    metadataBase: { ...metadataBase, duration_ms: elapsed() }
+  });
+  const canceled = () => {
+    const result = failure("Verification was canceled.");
+    result.verifier_metadata.canceled = true;
+    return result;
+  };
+  const verify = async (): Promise<OutcomeVerificationResult> => {
+    if (options.signal?.aborted) return canceled();
+    const outputDir = join(invocation.outputDir, `call-${attemptCount + 1}`);
+    await mkdir(outputDir, { recursive: true });
+    const timeoutSec = Math.min(invocation.timeoutSec, remainingMs() / 1000);
+    if (timeoutSec <= 0) return failure("Verification time allowance expired.");
+    attemptCount++;
     let harnessResult: Awaited<ReturnType<HarnessAdapter["run"]>>;
     try {
-      harnessResult = await options.harness.run(invocation);
+      harnessResult = await options.harness.run({ ...invocation, outputDir, timeoutSec });
     } catch (error) {
-      lastParseError = `Verifier harness failed to launch: ${error instanceof Error ? error.message : String(error)}`;
-      lastRaw = "";
-      continue;
+      if (options.signal?.aborted) return canceled();
+      await writeFile(responsePath, "", "utf8");
+      return failure(`Verifier harness failed to launch: ${error instanceof Error ? error.message : String(error)}`);
     }
 
     const raw = selectRawResponse(harnessResult);
-    lastRaw = raw;
     await writeFile(responsePath, raw, "utf8");
-
+    if (options.signal?.aborted || harnessResult.status === "canceled") return canceled();
+    const requests = normalizeAuthorityRequests(harnessResult.metadata?.authority_requests);
+    if (requests.length) {
+      const result = failure(requests[0]!.summary, raw);
+      result.verifier_metadata.authority_requests = requests;
+      return result;
+    }
     if (harnessResult.status !== "passed") {
       const detail = selectHarnessFailureDetail(harnessResult);
-      lastParseError = [
-        `Verifier harness exited with status "${harnessResult.status}" (exit ${harnessResult.exitCode}).`,
-        detail
-      ].filter(Boolean).join(" ");
-      if (attemptIndex + 1 < verifierMaxAttempts) {
-        await delay(verifierRetryDelayMs);
+      const result = failure([
+        `Verifier harness exited with status "${harnessResult.status}" (exit ${harnessResult.exitCode}).`, detail
+      ].filter(Boolean).join(" "), raw);
+      const code = harnessResult.metadata?.failure_code;
+      if (code === "harness_unavailable" || code === "harness_configuration_unsupported") {
+        result.verifier_metadata.failure_code = "verifier_unavailable";
       }
-      continue;
-    }
-
-    const parsed: OutcomeVerificationParseResult = parseOutcomeVerificationResponse(raw);
-
-    if (parsed.ok) {
-      const durationMs = nowMs(options.now) - startedAt;
-      const result: OutcomeVerificationResult = {
-        ...parsed.data,
-        verifier_metadata: {
-          ...metadataBase,
-          duration_ms: durationMs,
-          attempt_count: attemptCount,
-          parse_status: parsed.mode === "ok" ? "ok" : "recovered"
-        }
-      };
-      await persistResult({ attempt: options.attempt, result, node: options.node });
       return result;
     }
 
-    lastParseError = parsed.error;
+    const parsed: OutcomeVerificationParseResult = parseOutcomeVerificationResponse(raw);
+    if (!parsed.ok) return failure(parsed.error, raw);
 
-    if (attemptIndex + 1 < verifierMaxAttempts) {
-      await delay(verifierRetryDelayMs);
+    return {
+      ...parsed.data,
+      verifier_metadata: {
+        ...metadataBase,
+        duration_ms: elapsed(),
+        attempt_count: attemptCount,
+        parse_status: parsed.mode === "ok" ? "ok" : "recovered"
+      }
+    };
+  };
+
+  let result = await verify();
+  for (const delayMs of retryDelaysMs) {
+    if (!shouldRetryVerifier(result) || remainingMs() <= delayMs) break;
+    await options.onRetry?.({ attempt: attemptCount + 1, delay_ms: delayMs, summary: result.summary.slice(0, 512) });
+    try {
+      await delay(delayMs, undefined, { signal: options.signal });
+    } catch (error) {
+      if (!options.signal?.aborted) throw error;
+      result = canceled();
+      break;
     }
+    if (remainingMs() <= 0) break;
+    result = await verify();
   }
-
-  const durationMs = nowMs(options.now) - startedAt;
-  const result = buildFailureClosedResult({
-    parseError: lastParseError,
-    raw: lastRaw,
-    attemptCount,
-    metadataBase: {
-      ...metadataBase,
-      duration_ms: durationMs
-    }
-  });
   await persistResult({ attempt: options.attempt, result, node: options.node });
   return result;
+}
+
+function shouldRetryVerifier(result: OutcomeVerificationResult): boolean {
+  const metadata = result.verifier_metadata;
+  return metadata.failure_code === "verification_substrate_failure"
+    && !metadata.authority_requests?.length && !metadata.canceled;
 }

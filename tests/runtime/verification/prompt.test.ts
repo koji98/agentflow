@@ -80,7 +80,7 @@ describe("renderOutcomeVerificationPrompt", () => {
   it("frames verifier work without runtime product branding", () => {
     const prompt = renderOutcomeVerificationPrompt(buildInput());
     expect(prompt).toContain("You are an external outcome verifier.");
-    expect(prompt).toContain("You did not write this code.");
+    expect(prompt).toContain("Judge its authored criteria and constraints at this stage.");
     expect(prompt).not.toContain("Agentflow");
   });
 
@@ -223,8 +223,8 @@ describe("renderOutcomeVerificationPrompt", () => {
   it("tells verifiers to prefer the final completion packet over stale embedded check output", () => {
     const prompt = renderOutcomeVerificationPrompt(buildInput());
 
-    expect(prompt).toContain("If an artifact quotes an earlier incomplete `af complete check` result");
-    expect(prompt).toContain("when the final Completion Packet is ready and has no matching artifact finding");
+    expect(prompt).toContain("An earlier incomplete `af complete check` quoted in an artifact");
+    expect(prompt).toContain("when the final packet is ready and has no matching finding");
   });
 
   it("flags missing diff capture in degraded mode", () => {

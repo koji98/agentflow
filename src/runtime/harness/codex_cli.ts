@@ -2,10 +2,12 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 
 import { getHarnessCapabilities } from "../../graph/harness_capabilities.js";
 import { builtInCodexApprovalPolicy } from "../../graph/profiles.js";
 import { createProcessTerminationController } from "../process_control.js";
+import { captureMcpReceipt, maxToolReceipts, type NativeToolReceipts } from "../verification/tool_receipts.js";
 import { startSpawnBroker } from "./spawn_broker.js";
 import {
   buildCodexPermissionArgs,
@@ -221,6 +223,7 @@ function buildCodexArgs(
 ): {
   args: string[];
   last_message_path: string;
+  jsonEvents: boolean;
 } {
   const last_message_path = join(invocation.outputDir, "last_message.txt");
   const executionRoot = deriveHarnessExecutionRoot(invocation.outputDir);
@@ -242,6 +245,8 @@ function buildCodexArgs(
     pushAddDir(globalArgs, invocation.runtimeDir);
   }
   const commandArgs = ["exec", "--output-last-message", last_message_path];
+  const jsonEvents = invocation.promptKind === "agent" && Object.keys(harnessConfig.codex?.mcp_servers ?? {}).length > 0;
+  if (jsonEvents) commandArgs.push("--json");
   if (harnessConfig.isolation === "isolated") {
     commandArgs.push("--ignore-user-config", "--ignore-rules");
   }
@@ -267,6 +272,7 @@ function buildCodexArgs(
   commandArgs.push("-");
   return {
     args: [...globalArgs, ...commandArgs],
+    jsonEvents,
     last_message_path
   };
 }
@@ -301,7 +307,7 @@ export function createCodexCliHarness(
     async run(invocation: AgentInvocation): Promise<HarnessResult> {
       await mkdir(invocation.outputDir, { recursive: true });
       const harnessConfig = resolveHarnessConfig(invocation);
-      const { args, last_message_path } = buildCodexArgs(invocation, harnessConfig);
+      const { args, last_message_path, jsonEvents } = buildCodexArgs(invocation, harnessConfig);
       const prompt = renderHarnessPrompt(invocation);
       if (invocation.promptPath) {
         await mkdir(dirname(invocation.promptPath), { recursive: true });
@@ -317,10 +323,14 @@ export function createCodexCliHarness(
         });
       }
       const networkAccess = resolveCodexNetworkAccess(harnessConfig.codex?.config);
-      const spawnBroker = startSpawnBroker(invocation, { [codexNetworkAccessEnv]: String(networkAccess) });
       const codexHome = harnessConfig.isolation === "isolated"
         ? await prepareIsolatedCodexHome(invocation)
         : undefined;
+      if (invocation.signal?.aborted) {
+        const warning = await cleanupIsolatedCodexHome(codexHome);
+        return { status: "canceled", exitCode: 1, ...(warning ? { stderr: warning } : {}) };
+      }
+      const spawnBroker = startSpawnBroker(invocation, { [codexNetworkAccessEnv]: String(networkAccess) });
 
       return new Promise<HarnessResult>((resolve, reject) => {
         const child = spawn(binary, args, {
@@ -343,14 +353,55 @@ export function createCodexCliHarness(
         };
 
         invocation.signal?.addEventListener("abort", onAbort, { once: true });
-        child.stdout.on("data", (chunk: Buffer) => {
+        const writeStdout = (chunk: Buffer) => {
           stdoutChunks.push(chunk);
           invocation.onStdoutChunk?.(chunk.toString("utf8"));
-        });
-        child.stderr.on("data", (chunk: Buffer) => {
+        };
+        const writeStderr = (chunk: Buffer) => {
           stderrChunks.push(chunk);
           invocation.onStderrChunk?.(chunk.toString("utf8"));
-        });
+        };
+        const receipts: NativeToolReceipts = {
+          runId: invocation.runId, executionId: invocation.executionId, calls: [], omitted: 0
+        };
+        let threadId: string | undefined;
+        let lastAssistantMessage: string | undefined;
+        let turnCompleted = false;
+        let turnError: string | undefined;
+        if (jsonEvents) {
+          // Keep diagnostics separate from the final answer. Strip raw MCP payloads
+          // before any chunk reaches live observers or the persisted transcript.
+          createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
+            const event = parseJsonRecord(line);
+            if (!event) {
+              writeStderr(Buffer.from("[codex-cli invalid JSON event]\n"));
+              return;
+            }
+            if (event.type === "thread.started" && typeof event.thread_id === "string") threadId = event.thread_id;
+            if (event.type === "turn.completed") turnCompleted = true;
+            if (event.type === "turn.failed") {
+              const message = (event.error as { message?: unknown } | undefined)?.message;
+              if (typeof message === "string") turnError = message.slice(0, 1000);
+            }
+            const item = event.item as Record<string, unknown> | undefined;
+            if (event.type === "item.completed") {
+              lastAssistantMessage = item?.type === "agent_message" && typeof item.text === "string" ? item.text : undefined;
+            }
+            if (item?.type === "mcp_tool_call") {
+              const receipt = event.type === "item.completed" && captureMcpReceipt(item);
+              if (!receipt) return;
+              if (receipts.calls.length < maxToolReceipts) receipts.calls.push(receipt);
+              else receipts.omitted++;
+              line = JSON.stringify({ type: item.type, server: receipt.server, tool: receipt.tool, status: receipt.status });
+            } else if (item && !["agent_message", "command_execution", "error"].includes(String(item.type))) {
+              line = JSON.stringify({ type: event.type, item_type: item.type, status: item.status });
+            }
+            writeStderr(Buffer.from((line.length > 8192 ? line.slice(0, 8192) + " [truncated]" : line) + "\n"));
+          });
+        } else {
+          child.stdout.on("data", writeStdout);
+        }
+        child.stderr.on("data", writeStderr);
         child.stdin.on("error", (error: NodeJS.ErrnoException) => {
           stderrChunks.push(Buffer.from(`\n[codex-cli stdin error] ${error.message}\n`));
         });
@@ -383,7 +434,6 @@ export function createCodexCliHarness(
           const cleanupWarning = await cleanupIsolatedCodexHome(codexHome);
           invocation.signal?.removeEventListener("abort", onAbort);
           active_processes.delete(invocation.executionId);
-          const stdout = Buffer.concat(stdoutChunks).toString("utf8");
           const stderr = [
             Buffer.concat(stderrChunks).toString("utf8"),
             cleanupWarning
@@ -396,11 +446,15 @@ export function createCodexCliHarness(
             last_message = undefined;
           }
 
+          if (!last_message && turnCompleted) last_message = lastAssistantMessage;
+          if (jsonEvents && last_message) writeStdout(Buffer.from(last_message));
+          const stdout = Buffer.concat(stdoutChunks).toString("utf8");
           const output_json = parseJsonRecord(last_message) ?? parseJsonRecord(stdout);
           const stdout_json = parseJsonRecord(stdout);
-          const nativeSessionId = extractNativeSessionId(output_json, stdout_json);
+          const nativeSessionId = threadId ?? extractNativeSessionId(output_json, stdout_json);
 
           resolve({
+            ...(receipts.calls.length ? { toolReceipts: receipts } : {}),
             status:
               termination.state.canceled
                 ? "canceled"
@@ -411,6 +465,7 @@ export function createCodexCliHarness(
             ...(stdout ? { stdout } : {}),
             ...(stderr ? { stderr } : {}),
             metadata: {
+              ...(turnError ? { error: turnError } : {}),
               binary,
               args,
               native_harness: formatNativeHarnessMetadata({

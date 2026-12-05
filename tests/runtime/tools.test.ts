@@ -1039,14 +1039,14 @@ describe("formatToolContract", () => {
         const heading = lines[0];
         expect(heading).toBe("## Managed Plugin Tools");
         const text = lines.join("\n");
-        expect(text).toContain("Use a tool only when it directly fits the node task.");
+        expect(text.match(/--help/g)).toHaveLength(1);
         expect(text).toContain("run `<tool> --help` before first use");
         expect(text.indexOf("| `alpha-cli` |")).toBeLessThan(text.indexOf("| `zeta-poll` |"));
-        expect(text).toContain("| `alpha-cli` | Alpha tool. Origin: from plugin \"alphaplug\" (tool: alpha). | Run `alpha-cli --help` before first use. |");
-        expect(text).toContain("| `zeta-poll` | Zeta tool. Origin: from plugin \"zetaplug\" (tool: poll). | Run `zeta-poll --help` before first use. |");
+        expect(text).toContain("| `alpha-cli` | Alpha tool. | alphaplug/alpha |");
+        expect(text).toContain("| `zeta-poll` | Zeta tool. | zetaplug/poll |");
         expect(text).not.toContain("Capability:");
         expect(text).not.toContain("Impact:");
-        expect(text).toContain("| Callable | Description | Usage |");
+        expect(text).toContain("| Callable | Description | Plugin export |");
         expect(text).not.toContain("| Callable | Origin | Description | Config keys | Credential scopes |");
         expect(text).not.toContain("`org`");
         expect(text).not.toContain("`mode`");
@@ -1090,7 +1090,7 @@ describe("formatToolContract", () => {
             ]
         });
         expect(prompt).toContain("## Managed Plugin Tools");
-        expect(prompt).toContain("| `babysit-poll` | Poll a PR. Origin: from plugin \"babysit\" (tool: poll). | Run `babysit-poll --help` before first use. |");
+        expect(prompt).toContain("| `babysit-poll` | Poll a PR. | babysit/poll |");
         expect(prompt).toContain("run `<tool> --help` before first use");
         expect(prompt).toContain("Before final response, run `af complete check`");
         expect(prompt).not.toContain("Use `af --help` only when the options below are insufficient.");
@@ -1199,6 +1199,7 @@ describe("end-to-end runtime tool wiring", () => {
             let toolExitCode = -1;
             let toolStateContents: string | undefined;
             let toolSentinel: Record<string, string> | undefined;
+            let verifierPrompt = "";
             const harness: HarnessAdapter = {
                 kind: "codex-cli",
                 capabilities: getHarnessCapabilities("codex-cli")!,
@@ -1207,6 +1208,7 @@ describe("end-to-end runtime tool wiring", () => {
                         return createPassingDeliveryHarness().run(invocation);
                     }
                     if (invocation.promptKind === "outcome_verification") {
+                        verifierPrompt = renderHarnessPrompt(invocation);
                         return passingVerifierResponse();
                     }
                     observedInvocation = invocation;
@@ -1244,7 +1246,7 @@ describe("end-to-end runtime tool wiring", () => {
                         exitCode: 0,
                         stdout: toolStdout,
                         stderr: toolStderr,
-                        transcript: { last_message: "tool executed" }
+                        transcript: { last_message: "Poll status ok." }
                     };
                     await markInvocationRuntimeReady(invocation, harnessResult);
                     return harnessResult;
@@ -1264,6 +1266,8 @@ describe("end-to-end runtime tool wiring", () => {
             expect(toolExitCode).toBe(0);
             expect(toolStderr).toBe("");
             expect(toolStdout.trim()).toBe('{"poll_status":"ok"}');
+            expect(verifierPrompt).toContain('"source":"plugin_cli","tool":"babysit-poll","status":"completed"');
+            expect(verifierPrompt).toContain('"matched":{"poll_status":"ok"}');
             // 2. Per-execution runtime/tools/bin dir was prepared with the symlink.
             expect(invocation.toolBinDir).toMatch(/runtime\/tools\/bin$/);
             // 3. tool_state JSON exposes the node identity, declared artifacts, and
@@ -1293,7 +1297,7 @@ describe("end-to-end runtime tool wiring", () => {
             expect(JSON.parse(await readFile(join(useToolAttempt!.execution_dir, "artifacts/poll-call.json"), "utf8"))).toEqual(toolSentinel);
             // 5. The agent prompt advertises the namespaced callable name, not "poll".
             const renderedPrompt = renderHarnessPrompt(invocation);
-            expect(renderedPrompt).toContain("| `babysit-poll` | Poll a PR. Origin: from plugin \"babysit\" (tool: poll). | Run `babysit-poll --help` before first use. |");
+            expect(renderedPrompt).toContain("| `babysit-poll` | Poll a PR. | babysit/poll |");
             expect(renderedPrompt).not.toContain("`mode`");
             expect(renderedPrompt).not.toContain("check-pr");
             expect(renderedPrompt).not.toMatch(/^### poll /m);
@@ -1396,7 +1400,7 @@ describe("end-to-end runtime tool wiring", () => {
             const toolNames = (invocation.tools ?? []).map((tool) => tool.callable_name).sort();
             expect(toolNames).toEqual(["babysit-poll"]);
             const contract = formatToolContract(invocation.tools);
-            expect(contract.join("\n")).toContain("| `babysit-poll` | Poll a PR. Origin: from plugin \"babysit\" (tool: poll). | Run `babysit-poll --help` before first use. |");
+            expect(contract.join("\n")).toContain("| `babysit-poll` | Poll a PR. | babysit/poll |");
             const spawnEnv = buildHarnessSpawnEnv(invocation, { PATH: "/usr/local/bin" });
             expect(spawnEnv.PATH?.startsWith(`${invocation.toolBinDir}${delimiter}`)).toBe(true);
             expect(spawnEnv.AGENTFLOW_TOOL_BABYSIT_POLL_MODE).toBeUndefined();
