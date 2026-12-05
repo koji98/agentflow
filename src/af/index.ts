@@ -933,6 +933,7 @@ function renderRetryOrientation(
     "",
     "### Do Next",
     `- ${requiredNextAction}`,
+    ...(envelope?.retry_directive.repair_advice ? ["", "### Investigator advice (optional)", envelope.retry_directive.repair_advice] : []),
     "",
     "### Read First",
     ...renderList(evidenceToRead, "Use the current context pointers, prior declared artifacts, and artifact status."),

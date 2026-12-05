@@ -8,7 +8,7 @@ import {
 } from "../artifacts/paths.js";
 import type { CompiledExecutableNode, CompiledGraph } from "../graph/compiled.js";
 import type { EffectiveSupervisorPolicy } from "../graph/profiles.js";
-import type { RuntimeNodeAttempt } from "../runtime/attempts.js";
+import { buildExecutionId, type RuntimeNodeAttempt } from "../runtime/attempts.js";
 import {
   analyzeNodeContext,
   createCompactContextIndex,
@@ -195,39 +195,6 @@ function renderCaseFileMarkdown(caseFile: SupervisorCaseFile): string {
       : []),
     ...renderCausalSectionMarkdown(caseFile)
   ].join("\n");
-}
-
-function renderEvidencePrompt(options: {
-  gather: SupervisorEvidenceGatherRequest;
-  caseFilePath: string;
-  evidencePatchPath: string;
-}): string {
-  return renderHarnessPrompt({
-    promptKind: "supervisor_evidence",
-    runId: "supervisor",
-    executionId: options.gather.gather_id,
-    repoAlias: "supervisor",
-    repoPath: "/",
-    sandbox: "read-only",
-    model: undefined,
-    contextPacketPath: options.caseFilePath,
-    contextManifestPath: options.caseFilePath,
-    contextManifest: `Case file: ${options.caseFilePath}`,
-    outputDir: dirname(options.evidencePatchPath),
-    artifacts: {},
-    timeoutSec: 300,
-    signal: undefined,
-    supervisorEvidence: {
-      gatherKind: options.gather.kind,
-      caseFilePath: options.caseFilePath,
-      evidencePatchPath: options.evidencePatchPath,
-      instructions: [
-        options.gather.reason,
-        "Gather only read-only evidence.",
-        "Do not change the graph contract, repo authority, sandbox authority, or declared artifacts."
-      ]
-    }
-  });
 }
 
 function patchClaims(kind: SupervisorEvidenceGatherKind, caseFile: SupervisorCaseFile): string[] {
@@ -488,6 +455,7 @@ async function enrichExternalContextPatch(
 }
 
 async function writeEvidencePatch(options: {
+  reviewPriorRepair?: boolean;
   interventionDir: string;
   gather: SupervisorEvidenceGatherRequest;
   caseFile: SupervisorCaseFile;
@@ -511,13 +479,7 @@ async function writeEvidencePatch(options: {
   const stdoutPath = join(gatherDir, "stdout.log");
   const stderrPath = join(gatherDir, "stderr.log");
   const resultPath = join(gatherDir, "result.json");
-  const prompt = renderEvidencePrompt({
-    gather: options.gather,
-    caseFilePath: options.caseFileJsonPath,
-    evidencePatchPath: patchJsonPath
-  });
-  await writeFile(promptPath, `${prompt}\n`, "utf8");
-  const diagnosticsInvocation: AgentInvocation = {
+  const invocation: AgentInvocation = {
     promptKind: "supervisor_evidence",
     runId: options.runId,
     executionId: `${options.caseFile.prior_execution_id}__${options.gather.gather_id}`,
@@ -537,17 +499,22 @@ async function writeEvidencePatch(options: {
     promptPath,
     supervisorEvidence: {
       gatherKind: options.gather.kind,
+      ...(options.reviewPriorRepair ? { reviewPriorRepair: true } : {}),
       caseFilePath: options.caseFileJsonPath,
       evidencePatchPath: patchJsonPath,
       instructions: [
         options.gather.reason,
-        "Gather only read-only evidence.",
-        "Do not change the graph contract, repo authority, sandbox authority, or declared artifacts."
+        options.reviewPriorRepair
+          ? "Use read-only evidence from this attempt and the authorized workspace."
+          : "Return compact JSON evidence. External context is read-only and always allowed.",
+        "Do not change graph intent, repo authority, sandbox authority, acceptance criteria, or declared artifacts."
       ]
     }
   };
+  const prompt = renderHarnessPrompt(invocation);
+  await writeFile(promptPath, `${prompt}\n`, "utf8");
   await writePromptDiagnostics({
-    invocation: diagnosticsInvocation,
+    invocation,
     prompt: `${prompt}\n`,
     renderer: "renderHarnessPrompt",
     promptPath,
@@ -605,35 +572,7 @@ async function writeEvidencePatch(options: {
 
   if (options.harness && ["external_context", "semantic_rejudge", "investigate_failure"].includes(options.gather.kind)) {
     try {
-      const harnessResult = await options.harness.run({
-        promptKind: "supervisor_evidence",
-        runId: options.runId,
-        executionId: `${options.caseFile.prior_execution_id}__${options.gather.gather_id}`,
-        repoAlias: options.caseFile.node_contract.repo_alias,
-        repoPath: options.workspacePath,
-        sandbox: "read-only",
-        model: options.model,
-        ...(options.reasoning_effort ? { reasoningEffort: options.reasoning_effort } : {}),
-        ...(options.harness_config ? { harnessConfig: options.harness_config } : {}),
-        contextPacketPath: options.caseFileJsonPath,
-        contextManifestPath: options.contextManifestPath ?? options.caseFileJsonPath,
-        contextManifest: options.contextManifest ?? `Case file: ${options.caseFileJsonPath}`,
-        outputDir: gatherDir,
-        artifacts: {},
-        timeoutSec: Math.min(options.timeout_sec ?? 300, 300),
-        signal: options.signal,
-        promptPath,
-        supervisorEvidence: {
-          gatherKind: options.gather.kind,
-          caseFilePath: options.caseFileJsonPath,
-          evidencePatchPath: patchJsonPath,
-          instructions: [
-            options.gather.reason,
-            "Return compact JSON evidence. External context is read-only and always allowed.",
-            "Do not change graph intent, repo authority, sandbox authority, acceptance criteria, or declared artifacts."
-          ]
-        }
-      });
+      const harnessResult = await options.harness.run(invocation);
       stdout = harnessResult.stdout ?? "";
       stderr = harnessResult.stderr ?? "";
       status = harnessResult.status === "passed" ? "passed" : "failed";
@@ -682,10 +621,32 @@ async function writeEvidencePatch(options: {
   return patch;
 }
 
+function followsSameNodeRepair(attempt: RuntimeNodeAttempt, prior: SupervisorInterventionRecord[]): boolean {
+  if ((attempt.iteration_attempt_index ?? attempt.attempt_index) <= 1 || !attempt.metadata.attempt_memory_path) return false;
+  const expected = buildExecutionId(attempt.compiled_id, attempt.attempt_index - 1, attempt);
+  return prior.some(item => item.status === "passed" && item.action === "semantic_evaluation" &&
+    item.target_compiled_id === attempt.compiled_id && item.target_execution_id === expected &&
+    item.evidence.symptom_execution_id === expected && isRecord(item.evidence.recovery_plan) &&
+    item.evidence.recovery_plan.apply_action === "retry_with_evidence");
+}
+
+function readRepairAdvice(patches: SupervisorEvidencePatch[]): string | undefined {
+  const patch = patches.find(item => item.kind === "investigate_failure");
+  const output = patch?.metadata?.harness_output_json;
+  if (!patch || patch.status !== "passed" || patch.metadata?.mode !== "harness" || !isRecord(output) ||
+    !Array.isArray(output.authority_findings) || output.authority_findings.length !== patch.authority_findings.length ||
+    (output.confidence !== "high" && output.confidence !== "medium") || !isRecord(output.repair_advice) ||
+    patch.authority_findings.some(finding => ["graph_contract_change", "sandbox_expansion", "repo_scope_expansion", "external_side_effect"].includes(finding.kind))) return undefined;
+  const { prior_change, diagnosis, next_step, check } = output.repair_advice;
+  const fields = [prior_change, diagnosis, next_step, check];
+  if (!fields.every((field): field is string => typeof field === "string" && field.trim().length > 0 &&
+    field.length <= 400 && !/[\u0000-\u001f\u007f]/u.test(field) && isAgentFacingGuidance(field))) return undefined;
+  return fields.map(value => value.trim()).join(" ");
+}
+
 function actionableVerifierGuidance(options: {
   classification: FailureClassification;
   attempt: RuntimeNodeAttempt;
-  prior_interventions: SupervisorInterventionRecord[];
   causal_context?: SupervisorCausalContext;
 }): string | undefined {
   const target = options.causal_context?.selected_target;
@@ -703,13 +664,6 @@ function actionableVerifierGuidance(options: {
   const guidance = [
     "Identify the underlying rule each example tests. Repair it across the inputs and outputs covered by the original node contract. Verify the reported examples and a related case that would expose a partial fix. Inspect prior results before repeating an operation with external effects."
   ];
-  if ((options.attempt.iteration_attempt_index ?? options.attempt.attempt_index) > 1) {
-    const prior = [...options.prior_interventions].reverse().find(item => item.target_compiled_id === options.attempt.compiled_id);
-    if (prior?.status === "passed" && prior.evidence.symptom_compiled_id === options.attempt.compiled_id &&
-      isRecord(prior.evidence.outcome_verification) && isAgentFacingGuidance(prior.reason)) {
-      guidance.push(`The previous repair addressed “${prior.reason.slice(0, 400)}”. Check which assumptions in that repair still hold for the new cases.`);
-    }
-  }
   for (const blocker of verdict.blockers) {
     if (
       !isRecord(blocker) || blocker.category !== "incorrect_output" ||
@@ -1681,6 +1635,7 @@ function recoveryGuidanceFromFailure(options: {
 }
 
 function buildRetryDirective(options: {
+  reviewPriorRepair?: boolean;
   verifierGuidance?: string;
   classification: FailureClassification;
   caseFile: SupervisorCaseFile;
@@ -1689,7 +1644,8 @@ function buildRetryDirective(options: {
   requirementEvidenceMapPath?: string;
 }): SupervisorRecoveryEnvelope["retry_directive"] {
   const derivedGuidance = recoveryGuidanceFromFailure(options);
-  const retryGuidance = options.patches.flatMap((patch) => patch.retry_guidance).filter(isAgentFacingGuidance);
+  const advice = options.reviewPriorRepair ? readRepairAdvice(options.patches) : undefined;
+  const retryGuidance = options.reviewPriorRepair ? [] : options.patches.flatMap((patch) => patch.retry_guidance).filter(isAgentFacingGuidance);
   const overlayGuidance = options.runtimeOverlay?.context_repair
     ? [
         "Use the supervisor context repair package as the active context index.",
@@ -1737,6 +1693,7 @@ function buildRetryDirective(options: {
   ].slice(0, 12);
 
   return {
+    ...(advice ? { repair_advice: advice } : {}),
     summary: options.classification.summary,
     must_do: dedupedGuidance.length > 0
       ? dedupedGuidance
@@ -1807,6 +1764,7 @@ function renderRecoveryPlanMarkdown(plan: SupervisorRecoveryPlan): string {
 }
 
 function buildRecoveryPlan(options: {
+  reviewPriorRepair?: boolean;
   verifierGuidance?: string;
   planId: string;
   action: SupervisorActionKind;
@@ -1899,6 +1857,7 @@ function renderRecoveryEnvelopeMarkdown(envelope: SupervisorRecoveryEnvelope): s
     "",
     "## Required Next Action",
     envelope.required_next_action,
+    ...(directive.repair_advice ? ["", "## Investigator advice (optional)", directive.repair_advice] : []),
     "",
     "## Read First",
     ...(evidenceToInspect.length > 0
@@ -2171,12 +2130,14 @@ export async function runSupervisorRecoveryCycle(options: {
     : undefined;
   // The verifier already supplies the defect and repair guidance for the retry directive.
   const verifierGuidance = actionableVerifierGuidance(options);
+  const reviewPriorRepair = Boolean(verifierGuidance) && followsSameNodeRepair(options.attempt, options.prior_interventions);
   const skipGather = verifierGuidance && options.attempt.attempt_index === 1 && options.repeated_fingerprint_count === 1;
   const gatherPlan = skipGather ? { max_parallel: 0, gathers: [] } : options.classification.gather_plan;
   const gathers = gatherPlan.gathers.slice(0, evidenceConcurrencyCap);
   const evidencePatches = await Promise.all(
     gathers.map((gatherRequest) =>
       writeEvidencePatch({
+        reviewPriorRepair: reviewPriorRepair && gatherRequest.kind === "investigate_failure",
         interventionDir,
         gather: gatherRequest,
         caseFile,
@@ -2234,6 +2195,7 @@ export async function runSupervisorRecoveryCycle(options: {
   }
 
   let recoveryPlan = buildRecoveryPlan({
+    reviewPriorRepair,
     ...(verifierGuidance ? { verifierGuidance } : {}),
     planId: `${options.intervention_id}__plan`,
     action: options.action,

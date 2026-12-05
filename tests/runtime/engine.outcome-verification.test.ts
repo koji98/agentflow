@@ -452,7 +452,7 @@ describe("runtime engine outcome verification", () => {
         expect(payload.verifier_metadata.decision_log_count).toBe(1);
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("carries each fresh blocker into the worker prompt after a different repair failed", async () => {
+    it.each(["grounded", "missing", "partial", "different iteration", "missing findings", "malformed findings", "empty findings"])("keeps investigator advice optional and scoped (%s)", async mode => {
         const root = await mkdtemp(join(tmpdir(), "agentflow-successive-repairs-"));
         try {
             const repo = join(root, "repo");
@@ -474,11 +474,37 @@ describe("runtime engine outcome verification", () => {
                 passingVerification()
             ];
             const helperRounds: number[] = [];
+            const advice = {
+                prior_change: "Escaping repeated spaces fixed the recorded spacing example.",
+                diagnosis: "The probe compared ordinary spaces only. It did not exercise another whitespace encoding.",
+                next_step: "Keep the working ID mapping and inspect the output transformation before changing it.",
+                check: "Compare rendered tab and space values while keeping the existing repeated-space probe passing."
+            };
+            const unconstrained = "Rewrite the entire renderer around a different platform.";
+            const gathered: AgentInvocation[] = [];
             const harness = buildHarness(async invocation => {
                 if (invocation.promptKind === "outcome_verification") return harnessOk(invocation, verdicts.shift()!);
                 if (invocation.promptKind === "supervisor_evidence") {
                     helperRounds.push(3 - verdicts.length);
-                    return { status: "passed", exitCode: 0, outputJson: {} };
+                    gathered.push(invocation);
+                    const investigation = invocation.supervisorEvidence?.gatherKind === "investigate_failure";
+                    const shape = investigation && mode === "partial" ? { ...advice, check: "" } : advice;
+                    const findings = [{ kind: "credential_or_auth_mention", summary: "Incidental auth warning in logs." }];
+                    const authority = mode === "missing findings" ? {} : {
+                        authority_findings: mode === "malformed findings" ? [...findings, { kind: "repo_scope_expansion" }]
+                            : mode === "empty findings" ? [] : findings
+                    };
+                    return { status: "passed", exitCode: 0, outputJson: {
+                        confidence: "high", retry_guidance: [unconstrained], ...authority,
+                        ...(mode !== "missing" || !investigation ? { repair_advice: shape } : {})
+                    } };
+                }
+                if (mode === "different iteration" && invocation.supervisorRecoveryEnvelope && verdicts.length === 2) {
+                    // A stale intervention for this same node in another iteration cannot justify a change of strategy.
+                    const path = join(root, "run", "interventions.jsonl");
+                    const records = (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+                    for (const record of records) record.target_execution_id += "__repeat_previous__iter_2";
+                    await writeFile(path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
                 }
                 return harnessOk(invocation);
             });
@@ -494,7 +520,25 @@ describe("runtime engine outcome verification", () => {
                 expect(prompts[2]).toContain(b.evidence);
                 expect(prompts[2]).toContain(b.recommendation);
             }
-            expect(prompts[2]).toContain(earlier);
+            const helper = gathered.find(h => h.supervisorEvidence?.gatherKind === "investigate_failure")!;
+            const investigated = mode !== "different iteration";
+            const helperPrompt = await readFile(helper.promptPath!, "utf8");
+            expect(helperPrompt.includes("per-attempt")).toBe(investigated);
+            for (const other of gathered.filter(h => h !== helper)) {
+                expect((await readFile(other.promptPath!, "utf8"))).not.toContain("reviewPriorRepair");
+                expect((await readFile(other.promptPath!, "utf8"))).not.toContain('"repair_advice"');
+            }
+            const last = run.attempts.at(-1)!;
+            const packet = JSON.parse(await readFile(resolveExecutionRuntimeCompletionPacketPath(last.execution_dir), "utf8"));
+            if (investigated) expect(JSON.stringify(packet.supervisor_recovery)).not.toContain(unconstrained);
+            const brief = await readFile(join(last.execution_dir, "agent", "supervisor-recovery.md"), "utf8");
+            const expectAdvice = mode === "grounded" || mode === "empty findings";
+            for (const entry of Object.values(advice)) {
+                expect(prompts[1]).not.toContain(entry);
+                expect(prompts[2]!.includes(entry)).toBe(expectAdvice);
+                expect(brief.includes(entry)).toBe(expectAdvice);
+                expect(JSON.stringify(packet.supervisor_recovery)).not.toContain(entry);
+            }
             for (const prompt of prompts.slice(1)) {
                 expect(prompt).toContain("underlying rule");
                 expect(prompt).toContain("related case");

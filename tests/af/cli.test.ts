@@ -842,6 +842,7 @@ describe("af runtime CLI", () => {
                 do_not_redo: ["Do not rerun the entire implementation from scratch."],
                 required_next_action: "Repair the missing handoff artifact, then rerun completion.",
                 retry_directive: {
+                    repair_advice: "Check the existing parser against a second valid representation.",
                     summary: "The prior attempt completed the implementation but missed the handoff artifact.",
                     must_do: ["Write the missing handoff artifact."],
                     must_not_do: ["Do not rewrite validated source files."],
@@ -929,6 +930,7 @@ describe("af runtime CLI", () => {
         expect(orient.exitCode).toBe(0);
         expect(orient.stdout).toContain("Orientation mode: `recovery_focus`");
         expect(orient.stdout).toContain("## Retry Orientation");
+        expect(orient.stdout).toContain("### Investigator advice (optional)\nCheck the existing parser against a second valid representation.");
         expect(orient.stdout).toContain("This is a retry. The original task contract is unchanged.");
         expect(orient.stdout).toContain("Missing declared handoff artifact.");
         expect(orient.stdout).toContain("repair_artifacts");

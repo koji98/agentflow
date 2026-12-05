@@ -324,6 +324,7 @@ function renderSupervisorRecoveryEnvelope(envelope: SupervisorRecoveryEnvelope):
     "",
     "## Required Next Action",
     envelope.required_next_action,
+    ...(directive.repair_advice ? ["", "## Investigator advice (optional)", directive.repair_advice] : []),
     "",
     "## Read First",
     ...(evidenceToRead.length > 0
