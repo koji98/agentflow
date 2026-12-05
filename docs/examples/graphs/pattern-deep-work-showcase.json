@@ -3,8 +3,7 @@
   "graph_id": "pattern-deep-work-showcase",
   "repos": {
     "main": {
-      "path": "../../..",
-      "default_branch": "main"
+      "path": "../../.."
     }
   },
   "defaults": {
@@ -14,7 +13,7 @@
   "profiles": {
     "default": {
       "harness": "codex-cli",
-      "model": "gpt-5-codex",
+      "model": "auto",
       "reasoning_effort": "medium",
       "sandbox": "workspace-write"
     },
@@ -56,10 +55,10 @@
               "weight": 0.4
             },
             {
-              "id": "summary_quality",
+              "id": "validation_evidence",
               "kind": "rubric",
-              "target": "artifact:summary",
-              "rubric": "The summary clearly explains changes, validation evidence, residual risks, and next actions.",
+              "target": "artifact:validation_log",
+              "rubric": "The log names each validation command, its observed result, and any unresolved documentation discrepancy.",
               "weight": 0.25
             }
           ]
@@ -68,7 +67,7 @@
           "goal": "Update managed-pattern documentation to explain deep research and deep work clearly.",
           "acceptance_criteria": [
             "Docs describe only the supported managed patterns.",
-            "The final summary documents validation evidence and residual risks."
+            "The validation log documents the checks run and any unresolved discrepancy."
           ],
           "constraints": [
             "Do not change runtime source in this showcase.",
@@ -84,15 +83,15 @@
             {
               "name": "managed_patterns_doc",
               "path": "docs/product/managed-patterns.md",
-              "what": "Workspace file docs/product/managed-patterns.md.",
-              "why": "Needed to complete this node intent.",
+              "what": "Catalog of supported managed patterns and their contracts.",
+              "why": "Use current guarantees when describing where each pattern applies.",
               "kind": "workspace_file"
             },
             {
               "name": "skill_reference",
               "path": "skills/agentflow-authoring/references/managed-patterns.md",
-              "what": "Workspace file skills/agentflow-authoring/references/managed-patterns.md.",
-              "why": "Needed to complete this node intent.",
+              "what": "Pattern selection guidance distributed to graph authors.",
+              "why": "Keep the author-facing guidance aligned with the documented runtime contract.",
               "kind": "workspace_file"
             }
           ]
@@ -141,7 +140,7 @@
         "intent": {
           "goal": "Summarize the deep work package for a human operator and mention the command to inspect the graph.",
           "acceptance_criteria": [
-            "The handoff cites the managed deep work summary, packet, and validation log.",
+            "The handoff cites the scored criteria and the commands that support the documentation changes.",
             "The handoff names validation evidence and residual risks."
           ],
           "constraints": []
@@ -153,24 +152,17 @@
         "support": {
           "context": [
             {
-              "ref": "managed_pattern_docs_update.summary",
-              "name": "work_summary",
-              "what": "Artifact reference managed_pattern_docs_update.summary.",
-              "why": "Needed to complete this node intent.",
-              "kind": "artifact"
-            },
-            {
               "ref": "managed_pattern_docs_update.packet",
               "name": "work_packet",
-              "what": "Artifact reference managed_pattern_docs_update.packet.",
-              "why": "Needed to complete this node intent.",
+              "what": "Supporting evidence for the documentation work.",
+              "why": "Check which conclusions have supporting material.",
               "kind": "artifact"
             },
             {
               "ref": "managed_pattern_docs_update.validation_log",
               "name": "validation_log",
-              "what": "Artifact reference managed_pattern_docs_update.validation_log.",
-              "why": "Needed to complete this node intent.",
+              "what": "Validation commands and observed results.",
+              "why": "Distinguish checks that passed from work still needing review.",
               "kind": "artifact"
             }
           ]

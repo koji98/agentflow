@@ -1,10 +1,15 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 import { getHarnessCapabilities } from "../../src/graph/harness_capabilities.js";
+import { compileAuthoredGraph } from "../../src/graph/compile.js";
+import { resolveLaunchConfig } from "../../src/graph/profiles.js";
+import { reviewCompiledGraph } from "../../src/graph/review.js";
+import { loadAuthoredGraphDocument } from "../../src/graph/validate.js";
 import { runAiCheck } from "../../src/runtime/checks/ai.js";
 import { runDeterministicCheck, runLocalProcess } from "../../src/runtime/checks/deterministic.js";
 import { renderHarnessPrompt, type HarnessAdapter } from "../../src/runtime/harness/types.js";
@@ -24,6 +29,52 @@ function createHarness(
 }
 
 describe("runtime checks", () => {
+  it.each([
+    ["fake-plan.json", "verify_package_contract"],
+    ["feature-showcase.json", "verify_package_contract"],
+    ["pattern-work-list-showcase.json", "verify_work_items_artifact"]
+  ])("runs the documented deterministic check in %s", async (file, checkId) => {
+    const root = fileURLToPath(new URL("../../", import.meta.url));
+    const loaded = await loadAuthoredGraphDocument(root, `docs/examples/graphs/${file}`);
+    expect(loaded.diagnostics).toEqual([]);
+    const document = loaded.document!;
+    const compiled = compileAuthoredGraph(document, resolveLaunchConfig(document));
+    expect(compiled.diagnostics).toEqual([]);
+    if (file === "fake-plan.json") {
+      const review = reviewCompiledGraph(document, compiled.compiled_graph!, { mode: "strict" });
+      expect(review.findings.filter(finding => finding.category === "artifact_contract" || finding.category === "handoff")).toEqual([]);
+    }
+    const node = compiled.compiled_graph?.nodes.find((entry) => entry.authored_id === checkId);
+    if (node?.kind !== "check" || !node.command) throw new Error(`Missing documented check ${checkId}`);
+    const outputDir = await mkdtemp(join(tmpdir(), "agentflow-example-check-"));
+    try {
+      const env: Record<string, string> = { AGENTFLOW_OUTPUT_DIR: outputDir };
+      if (checkId === "verify_work_items_artifact") {
+        env.AGENTFLOW_CONTEXT_WORK_ITEMS = join(outputDir, "work-items.json");
+        await writeFile(env.AGENTFLOW_CONTEXT_WORK_ITEMS, JSON.stringify({
+          status: "completed", items: [{ id: "w1", status: "completed", summary: "Verified the first-run instructions." }]
+        }));
+      }
+      const runCheck = () => runDeterministicCheck({
+        cwd: root,
+        command: node.command,
+        args: node.args ?? [],
+        env: node.env,
+        runtime_env: env,
+        pass_if: node.pass_if,
+        timeout_sec: 30,
+        signal: undefined
+      });
+      const result = await runCheck();
+      expect(result.passed, result.summary).toBe(true);
+      if (env.AGENTFLOW_CONTEXT_WORK_ITEMS) {
+        await writeFile(env.AGENTFLOW_CONTEXT_WORK_ITEMS, JSON.stringify({ status: "completed", items: [] }));
+        expect((await runCheck()).passed).toBe(false);
+      }
+    } finally {
+      await rm(outputDir, { recursive: true, force: true });
+    }
+  });
   it("fails AI checks closed on malformed evaluator output", async () => {
     let capturedInvocation: Parameters<HarnessAdapter["run"]>[0] | undefined;
     const harness = createHarness("codex-cli", async (invocation) => {

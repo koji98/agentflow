@@ -143,8 +143,9 @@ describe("runtime engine outcome verification", () => {
                 return harnessOk(invocation, passingVerification("Verifier OK."));
             }
             agentCalls += 1;
-            await writeFile(join(invocation.outputDir, "agent-response.md"), "Agent did the work.\n", "utf8");
-            return harnessOk(invocation);
+            const response = "Fixed the handling of the literal INTENTIONAL_FAILURE_DO_NOT_ACCEPT and verified the change.";
+            await writeFile(join(invocation.outputDir, "agent-response.md"), response, "utf8");
+            return harnessOk(invocation, response);
         });
         const run = await runCompiledGraph({
             run_root: runRoot,
@@ -418,6 +419,9 @@ describe("runtime engine outcome verification", () => {
         expect(verifierPrompt).toContain("- Status: ready_for_verification");
         expect(verifierPrompt).toContain("- Ready for verification: true");
         expect(verifierPrompt).toContain("## Runtime Decision Evidence");
+        const artifactSection = verifierPrompt.split("### `pr_handoff`")[1]!;
+        expect(artifactSection).toContain("Encoding: utf-8");
+        expect(artifactSection).toMatch(/SHA-256: [0-9a-f]{64}/u);
         expect(verifierPrompt).toContain("Use agentflow/p1-example as the PR branch");
         expect(verifierPrompt).toContain("The branch name matches the node contract and existing PR evidence.");
         expect(verifierPrompt).toContain("The handoff must cite the branch, base, and checks evidence.");
@@ -606,64 +610,76 @@ describe("runtime engine outcome verification", () => {
         expect(payload.verifier_metadata.parse_error).toContain("synthetic verifier harness failure");
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("does not run outcome verification for exec and check nodes", async () => {
-        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-skip-"));
-        const repoDir = join(tempRoot, "repo");
-        const runRoot = join(tempRoot, "run");
-        await mkdir(repoDir, { recursive: true });
-        await initGitRepo(repoDir);
-        const graph = compileGraph({
-            version: "1",
-            graph_id: "verify-skip-non-agent",
-            intent: { goal: "Skip verification for non-agent nodes." },
-            repos: { main: { path: "." } },
-            defaults: { launch_profile: "default", workspace_backend: "inplace" },
-            profiles: { default: { harness: "codex-cli" } },
-            graph: {
-                type: "sequence",
-                id: "root",
-                steps: [
-                    { type: "exec", id: "build", command: "sh", args: ["-lc", "exit 0"] },
-                    {
-                        type: "check",
-                        id: "verify_build",
-                        check_kind: "deterministic",
-                        command: "sh",
-                        args: ["-lc", "exit 0"]
-                    }
-                ]
-            }
-        });
-        const run = await runCompiledGraph({
-            run_root: runRoot,
-            compiled_graph: graph,
-            repo_sources: { main: repoDir },
-            executors: {
-                exec: async () => ({
-                    status: "passed",
-                    outcome: "passed",
-                    result: {},
-                    stdout: "",
-                    stderr: ""
-                }),
-                check: async () => ({
-                    status: "passed",
-                    outcome: "passed",
-                    result: {},
-                    stdout: "",
-                    stderr: "",
-                    check: {
-                        check_kind: "deterministic",
-                        passed: true,
-                        summary: "Check passed."
-                    }
-                })
-            }
-        });
-        expect(run.outcome).toBe("passed");
-        const verifiedEvents = run.events.filter((event) => event.type === "outcome.verified");
-        expect(verifiedEvents).toEqual([]);
-        await rm(tempRoot, { recursive: true, force: true });
+    it("runs exec and check in the authored environment and keeps agent verification separate", async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-command-"));
+        try {
+            const repoDir = join(tempRoot, "repo");
+            await mkdir(join(repoDir, "tools"), { recursive: true });
+            await initGitRepo(repoDir);
+            await writeFile(join(repoDir, "settings.env"), "BUILD_FLAVOR=example\n");
+            await writeFile(join(repoDir, "second.md"), "secondary\n");
+            const context = [
+                { name: "guide", path: "README.md" },
+                { name: "GUIDE", path: "second.md" },
+                { name: "release-notes", path: "second.md" }
+            ].map(item => ({ ...item, kind: "workspace_file" as const, what: "Local build instructions.", why: "Check the startup source." }));
+            const graph = compileGraph({
+                version: "1",
+                graph_id: "command-environment",
+                repos: { main: { path: "." } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" },
+                profiles: { default: { harness: "codex-cli" } },
+                graph: {
+                    type: "sequence", id: "root", steps: [{
+                        type: "exec", id: "build", command: process.execPath,
+                        cwd: "tools", env_files: ["settings.env"], on_failure: "continue",
+                        support: { context },
+                        args: ["-e", [
+                            "const fs = require('node:fs');",
+                            "console.log(JSON.stringify({ flavor: process.env.BUILD_FLAVOR, dir: require('node:path').basename(process.cwd()),",
+                            "guide: fs.readFileSync(process.env.AGENTFLOW_CONTEXT_GUIDE, 'utf8').trim(),",
+                            "invalidName: 'AGENTFLOW_CONTEXT_RELEASE-NOTES' in process.env }));"
+                        ].join("\n")]
+                    }, {
+                        type: "check", id: "check_flavor", check_kind: "deterministic",
+                        command: process.execPath, env_files: ["settings.env"],
+                        args: ["-e", "process.exit(process.env.BUILD_FLAVOR === 'example' ? 0 : 1)"]
+                    }]
+                }
+            });
+            const run = await runCompiledGraph({
+                run_root: join(tempRoot, "run"), compiled_graph: graph, repo_sources: { main: repoDir },
+                harnesses: { "codex-cli": createPassingDeliveryHarness() }
+            });
+            expect(run.outcome).toBe("passed");
+            expect(run.state.soft_verification_counts).toEqual({ passed: 1, failed: 0 });
+            expect(JSON.parse(await readFile(run.attempts[0]!.stdout_log_path!, "utf8"))).toEqual({
+                flavor: "example", dir: "tools", guide: "seed", invalidName: false
+            });
+            expect(run.events.filter(event => event.type === "outcome.verified")).toEqual([]);
+        } finally {
+            await rm(tempRoot, { recursive: true, force: true });
+        }
+    });
+    it("preserves a worker timeout even when the adapter returns no transcript or stderr", async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-worker-timeout-"));
+        try {
+            const repoDir = join(tempRoot, "repo");
+            await mkdir(repoDir);
+            await initGitRepo(repoDir);
+            const graph = makeAgentGraph("worker-timeout");
+            graph.supervision.max_total_interventions = 0;
+            const harness = buildHarness(async () => ({ status: "failed", exitCode: 124, metadata: { timed_out: true } }));
+            const run = await runCompiledGraph({
+                run_root: join(tempRoot, "run"), compiled_graph: graph, repo_sources: { main: repoDir },
+                harnesses: { "codex-cli": harness }
+            });
+            expect(run.outcome).toBe("failed");
+            expect(run.attempts[0]!.metadata).toMatchObject({ failure_code: "timeout", error: expect.stringContaining("timed out") });
+            expect(run.events.some(event => event.type === "outcome.verified")).toBe(false);
+        } finally {
+            await rm(tempRoot, { recursive: true, force: true });
+        }
     });
     it("preserves a previously verified attempt across a resume so the verifier is not re-run", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-resume-"));

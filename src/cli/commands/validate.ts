@@ -778,10 +778,15 @@ export const validateCommand = {
       loaded.document,
       collectReferencedRepoAliases(compiledGraph)
     );
+    const contextAnalysis = await analyzeGraphContext({
+      graph: compiledGraph,
+      repo_workspaces: repoResolution.repo_sources ?? {}
+    });
     const readiness = await evaluateGraphReadiness({
       graph: compiledGraph,
       repo_sources: repoResolution.repo_sources ?? {},
       repo_source_diagnostics: repoResolution.diagnostics,
+      context_analysis: contextAnalysis,
       machine_checks: true,
       harnesses: {
         "codex-cli": createCodexCliHarness(
@@ -791,10 +796,6 @@ export const validateCommand = {
           process.env.AGENTFLOW_CURSOR_CLI_BIN ? { binary: process.env.AGENTFLOW_CURSOR_CLI_BIN } : {}
         )
       }
-    });
-    const contextAnalysis = await analyzeGraphContext({
-      graph: compiledGraph,
-      repo_workspaces: repoResolution.repo_sources ?? {}
     });
     const authoringReview = reviewCompiledGraph(loaded.document, compiledGraph, {
       mode: strict ? "strict" : "review",

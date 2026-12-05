@@ -9,7 +9,7 @@ import {
 import type { CompiledGraph } from "../../graph/compiled.js";
 import { deliverySections, type DeliverySection } from "../../graph/schema.js";
 import type { SupervisorInterventionRecord } from "../../supervisor/types.js";
-import type { RuntimeNodeAttempt } from "../attempts.js";
+import { finalAttemptIds, type RuntimeNodeAttempt } from "../attempts.js";
 import type { RuntimeEventEnvelope } from "../events.js";
 import type { RuntimeStateSnapshot, WorkspaceChangeArtifacts } from "../session.js";
 import { operatorObservationsPath } from "../observations/index.js";
@@ -336,33 +336,6 @@ function attemptFailureSummary(evidence: DeliveryEvidence, attempt: RuntimeNodeA
   return "Attempt completed without active failure evidence.";
 }
 
-function buildFinalAttemptIds(evidence: DeliveryEvidence): Set<string> {
-  const finalIds = new Set(
-    Object.values(evidence.latest_execution_by_compiled_id)
-      .map((entry) => entry.execution_id)
-      .filter((executionId): executionId is string => typeof executionId === "string")
-  );
-
-  const attemptsByCompiled = new Map<string, RuntimeNodeAttempt[]>();
-  for (const attempt of evidence.attempts) {
-    attemptsByCompiled.set(attempt.compiled_id, [...(attemptsByCompiled.get(attempt.compiled_id) ?? []), attempt]);
-  }
-
-  for (const [compiledId, attempts] of attemptsByCompiled) {
-    if (attempts.some((attempt) => finalIds.has(attempt.execution_id))) {
-      continue;
-    }
-    const latest = attempts.at(-1);
-    if (latest) {
-      finalIds.add(latest.execution_id);
-    } else if (evidence.latest_execution_by_compiled_id[compiledId]?.execution_id) {
-      finalIds.add(evidence.latest_execution_by_compiled_id[compiledId].execution_id);
-    }
-  }
-
-  return finalIds;
-}
-
 function buildMilestoneValidationLogs(evidence: DeliveryEvidence): DeliveryModel["milestone_validation_logs"] {
   return evidence.milestone_states.flatMap((state) =>
     state.milestones.flatMap((milestone) =>
@@ -462,15 +435,15 @@ function buildWorkspaceRecommendations(
 }
 
 function buildDeliveryModel(evidence: DeliveryEvidence): DeliveryModel {
-  const finalAttemptIds = buildFinalAttemptIds(evidence);
+  const finalIds = finalAttemptIds(evidence.attempts, evidence.latest_execution_by_compiled_id);
   const finalAttemptByCompiledId = new Map<string, RuntimeNodeAttempt>();
   for (const attempt of evidence.attempts) {
-    if (finalAttemptIds.has(attempt.execution_id)) {
+    if (finalIds.has(attempt.execution_id)) {
       finalAttemptByCompiledId.set(attempt.compiled_id, attempt);
     }
   }
   const classifiedAttempts = evidence.attempts.map((attempt): ClassifiedAttempt => {
-    const isFinal = finalAttemptIds.has(attempt.execution_id);
+    const isFinal = finalIds.has(attempt.execution_id);
     const hasFailure = attemptHasFailure(evidence, attempt);
     const finalAttempt = finalAttemptByCompiledId.get(attempt.compiled_id);
     const finalRecoveredThisNode = finalAttempt !== undefined && !attemptHasFailure(evidence, finalAttempt);
@@ -483,12 +456,12 @@ function buildDeliveryModel(evidence: DeliveryEvidence): DeliveryModel {
       summary: attemptFailureSummary(evidence, attempt)
     };
   });
-  const finalAttempts = evidence.attempts.filter((attempt) => finalAttemptIds.has(attempt.execution_id));
+  const finalAttempts = evidence.attempts.filter((attempt) => finalIds.has(attempt.execution_id));
   const activeFailures = classifiedAttempts.filter((entry) => entry.classification === "active_failure");
   const recoveredIssues = classifiedAttempts.filter((entry) => entry.classification === "recovered_issue");
   const historicalAttempts = classifiedAttempts.filter((entry) => entry.classification === "historical_attempt");
   const finalArtifacts = evidence.declared_artifacts
-    .filter((artifact) => finalAttemptIds.has(artifact.execution_id))
+    .filter((artifact) => finalIds.has(artifact.execution_id))
     .map((artifact) => ({
       authored_id: artifact.authored_id,
       compiled_id: artifact.compiled_id,
@@ -508,7 +481,7 @@ function buildDeliveryModel(evidence: DeliveryEvidence): DeliveryModel {
       classification: "final" as const
     }));
   const supersededArtifacts = evidence.declared_artifacts
-    .filter((artifact) => !finalAttemptIds.has(artifact.execution_id))
+    .filter((artifact) => !finalIds.has(artifact.execution_id))
     .map((artifact) => ({
       authored_id: artifact.authored_id,
       compiled_id: artifact.compiled_id,

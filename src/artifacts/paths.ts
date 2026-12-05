@@ -283,6 +283,10 @@ export function resolveExecutionRuntimeDirectory(executionDir: string): string {
   return join(executionDir, "runtime");
 }
 
+export function resolveExecutionRecordPath(executionDir: string): string {
+  return join(resolveExecutionRuntimeDirectory(executionDir), "execution.json");
+}
+
 export function resolveExecutionRuntimeResultPath(executionDir: string): string {
   return join(resolveExecutionRuntimeDirectory(executionDir), "result.json");
 }

@@ -18,6 +18,8 @@ The methodology follows Anthropic's [Demystifying evals for AI agents](https://w
 
 ## Layout
 
+Suite, scenario, variant and criterion IDs become directory names. Start with a lowercase ASCII letter or digit and use lowercase letters, digits, dots, hyphens or underscores. Trailing dots and reserved device names are invalid. Each ID must be unique within its category.
+
 ```text
 evals/<suite-id>/
   eval.json
@@ -123,11 +125,11 @@ The sentinel suite intentionally has exactly five scenarios: three pinned real-w
 Supported criterion kinds:
 
 - `outcome`: final graph status.
-- `artifact`: declared artifact existence and required substrings.
-- `workspace`: forbidden path checks.
+- `artifact`: final declared artifacts and required substrings in the complete files. Earlier attempts remain available in the trajectory.
+- `workspace` matches each `forbidden_edits` Git pathspec against the captured paths for the scenario repository, including additions, removals and edits committed in a detached worktree. For example, `*.ts` also matches nested TypeScript files. Missing capture evidence produces an errored required criterion.
 - `supervisor`: expected classifications, gatherers, and apply actions.
 - `trajectory`: ordered or forbidden trace events.
-- `delivery`: delivery manifest presence plus passing curated delivery verdict.
+- `delivery` requires a review-ready package and a passing curation verdict from the current run or resume.
 - `custom_script`: deterministic script criterion.
 - `quality`: LLM-backed quality criterion with a rubric file.
 
@@ -271,7 +273,7 @@ Template variables:
 
 ## Trajectory Criteria
 
-Trace packets include `trajectory`, a chronological sequence of node attempts, runtime events, completion packets, `af` runtime CLI calls, simulation calls, artifact writes, and delivery events. They also expose supervisor resume decisions under `supervisor.resume_decisions`, intervention decision material-delta counts under `supervisor.intervention_decisions`, recovery-learning records under `supervisor.recovery_learning`, and prompt/context diagnostics summaries under `prompt_diagnostics`. Use these structured fields before inferring behavior from free-text summaries.
+Trace packets group `trajectory` entries by source. Runtime events follow their recorded sequence. Completion packets, `af` calls, simulation calls, artifact writes, and delivery entries are projected in separate groups. Use ordered checks within a single recorded event stream. Cross-source packet position cannot establish which operation happened first. They also expose supervisor resume decisions under `supervisor.resume_decisions`, intervention decision material-delta counts under `supervisor.intervention_decisions`, recovery-learning records under `supervisor.recovery_learning`, and prompt/context diagnostics summaries under `prompt_diagnostics`. Use these structured fields before inferring behavior from free-text summaries.
 
 Trajectory criteria support:
 
@@ -291,6 +293,8 @@ Completion-contract evals should prefer trajectory checks for runtime discipline
 - require `{ "kind": "completion_packet", "completion_status": "blocked" }` only when the packet also carries trusted typed `authority_requests`.
 
 Managed-pattern scenarios may assert `af spawn --purpose ... --wait` only when runtime orchestration authority is present and the helper artifact appears before the parent completion packet becomes ready. Supervisor recovery scenarios may assert fixed read-only helper roles such as `af spawn --role evidence_mapper ... --wait` only inside supervisor/managed recovery traces, never as ordinary worker behavior.
+
+The intervention count uses distinct recorded interventions. Recovery cycles count scheduled retries. A later gate rerun within the same recovery counts toward that original cycle.
 
 Supervisor criteria can require or forbid recovery evidence:
 
@@ -315,7 +319,9 @@ Expected human pauses should require typed runtime authority, such as missing cr
 - `AGENTFLOW_EVAL_SCORECARD_FILE`
 - `AGENTFLOW_EVAL_OUTPUT_DIR`
 
-They must print JSON:
+Each suite needs at least one required criterion. Optional graders contribute diagnostic evidence. A script can omit `score` or report a number from 1 to 5, the same scale used by quality judges. A required grader error fails the eval run even when the numeric thresholds pass.
+
+The script prints a JSON object.
 
 ```json
 {
@@ -373,7 +379,9 @@ agentflow eval compare .task-runtime/evals/workflow-quality --baseline current -
 npm run validate:prompts
 ```
 
-`eval compare` reports both strict improvement and no-regression fields. Prompt promotion should require `candidate_meets_or_exceeds_baseline: true` and should reject any high-severity scenario regression even when aggregate score is flat.
+`eval run` creates a timestamped output directory by default. An explicit `--eval-root` accepts an absolute path or a path relative to the current directory. Each run needs an empty destination to keep its trial workspaces and evidence independent.
+
+`eval compare` requires measured trials for both named variants. It reports both strict improvement and no-regression fields. Prompt promotion should require `candidate_meets_or_exceeds_baseline: true` and should reject any high-severity scenario regression even when aggregate score is flat.
 
 Run behavior:
 

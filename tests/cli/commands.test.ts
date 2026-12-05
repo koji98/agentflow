@@ -705,7 +705,7 @@ fs.writeFileSync(outputPath, \`rendered svg\\n\${mermaid}\`);
         const graphPath = join(tempRoot, "agentflow.graph.json");
         await mkdir(repoDir, { recursive: true });
         await initGitRepo(repoDir);
-        const writeGraph = async (command: string) => {
+        const writeGraph = async (command: string, env?: Record<string, string>) => {
             await writeFile(graphPath, `${JSON.stringify({
                 version: "1",
                 graph_id: "cli-run-ready",
@@ -730,6 +730,7 @@ fs.writeFileSync(outputPath, \`rendered svg\\n\${mermaid}\`);
                             type: "exec",
                             id: "verify_tooling",
                             command,
+                            env,
                             args: ["-e", "process.exit(0)"],
                             runtime: {
                                 repo: "main"
@@ -771,6 +772,18 @@ fs.writeFileSync(outputPath, \`rendered svg\\n\${mermaid}\`);
                 message: expect.stringContaining("not available on PATH")
             })
         ]));
+        await mkdir(join(repoDir, "bin"));
+        const localTool = join(repoDir, "bin", "project-tool");
+        await writeFile(localTool, "#!/bin/sh\nexit 0\n");
+        await chmod(localTool, 0o755);
+        await execFileAsync("git", ["add", "bin/project-tool"], { cwd: repoDir });
+        await execFileAsync("git", ["commit", "-m", "Add project tool"], { cwd: repoDir });
+        await writeGraph("project-tool", { PATH: "bin" });
+        const local = await executeCli(["validate", "--graph", graphPath], tempRoot);
+        expect(local.exitCode, local.stdout).toBe(0);
+        await writeGraph("cd", { PATH: "bin" });
+        const builtin = await executeCli(["validate", "--graph", graphPath], tempRoot);
+        expect(builtin.exitCode, builtin.stdout).toBe(1);
         await rm(tempRoot, { recursive: true, force: true });
     });
     it("checks required harness binaries during default validate", async () => {
@@ -1474,7 +1487,12 @@ process.exit(0);
                             "-e",
                             [
                                 "const fs = require('node:fs');",
-                                "fs.writeFileSync('README.md', 'committed captured patch\\n');"
+                                "fs.unlinkSync('README.md');",
+                                "fs.mkdirSync('README.md');",
+                                "fs.writeFileSync('README.md/guide.md', 'committed captured patch\\n');",
+                                "const git = require('node:child_process').execFileSync;",
+                                "git('git', ['add', '--', 'README.md']);",
+                                "git('git', ['commit', '-m', 'Commit inside the run worktree']);"
                             ].join(" ")
                         ],
                         runtime: {
@@ -1486,10 +1504,13 @@ process.exit(0);
         }, null, 2)}\n`);
         const runResult = await executeCli(["run", "--graph", graphPath], tempRoot);
         const runPayload = JSON.parse(runResult.stdout);
+        await writeFile(join(repoDir, "operator.txt"), "unrelated staged work");
+        await execFileAsync("git", ["add", "--", "operator.txt"], { cwd: repoDir });
         const applyResult = await executeCli([
             "apply",
             "--run-root",
             runPayload.run_root,
+            "--allow-dirty",
             "--commit-message",
             "Apply captured Agentflow changes"
         ], tempRoot);
@@ -1501,7 +1522,8 @@ process.exit(0);
         expect(applyPayload.commit.message).toBe("Apply captured Agentflow changes");
         expect(applyPayload.commit.sha).toMatch(/^[0-9a-f]{40}$/);
         expect(logSubject.stdout.trim()).toBe("Apply captured Agentflow changes");
-        expect(status.stdout).toBe("");
+        expect(status.stdout.trimEnd()).toBe("A  operator.txt");
+        expect(await readFile(join(repoDir, "README.md", "guide.md"), "utf8")).toBe("committed captured patch\n");
         await rm(tempRoot, { recursive: true, force: true });
     });
     it("returns a primary terminal diagnostic for failed runs", async () => {
@@ -1798,7 +1820,7 @@ process.exit(0);
             await rm(tempRoot, { recursive: true, force: true });
         }
     });
-    it("resumes a failed run root while preserving passed work", async () => {
+    it.each(["inplace", "worktree"] as const)("resumes a failed %s run while preserving passed work", async (backend) => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-cli-resume-"));
         const repoDir = join(tempRoot, "repo");
         const graphPath = join(tempRoot, "agentflow.graph.json");
@@ -1815,7 +1837,7 @@ process.exit(0);
             },
             defaults: {
                 launch_profile: "default",
-                workspace_backend: "inplace"
+                workspace_backend: backend
             },
             profiles: {
                 default: {}
@@ -1888,7 +1910,7 @@ process.exit(0);
         expect(firstProgress).toContain("[3/3] BLOCK    exec after_resume · terminal_failure");
         expect(firstProgress).toContain("agentflow: FAIL     run · 3/3 terminal nodes");
         firstStderrSpy.mockRestore();
-        await writeFile(join(repoDir, "resume-ok.txt"), "ok\n");
+        await writeFile(join(firstPayload.repo_workspaces.main.workspace_path, "resume-ok.txt"), "ok\n");
         const dryRun = await executeCli(["resume", "--run-root", firstPayload.run_root, "--dry-run"], tempRoot);
         const dryRunPayload = JSON.parse(dryRun.stdout);
         const attemptsBeforeResume = await readRunExecutionAttempts(firstPayload.run_root);
@@ -1939,7 +1961,13 @@ process.exit(0);
         expect(resumedPayload.restarted_node_count).toBe(2);
         expect(resumedState.status).toBe("passed");
         expect(resumedState.counts.passed).toBe(3);
-        expect(await readFile(join(repoDir, "done.txt"), "utf8")).toBe("done\n");
+        if (backend === "worktree") {
+            expect(resumedPayload.workspace_change_artifacts.main.changed_files).toEqual(expect.arrayContaining(["seed.txt", "done.txt"]));
+            await expect(access(firstPayload.repo_workspaces.main.workspace_path)).rejects.toThrow();
+            await expect(access(join(repoDir, "seed.txt"))).rejects.toThrow();
+        } else {
+            expect(await readFile(join(repoDir, "done.txt"), "utf8")).toBe("done\n");
+        }
         expect(resumedEvents.filter((event) => event.type === "run.started").at(-1)?.payload).toEqual(expect.objectContaining({
             resumed: true,
             previous_status: "failed",
@@ -1949,7 +1977,7 @@ process.exit(0);
         expect(attempts.filter((attempt) => attempt.authored_id === "write_seed")).toHaveLength(2);
         expect(attempts.filter((attempt) => attempt.authored_id === "gate_resume")).toHaveLength(3);
         expect(attempts.filter((attempt) => attempt.authored_id === "after_resume")).toHaveLength(1);
-        expect(resumedProgress).toContain("agentflow: RUN      resume · from=failed · preserved=1 restarted=2 · workspace=inplace");
+        expect(resumedProgress).toContain(`agentflow: RUN      resume · from=failed · preserved=1 restarted=2 · workspace=${backend}`);
         expect(resumedProgress).toContain("[1/3] RUN      check gate_resume · repo=main");
         expect(resumedProgress).toContain("[2/3] PASS     check gate_resume");
         expect(resumedProgress).toContain("[2/3] RUN      exec after_resume · repo=main");
@@ -1957,6 +1985,58 @@ process.exit(0);
         expect(resumedProgress).toContain("agentflow: PASS     run · 3/3 terminal nodes");
         await rm(tempRoot, { recursive: true, force: true });
     }, 60000);
+    it("keeps rejected runs paused and delivers an accepted note only to the paused node", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-resume-authority-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graphPath = join(root, "agentflow.graph.json");
+            const contextHasNote = "const fs = require('node:fs'); const items = JSON.parse(fs.readFileSync(process.env.AGENTFLOW_CONTEXT_PACKET)).materials; const note = items.find(i => i.source.from === 'runtime_operator_resume');";
+            await writeFile(graphPath, JSON.stringify({
+                version: "1", graph_id: "authority", repos: { main: { path: "./repo" } },
+                intent: { goal: "Resume a paused review.", acceptance_criteria: ["The paused reviewer receives the note."] },
+                defaults: { workspace_backend: "inplace" }, profiles: { default: {}, supervisor: { harness: "codex-cli" } },
+                supervision: { profile: "supervisor", max_total_interventions: 0 },
+                graph: { type: "sequence", id: "root", steps: [
+                    { type: "exec", id: "review", command: process.execPath, args: ["-e", contextHasNote +
+                        "process.exit(note && fs.readFileSync(note.pointer_path, 'utf8') === 'Use the local fixture.' ? 0 : 1)"] },
+                    { type: "exec", id: "finish", command: process.execPath, args: ["-e", contextHasNote + "process.exit(note ? 1 : 0)"] }
+                ] }
+            }));
+            const initial = JSON.parse((await executeCli(["run", "--graph", graphPath], root)).stdout);
+            expect(initial.status).toBe("failed");
+            const runRoot = initial.run_root;
+            const record = JSON.parse(await readFile(join(runRoot, "run.json"), "utf8"));
+            const state = JSON.parse(await readFile(join(runRoot, "state.json"), "utf8"));
+            const pause = { decision_id: "authority-1", reason: "Operator input required.", target_compiled_id: "root__review",
+                resume_options: ["retry_with_guidance", "fail", "add_context"] };
+            await writeFile(join(runRoot, "run.json"), JSON.stringify({ ...record, status: "paused" }));
+            await writeFile(join(runRoot, "state.json"), JSON.stringify({ ...state, status: "paused", graph_status: "paused",
+                supervisor: { ...state.supervisor, status: "paused", pause } }));
+            const before = await readRunExecutionAttempts(runRoot);
+            const resume = ["resume", "--run-root", runRoot];
+            expect((await executeCli([...resume, "--human-action", "add_context"], root)).exitCode).toBe(2);
+            const rejected = await executeCli([...resume, "--human-action", "fail"], root);
+            expect(rejected.exitCode).toBe(1);
+            expect(JSON.parse(rejected.stdout).status).toBe("paused");
+            expect((await executeCli(resume, root)).exitCode).toBe(2);
+            expect(await readRunExecutionAttempts(runRoot)).toEqual(before);
+            vi.stubEnv("AGENTFLOW_CODEX_CLI_BIN", await getSharedMockCodexCli());
+            const contenders = await Promise.all(Array.from({ length: 2 }, () =>
+                executeCliRaw([...resume, "--human-action", "add_context", "--human-note", "Use the local fixture."], root)
+            ));
+            expect(contenders.map(result => result.exitCode).sort()).toEqual([0, 1]);
+            const finalState = JSON.parse(await readFile(join(runRoot, "state.json"), "utf8"));
+            expect(finalState.supervisor.pause).toBeUndefined();
+            expect(finalState.status).toBe("passed");
+            const ledger = (await readFile(join(runRoot, "runtime", "human-resume-input.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+            expect(ledger.map(input => [input.decision_id, input.action])).toEqual([["authority-1", "fail"], ["authority-1", "add_context"]]);
+        } finally {
+            vi.unstubAllEnvs();
+            await rm(root, { recursive: true, force: true });
+        }
+    });
     it("recompiles the original graph on resume and invalidates changed passed work", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-cli-resume-recompile-"));
         const repoDir = join(tempRoot, "repo");
@@ -2689,6 +2769,41 @@ process.exit(0);
         expect(graphHelp.stdout).toContain("--diagram-output graph.mmd");
         expect(graphHelp.stdout).toContain("--diagram-image-output graph.svg");
         expect(graphHelp.stdout).toContain("Repo paths in $.repos.*.path resolve relative to the graph file directory.");
+    });
+    it("emits a portable starter that passes strict validation in a fresh repository", async () => {
+        const repo = await mkdtemp(join(tmpdir(), "agentflow-starter-"));
+        try {
+            await initGitRepo(repo);
+            const example = await executeCliRaw(["graph-help", "--example"], repo);
+            expect(example.exitCode).toBe(0);
+            const graph = JSON.parse(example.stdout);
+            const help = await executeCliRaw(["graph-help"]);
+            expect(help.stdout).toContain(example.stdout);
+            const path = join(repo, "agentflow.graph.json");
+            await writeFile(path, example.stdout);
+            const validate = () => executeCliRaw(["validate", "--graph", path, "--strict"], repo);
+            const validated = await withMockValidateHarnesses(validate);
+            expect(validated.exitCode).toBe(0);
+            expect(JSON.parse(validated.stdout).findings).toMatchObject({ blockers: [], warnings: [] });
+
+            // A different worker can run even when the harness needed to verify and curate is missing.
+            graph.profiles.default.harness = "cursor-cli";
+            await writeFile(path, JSON.stringify(graph));
+            await withMockValidateHarnesses(async () => {
+                process.env.AGENTFLOW_CODEX_CLI_BIN = join(repo, "missing-supervisor");
+                const result = await validate();
+                expect(result.exitCode).toBe(1);
+                expect(JSON.parse(result.stdout).findings.blockers).toEqual(expect.arrayContaining([
+                    expect.objectContaining({ kind: "harness", target: "codex-cli" })
+                ]));
+            });
+        } finally {
+            await rm(repo, { recursive: true, force: true });
+        }
+    });
+    it("rejects a value for --example and use outside graph-help", async () => {
+        expect((await executeCliRaw(["graph-help", "--example", "unknown"])).exitCode).toBe(2);
+        expect((await executeCliRaw(["validate", "--example"])).exitCode).toBe(2);
     });
     it("rejects the removed control command", async () => {
         const result = await executeCli(["control", "--mission", "mission.json"]);

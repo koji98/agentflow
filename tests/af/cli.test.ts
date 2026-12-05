@@ -55,7 +55,7 @@ async function withStdinBuffer<T>(content: Buffer, callback: () => Promise<T>): 
     }
 }
 function outputOf<T>(result: Awaited<ReturnType<typeof executeAfCli>>): T {
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode, JSON.stringify(result.output)).toBe(0);
     expect(result.output).toBeDefined();
     return result.output as T;
 }
@@ -942,7 +942,11 @@ describe("af runtime CLI", () => {
         expect(orient.stdout).not.toContain("recovery-plan.json");
         expect(orient.stdout).not.toContain("fingerprint");
     });
-    it("rejects broker artifact stdin paths outside the broker request directory", async () => {
+    it.each([
+        ["outside input", "must identify this request's stdin file"],
+        ["missing input", "could not read this request's stdin file"],
+        ["invalid arguments", "expects string arguments"]
+    ])("rejects a broker request with %s", async (failure, message) => {
         const runtime = await createRuntime(tempRoot);
         const brokerDir = await mkdtemp(join(tmpdir(), "agentflow-af-cli-broker-stdin-"));
         const afRunner = join(process.cwd(), "node_modules/.bin/tsx");
@@ -964,12 +968,13 @@ describe("af runtime CLI", () => {
             toolEnv,
             signal: undefined
         } as any);
-        const requestId = "forged-stdin";
-        await mkdir(join(brokerDir, "requests"), { recursive: true });
+        const requestId = "invalid-request";
+        const stdinPath = failure === "outside input" ? join(tempRoot, "outside-stdin.txt")
+            : join(brokerDir, "requests", `${requestId}.stdin`);
         await writeFile(join(brokerDir, "requests", `${requestId}.json`), `${JSON.stringify({
             id: requestId,
-            argv: ["artifact", "write", "handoff"],
-            stdin_path: join(tempRoot, "outside-stdin.txt")
+            argv: failure === "invalid arguments" ? ["artifact", "write", null] : ["artifact", "write", "handoff"],
+            stdin_path: stdinPath
         }, null, 2)}\n`, "utf8");
         try {
             const responsePath = join(brokerDir, "responses", `${requestId}.json`);
@@ -984,7 +989,7 @@ describe("af runtime CLI", () => {
                 await new Promise((resolveWait) => setTimeout(resolveWait, 50));
             }
             expect(response).toEqual(expect.objectContaining({ exit_code: 2 }));
-            expect(response?.stdout).toContain("stdin_path must stay inside");
+            expect(response?.stdout).toContain(message);
             await expect(readFile(join(runtime.output, "handoff.md"), "utf8")).rejects.toThrow();
         }
         finally {
@@ -1334,13 +1339,15 @@ describe("af runtime CLI", () => {
         const argvPath = join(tempRoot, "helper-argv.json");
         await writeExecutable(codexBin, [
             "#!/usr/bin/env node",
-            "import { mkdirSync, writeFileSync } from 'node:fs';",
-            "import { dirname, join } from 'node:path';",
+            "import { writeFileSync } from 'node:fs';",
+            "import { execFileSync } from 'node:child_process';",
             "if (!process.env.AGENTFLOW_RUNTIME_METADATA) process.exit(42);",
             `writeFileSync(${JSON.stringify(argvPath)}, JSON.stringify(process.argv.slice(2)));`,
-            "const artifact = join(process.env.AGENTFLOW_OUTPUT_DIR, 'helper-report.md');",
-            "mkdirSync(dirname(artifact), { recursive: true });",
-            "writeFileSync(artifact, `helper ok\\nmetadata=${process.env.AGENTFLOW_RUNTIME_METADATA}\\n`);",
+            "execFileSync('af', ['orient']);",
+            "const { milestone } = JSON.parse(execFileSync('af', ['milestone', 'add', '--title', 'Report', '--goal', 'Record findings']));",
+            "execFileSync('af', ['milestone', 'complete', milestone.id, '--evidence', 'Recorded in helper-report.md']);",
+            "execFileSync('af', ['artifact', 'write', 'helper-report.md'], { input: 'helper ok\\n' });",
+            "execFileSync('af', ['complete', 'check'], { stdio: 'inherit' });",
             ""
         ].join("\n"));
         process.env.AGENTFLOW_RUNTIME_METADATA = runtime.metadata;
@@ -1376,7 +1383,10 @@ describe("af runtime CLI", () => {
         expect(spawned.agent.sandbox).toBe("read-only");
         const argv = JSON.parse(await readFile(argvPath, "utf8")) as string[];
         expect(argv).toContain('default_permissions="agentflow_judge_permissions"');
-        expect(argv).toContain(`permissions.agentflow_judge_permissions={ extends = ":read-only", network = { enabled = ${networkAccess} } }`);
+        const permissions = argv.find((arg: string) => arg.startsWith("permissions.agentflow_judge_permissions="));
+        expect(permissions).toContain(`extends = ":read-only", network = { enabled = ${networkAccess} }`);
+        expect(permissions).toMatch(/filesystem = \{ "[^"]+\/requests" = "write" \}/);
+        expect(argv).not.toContain("--add-dir");
         expect(argv).not.toContain("--sandbox");
         expect(spawned.agent.input_case_file).toBe(join(runtime.root, "case-file.json"));
         await expect(readFile(spawned.artifact, "utf8")).resolves.toContain("helper ok");
@@ -1484,12 +1494,13 @@ describe("af runtime CLI", () => {
         expect(contextShow.exitCode).toBe(2);
         expect(contextShow.stdout).toContain("not allowed by the worker command policy");
     });
-    it("fails af spawn --wait when the helper exits without its required artifact", async () => {
+    it.each([false, true])("fails a helper that skips its completion check (artifact present: %s)", async (artifactExists) => {
         const runtime = await createRuntime(tempRoot, undefined, { af_command_policy: "orchestrator" });
         const codexBin = join(tempRoot, "mock-codex-no-artifact.mjs");
         await writeExecutable(codexBin, [
             "#!/usr/bin/env node",
-            "process.stdout.write('helper finished without artifact\\n');",
+            "import { execFileSync } from 'node:child_process';",
+            ...(artifactExists ? ["execFileSync('af', ['artifact', 'write', 'helper-report.md'], { input: 'Unchecked report.\\n' });"] : []),
             ""
         ].join("\n"));
         process.env.AGENTFLOW_RUNTIME_METADATA = runtime.metadata;
@@ -1513,7 +1524,7 @@ describe("af runtime CLI", () => {
             agent: expect.objectContaining({
                 status: "failed",
                 exit_code: 0,
-                artifacts: {}
+                artifacts: artifactExists ? { "helper-report.md": expect.any(String) } : {}
             })
         }));
     });

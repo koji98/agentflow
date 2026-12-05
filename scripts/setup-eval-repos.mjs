@@ -1250,13 +1250,13 @@ function graphDocument(templateName) {
     profiles: {
       default: {
         harness: "{{workflow.harness}}",
-        model: "gpt-5.4-mini",
+        model: "gpt-6.2-sol",
         reasoning_effort: "low",
         sandbox: "workspace-write"
       },
       supervisor: {
         harness: "{{workflow.harness}}",
-        model: "gpt-5.4-mini",
+        model: "gpt-6.2-sol",
         reasoning_effort: "low",
         sandbox: "read-only"
       }
@@ -1583,7 +1583,7 @@ async function writeSuite() {
         dimensions: [id.replace(/-/g, "_")],
         threshold: 4,
         harness: "codex-cli",
-        model: "gpt-5.4-mini",
+        model: "gpt-6.2-sol",
         reasoning_effort: "low"
       }))
     ],

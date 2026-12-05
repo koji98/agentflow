@@ -1,4 +1,4 @@
-# Codex file and network permissions
+# Codex CLI models and permissions
 
 Codex runs in Agentflow have network access by default. Workers, AI judges, and helper agents can reach the internet and start local test servers. You do not need to change your graph to enable this.
 
@@ -36,12 +36,24 @@ Agentflow uses Codex permission profiles. The graph's `sandbox` chooses its file
 
 For read-only and workspace runs, Agentflow extends the base with a named profile, `agentflow_judge_permissions`, and sets the network choice there. Full-access runs select the built-in profile directly because Codex does not allow extending it. Agentflow does not also pass the older Codex `--sandbox` flag or write older sandbox settings into its temporary config.
 
+Read-only workers send `af` commands through an attempt-specific requests directory. Codex grants writes to that directory. The host writes broker responses. Read-only graph nodes return findings in their final response. Read-only investigation helpers publish their assigned report through `af artifact write` using the same channel. Source files and the shared runtime remain read-only inside the sandbox.
+
 Normal workers still inherit the user's other Codex settings. AI judges, outcome verifiers, evidence checks, and delivery reviews still use an isolated Codex config. They keep only the graph profile's network choice from the supplied native config.
 
 The launch code is in `src/runtime/harness/codex_permissions.ts` and `codex_cli.ts`. Direct helper launches use the same permission builder in `src/af/index.ts`. Cursor settings are unchanged.
 
-## CLI support
+## Models and CLI support
 
-Use a Codex CLI that supports named permission profiles. This change was checked with Codex CLI 0.144.5 on macOS, including a real local-server test and a blocked source-file write. See [OpenAI's permissions guide](https://learn.chatgpt.com/docs/permissions) for the native settings.
+Set `model` to `"auto"` to let the installed CLI and account select the model. Pin a supported model ID on the worker and supervisor profiles when you need comparable benchmark runs. GPT-6.2 Sol (`gpt-6.2-sol`) and Astra (`gpt-6.2-astra`) are current Codex examples. Use `/model` in the CLI to check account availability. [OpenAI model guide](https://learn.chatgpt.com/docs/models)
 
-Host or organization rules may still limit network access. Agentflow does not retry with full access if the CLI rejects the permission profile.
+The graph’s typed `reasoning_effort` values are `none`, `low`, `medium`, `high`, and `xhigh`. Omit the field to use the CLI or model default.
+
+Check the full Agentflow launch path through a one-node graph and a fresh verifier. Set `AGENTFLOW_CODEX_CLI_BIN` to select a specific CLI installation.
+
+```bash
+npm run build
+AGENTFLOW_CODEX_MODEL=gpt-6.2-sol npm run validate:real-harness -- --harness codex-cli
+AGENTFLOW_CODEX_MODEL=gpt-6.2-astra npm run validate:real-harness -- --harness codex-cli --scenario supervisor-recovery
+```
+
+The CLI must support named permission profiles, `exec --ignore-user-config`, and `--ignore-rules`. Isolated invocations use a temporary Codex home and leave workspace configuration untrusted. Host or organization rules can further limit network access. [OpenAI permissions guide](https://learn.chatgpt.com/docs/permissions) and [non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)

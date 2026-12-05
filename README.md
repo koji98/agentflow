@@ -132,145 +132,17 @@ npm run validate:smoke
 
 ## First Run
 
-1. Create `agentflow.graph.json` from the minimal graph below or an example under [docs/examples](docs/examples/README.md).
-2. Validate the graph before launching:
+In the root of a Git repository with a committed `README.md`, the starter surveys contributor setup instructions, writes an evidence-backed Markdown guide, and checks that tracked files still match HEAD. It uses a worktree and the configured Codex CLI model.
 
-   ```bash
-   agentflow validate --graph agentflow.graph.json
-   ```
+Save the starter under a new filename, review the goal and evidence you want, and validate it against the actual repository.
 
-3. Inspect the compiled shape when the graph changes:
-
-   ```bash
-   agentflow validate --graph agentflow.graph.json --show-compiled
-   agentflow validate --graph agentflow.graph.json --diagram-output graph.mmd
-   ```
-
-4. Run the graph:
-
-   ```bash
-   agentflow run --graph agentflow.graph.json
-   ```
-
-5. Review the terminal delivery package, starting with `delivery/01-review-brief.md`, then `delivery/02-run-learnings.md` and `delivery/03-audit-index.md` when needed.
-
-## Minimal Graph
-
-This is the canonical small graph shape: explicit repo, profiles, supervisor profile, node-level `intent`, declared artifact, and deterministic check.
-
-```json
-{
-  "version": "1",
-  "graph_id": "ship-reviewable-change",
-  "intent": {
-    "goal": "Implement a focused change and leave it ready for review.",
-    "constraints": [
-      "Do not turn the graph into an implementation playbook.",
-      "Do not include unrelated refactors."
-    ],
-    "acceptance_criteria": [
-      "The change is implemented.",
-      "Tests or checks provide evidence.",
-      "The review brief explains risk and review order."
-    ]
-  },
-  "repos": {
-    "main": {
-      "path": "."
-    }
-  },
-  "defaults": {
-    "launch_profile": "codex",
-    "workspace_backend": "worktree"
-  },
-  "profiles": {
-    "codex": {
-      "harness": "codex-cli",
-      "model": "gpt-5-codex",
-      "reasoning_effort": "medium",
-      "sandbox": "workspace-write"
-    },
-    "cursor": {
-      "harness": "cursor-cli",
-      "model": "auto",
-      "sandbox": "workspace-write"
-    },
-    "supervisor": {
-      "harness": "codex-cli",
-      "model": "gpt-5-codex",
-      "reasoning_effort": "medium",
-      "sandbox": "workspace-write"
-    }
-  },
-  "supervision": {
-    "profile": "supervisor",
-    "max_total_interventions": 3
-  },
-  "graph": {
-    "type": "sequence",
-    "id": "root",
-    "steps": [
-      {
-        "type": "agent",
-        "id": "implement_slice",
-        "runtime": {
-          "repo": "main",
-          "profile": "codex"
-        },
-        "intent": {
-          "goal": "Implement the scoped change and leave reviewer-ready evidence.",
-          "acceptance_criteria": [
-            "Targeted validation is run or clearly explained.",
-            "The `change_summary` artifact is published with `af artifact write change_summary`.",
-            "The handoff names changed files, validation, and residual risks."
-          ],
-          "constraints": [
-            "Do not rely on the final response as the durable handoff."
-          ]
-        },
-        "support": {
-          "context": [
-            {
-              "name": "goal",
-              "kind": "workspace_file",
-              "path": "README.md",
-              "what": "Repository overview and local workflow guidance.",
-              "why": "It helps the implementation node stay aligned with the current repo contract."
-            }
-          ]
-        },
-        "artifacts": {
-          "change_summary": {
-            "from": "output_dir",
-            "path": "change-summary.md",
-            "description": "Implementation summary written by the agent."
-          }
-        }
-      },
-      {
-        "type": "check",
-        "id": "test",
-        "runtime": {
-          "repo": "main"
-        },
-        "intent": {
-          "goal": "Run the repository test suite to validate the scoped change.",
-          "acceptance_criteria": [
-            "`npm test` exits successfully.",
-            "The check output is usable as reviewer evidence."
-          ],
-          "constraints": []
-        },
-        "check_kind": "deterministic",
-        "command": "npm",
-        "args": [
-          "test"
-        ]
-      }
-    ]
-  }
-}
+```bash
+agentflow graph-help --example > contributor-guide.graph.json
+agentflow validate --graph contributor-guide.graph.json --strict --format summary
+agentflow run --graph contributor-guide.graph.json
 ```
+
+Open `delivery/01-review-brief.md` in the reported run root for the result. For a different task, adapt the intent, context pointers, artifacts, and checks to the new outcome. Repository paths resolve relative to the graph file. The [authoring skill](skills/agentflow-authoring/SKILL.md) explains the choices, and the [graph examples](docs/examples/graphs/README.md) show managed patterns and artifact handoffs.
 
 Switching from Codex CLI to Cursor CLI is a launch-profile choice, not a different graph language. Both harnesses receive the same context packet, runtime CLI, optional support metadata, artifact contract, and output directory. Normal worker profiles inherit native Codex/Cursor config by default; set `profiles.*.harness_config.isolation: "isolated"` when reproducibility matters more than native harness parity. Codex profiles default `approval_policy` to `"never"` so Agentflow owns recovery and authority pauses. `model: "auto"` means Agentflow does not pass an explicit model flag to the selected harness.
 

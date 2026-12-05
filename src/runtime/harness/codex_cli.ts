@@ -191,15 +191,6 @@ async function prepareIsolatedCodexHome(invocation: AgentInvocation): Promise<{
     // Missing auth is reported by codex itself; the harness should not invent a second readiness path.
   }
 
-  await writeFile(
-    join(codexHome, "config.toml"),
-    [
-      `[projects.${JSON.stringify(invocation.repoPath)}]`,
-      'trust_level = "trusted"'
-    ].join("\n"),
-    "utf8"
-  );
-
   return {
     path: codexHome,
     cleanup() {
@@ -245,12 +236,21 @@ function buildCodexArgs(
     "--cd",
     invocation.repoPath
   ];
-  pushAddDir(globalArgs, executionRoot);
-  pushAddDir(globalArgs, invocation.outputDir);
-  pushAddDir(globalArgs, invocation.runtimeDir);
+  if (invocation.sandbox === "workspace-write") {
+    pushAddDir(globalArgs, executionRoot);
+    pushAddDir(globalArgs, invocation.outputDir);
+    pushAddDir(globalArgs, invocation.runtimeDir);
+  }
   const commandArgs = ["exec", "--output-last-message", last_message_path];
+  if (harnessConfig.isolation === "isolated") {
+    commandArgs.push("--ignore-user-config", "--ignore-rules");
+  }
   pushCodexConfigArgs(commandArgs, harnessConfig);
-  commandArgs.push(...buildCodexPermissionArgs(invocation.sandbox, resolveCodexNetworkAccess(harnessConfig.codex?.config)));
+  commandArgs.push(...buildCodexPermissionArgs(
+    invocation.sandbox,
+    resolveCodexNetworkAccess(harnessConfig.codex?.config),
+    isTrustCheckPrompt(invocation) ? undefined : invocation.toolEnv?.AGENTFLOW_AF_BROKER_DIR
+  ));
 
   if (invocation.skipGitRepoCheck) {
     commandArgs.push("--skip-git-repo-check");

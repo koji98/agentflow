@@ -9,51 +9,17 @@
       "args": [
         "--pr",
         "{{config.pr_id}}",
-        "--once"
+        "--once",
+        "--publish"
       ],
-      "artifacts": {
-        "pr_status_raw": {
-          "from": "output_dir",
-          "path": "pr-status-raw.txt",
-          "description": "Raw stdout from the babysit poll-pr script for PR {{config.pr_id}}."
-        }
-      },
       "intent": {
-        "goal": "Poll the configured pull request once and capture the raw status output.",
+        "goal": "Generate the simulated pull request status for the requested id.",
         "acceptance_criteria": [
-          "The plugin command exits successfully for the configured PR.",
-          "The raw status artifact is written for the publishing node."
-        ],
-        "constraints": []
-      },
-      "runtime": {
-        "repo": "main"
-      }
-    },
-    {
-      "type": "agent",
-      "id": "publish_status",
-      "intent": {
-        "goal": "Read the polled status from the pr_status_raw artifact and publish a clean JSON report.",
-        "acceptance_criteria": [
-          "The JSON report faithfully summarizes the raw PR status artifact.",
-          "The output is suitable for downstream workflow consumption."
-        ],
-        "constraints": []
-      },
-      "runtime": {
-        "repo": "main"
-      },
-      "support": {
-        "context": [
-          {
-            "ref": "poll_status.pr_status_raw",
-            "name": "pr_status_raw",
-            "what": "Artifact reference poll_status.pr_status_raw.",
-            "why": "Needed to complete this node intent.",
-            "kind": "artifact"
-          }
+          "The published JSON records the requested id, simulated state, and check result."
         ]
+      },
+      "runtime": {
+        "repo": "main"
       }
     }
   ]

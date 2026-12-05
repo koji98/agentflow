@@ -146,11 +146,11 @@ describe("engineering parity eval suite", () => {
       type: "pattern_deep_work"
     }));
     expect(graph.profiles.default).toEqual(expect.objectContaining({
-      model: "gpt-5.5",
+      model: "gpt-6.2-sol",
       reasoning_effort: "high"
     }));
     expect(graph.profiles.supervisor).toEqual(expect.objectContaining({
-      model: "gpt-5.5",
+      model: "gpt-6.2-sol",
       reasoning_effort: "high"
     }));
     expect(graph.graph.steps[0].completion.criteria[0]).toEqual(expect.objectContaining({
@@ -211,7 +211,7 @@ describe("engineering parity grader helpers", () => {
       sourceRepo,
       outputDir: join(tempRoot, "out"),
       label: "direct-codex",
-      model: "gpt-5.5",
+      model: "gpt-6.2-sol",
       reasoning_effort: "high",
       oracle: {
         validation_commands: ["npm test"],
@@ -225,7 +225,7 @@ describe("engineering parity grader helpers", () => {
     expect(result.args).not.toContain("--goal");
     expect(result.args).toEqual(expect.arrayContaining([
       "-m",
-      "gpt-5.5",
+      "gpt-6.2-sol",
       "-c",
       "model_reasoning_effort=\"high\""
     ]));

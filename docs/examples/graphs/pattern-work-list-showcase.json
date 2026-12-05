@@ -89,8 +89,7 @@
         "check_kind": "deterministic",
         "command": "node",
         "args": [
-          "-e",
-          "const fs=require('node:fs'); const path=require('node:path'); const input=process.env.AGENTFLOW_CONTEXT_WORK_ITEMS; const outputDir=process.env.AGENTFLOW_OUTPUT_DIR; const data=JSON.parse(fs.readFileSync(input,'utf8')); const items=Array.isArray(data.items)?data.items:[]; const passed=data.status==='completed' && items.length>0 && items.every((item,index)=>item && item.id===`w${index+1}` && item.status==='completed' && typeof item.summary==='string' && item.summary.trim().length>0); const result={passed,status:data.status,item_count:items.length}; if (outputDir) { fs.mkdirSync(outputDir,{recursive:true}); fs.writeFileSync(path.join(outputDir,'verification.json'), JSON.stringify(result,null,2)+'\\n'); } console.log(JSON.stringify(result)); process.exit(passed?0:1);"
+          "docs/examples/graphs/check-work-items.mjs"
         ],
         "pass_if": {
           "json_path": "$.passed",

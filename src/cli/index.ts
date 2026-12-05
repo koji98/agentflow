@@ -61,6 +61,7 @@ interface GraphCliCommand {
 const repeatableOptionNames = new Set(["config", "evidence"]);
 
 const optionDescriptions: Record<string, string> = {
+  example: "--example                    Print only the starter graph as JSON.",
   graph: "--graph <path>               Authored graph document to validate or run.",
   label: "--label <label>              Optional label appended to the generated run or eval artifact root.",
   "run-root": "--run-root <path>            Existing run root to resume.",
@@ -115,66 +116,63 @@ const optionDescriptions: Record<string, string> = {
   help: "--help, -h                   Show command help."
 };
 
+const starterGraph = {
+  version: graphVersion,
+  graph_id: "contributor-guide",
+  intent: {
+    goal: "Give a new contributor a short guide to working in this repository.",
+    acceptance_criteria: ["The guide identifies the project purpose, setup steps, and available validation commands with source paths."],
+    constraints: ["Do not edit repository files."]
+  },
+  defaults: { workspace_backend: "worktree" },
+  profiles: {
+    default: { harness: "codex-cli", sandbox: "workspace-write" },
+    supervisor: { harness: "codex-cli", sandbox: "read-only" }
+  },
+  supervision: { profile: "supervisor", max_total_interventions: 2 },
+  graph: {
+    type: "sequence",
+    id: "root",
+    steps: [
+      {
+        type: "agent",
+        id: "survey",
+        intent: {
+          goal: "Read the contributor instructions and verify setup and test commands against the repository.",
+          acceptance_criteria: ["Cite the file supporting each command and flag any missing or conflicting instructions."]
+        },
+        support: {
+          context: [{
+            kind: "workspace_file",
+            name: "readme",
+            path: "README.md",
+            what: "The project's introduction and advertised setup steps.",
+            why: "Compare the documented entry points with the commands the repository actually provides."
+          }]
+        },
+        artifacts: {
+          guide: { from: "output_dir", path: "contributor-guide.md", description: "A Markdown guide with evidence-backed commands and documentation gaps." }
+        }
+      },
+      {
+        type: "check",
+        id: "tracked_files_unchanged",
+        intent: {
+          goal: "Confirm that the survey preserved tracked repository files.",
+          acceptance_criteria: ["Tracked files in the survey worktree match HEAD."]
+        },
+        check_kind: "deterministic",
+        command: "git",
+        args: ["diff", "--exit-code", "HEAD", "--"]
+      }
+    ]
+  }
+};
+
 function renderGraphHelp(): string {
   const managedPatternLines = managedPatternDescriptors.map(
     (descriptor) => `- ${descriptor.kind}: ${descriptor.summary}`
   );
-
-  const minimalGraph = [
-    "{",
-    `  "version": "${graphVersion}",`,
-    '  "graph_id": "example-graph",',
-    '  "intent": {',
-    '    "goal": "Implement a reviewable change in the selected repository.",',
-    '    "acceptance_criteria": ["The implementation is understandable, tested, and ready for review."],',
-    '    "constraints": ["Do not change files outside src/** and tests/** unless the graph goal requires otherwise."]',
-    "  },",
-    '  "repos": { "main": { "path": "." } },',
-    '  "profiles": {',
-    '    "default": { "harness": "codex-cli" },',
-    '    "supervisor": { "harness": "codex-cli", "sandbox": "read-only" }',
-    "  },",
-    '  "supervision": { "profile": "supervisor", "max_total_interventions": 2 },',
-    '  "graph": {',
-    '    "type": "sequence",',
-    '    "id": "root",',
-    '    "steps": [',
-    '      {',
-    '        "type": "agent",',
-    '        "id": "implement",',
-    '        "runtime": { "repo": "main", "profile": "default" },',
-    '        "intent": {',
-    '          "goal": "Implement the requested change and publish reviewer evidence.",',
-    '          "acceptance_criteria": ["The handoff names changed files, validation, and risks."],',
-    '          "constraints": ["Do not finish without writing a concise handoff artifact."]',
-    "        },",
-    '        "support": {',
-    '          "context": [{',
-    '            "kind": "workspace_file",',
-    '            "name": "goal",',
-    '            "path": "README.md",',
-    '            "what": "Repository overview and local workflow guidance.",',
-    '            "why": "It helps this node stay aligned with the current repo contract."',
-    '          }]',
-    '        },',
-    '        "artifacts": { "handoff": { "from": "output_dir", "path": "handoff.md", "description": "Markdown handoff from this node." } }',
-    "      },",
-    '      {',
-    '        "type": "check",',
-    '        "id": "verify",',
-    '        "check_kind": "deterministic",',
-    '        "intent": {',
-    '          "goal": "Verify the implementation with the repository test suite.",',
-    '          "acceptance_criteria": ["The command exits successfully."],',
-    '          "constraints": []',
-    "        },",
-    '        "command": "npm",',
-    '        "args": ["test"]',
-    "      }",
-    "    ]",
-    "  }",
-    "}"
-  ].join("\n");
 
   return [
     "Agentflow graph contract",
@@ -187,15 +185,17 @@ function renderGraphHelp(): string {
     `Harness adapters: ${harnessNames.join(", ")}`,
     `Check kinds: ${checkKinds.join(", ")}`,
     `Workspace backends: ${workspaceBackends.join(", ")}`,
-    `Context sources: ${contextSourceKinds.join(", ")}`,
+    `Context sources: ${contextSourceKinds.join(", ")}, artifact`,
     `Artifact sources: ${artifactSourceKinds.join(", ")}`,
     `Reserved automatic artifacts: ${reservedArtifactNames.join(", ")}`,
     "",
     "Managed pattern direction:",
     ...managedPatternLines,
+    `Pattern guides: ${fileURLToPath(new URL("../../docs/product/patterns/README.md", import.meta.url))}`,
+    `Runnable examples: ${fileURLToPath(new URL("../../docs/examples/graphs/README.md", import.meta.url))}`,
     "",
     "Top-level document fields:",
-    "- graph_id",
+    "- version, graph_id, config, config_schema",
     "- repos (defaults to { main: { path: \".\" } } when omitted)",
     "- defaults.launch_profile (defaults to \"default\" when a profile of that name exists)",
     "- defaults.workspace_backend (defaults to \"inplace\")",
@@ -226,7 +226,8 @@ function renderGraphHelp(): string {
     "- profiles and agent nodes may set artifact_repair.max_attempts from 0 to 3; agent nodes default to one repair attempt.",
     "- exec and check support on_failure = fail | continue; soft verification still records the true verifier result.",
     "- evaluation lanes are distinct: check nodes are in-run sensors, semantic_evaluation is a supervisor intervention, managed pattern evaluation is authored workflow structure, and agentflow eval is offline suite grading.",
-    "- executable nodes use support.context for text, workspace files, workspace globs, and prior artifacts; every context entry requires what and why.",
+    "- For existing inputs, set support.context[].kind to workspace_file, workspace_glob, or plugin_file and supply path, name, what, and why.",
+    "- For outputs produced during the run, declare an artifact on the producer and use kind = artifact with ref = producer_id.artifact_name, name, what, and why on the consumer.",
     "- capabilities bundle skill refs, managed tool registry refs, and ambient CLI hints for node opt-in.",
     "- top-level tools is a reusable managed plugin tool registry, not a global grant.",
     "- executable nodes use artifacts to declare durable handoff files from AGENTFLOW_OUTPUT_DIR (execution artifacts/) or the workspace.",
@@ -238,8 +239,8 @@ function renderGraphHelp(): string {
     `- ${repoPathRuleText}`,
     `- ${runsRootContractText}`,
     "",
-    "Minimal graph:",
-    minimalGraph,
+    "Starter graph for a Git repository with a committed README.md (agentflow graph-help --example prints JSON only):",
+    JSON.stringify(starterGraph, null, 2),
     "",
     "Recommended local workflow:",
     "1. agentflow validate --graph agentflow.graph.json",
@@ -255,10 +256,23 @@ function renderGraphHelp(): string {
 const graphHelpCommand: GraphCliCommand = {
   name: "graph-help",
   summary: "Print the authored graph contract, supported node kinds, and a minimal example.",
-  usage: "agentflow graph-help",
-  optionNames: ["help"] as const,
-  examples: ["agentflow graph-help"] as const,
-  async run() {
+  usage: "agentflow graph-help [--example]",
+  optionNames: ["example", "help"] as const,
+  examples: ["agentflow graph-help", "agentflow graph-help --example"] as const,
+  async run(options) {
+    if (options.example !== undefined) {
+      if (options.example !== true) {
+        return {
+          exitCode: 2,
+          stdout: renderCommandUsageError({
+            message: "Option --example takes no value.",
+            commandName: "graph-help",
+            usage: graphHelpCommand.usage
+          })
+        };
+      }
+      return { exitCode: 0, output: starterGraph };
+    }
     return {
       exitCode: 0,
       stdout: renderGraphHelp()

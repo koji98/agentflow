@@ -64,7 +64,7 @@ If a previously interrupted attempt is restarted, a fresh attempt directory is a
 
 ## Inplace + Parallel Caveat
 
-`inplace` workspaces share the repository directory across nodes. When two `agent` or `exec` nodes execute against the same repo concurrently, their diffs may overlap. Agentflow does not lock the workspace; users running parallel inplace nodes should treat the per-node diff as best-effort provenance rather than a strict per-node ledger. `worktree` backends do not have this caveat because each node gets its own working tree.
+Nodes assigned to the same repo alias share its workspace during a run. A worktree isolates the run from the source checkout. Concurrent changes to the same workspace may appear in more than one attempt's diff. Use the final run patch for the combined result. For a worktree this patch is relative to its launch commit and includes commits made by workers as well as pending edits.
 
 ## Limits And Failure Modes
 

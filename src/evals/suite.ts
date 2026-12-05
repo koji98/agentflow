@@ -1,3 +1,4 @@
+import { supervisorResumeActions } from "../supervisor/types.js";
 import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -53,6 +54,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+export function isEvalId(value: unknown): value is string {
+  return typeof value === "string"
+    && /^[a-z0-9][a-z0-9._-]*$/u.test(value)
+    && !value.endsWith(".")
+    && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/u.test(value);
+}
+
+function readEvalId(value: unknown, path: string, diagnostics: EvalDiagnostic[]): string | undefined {
+  if (isEvalId(value)) {
+    return value;
+  }
+  diagnostics.push({
+    path,
+    message: "Use a portable lowercase eval ID beginning with a letter or digit. Dots, hyphens and underscores are allowed. Trailing dots and device names are reserved."
+  });
+  return undefined;
 }
 
 function readBoolean(value: unknown): boolean | undefined {
@@ -179,7 +198,7 @@ function normalizeCriterion(
     return undefined;
   }
 
-  const id = readString(value.id);
+  const id = readEvalId(value.id, `${path}.id`, diagnostics);
   const kind = readString(value.kind);
   const required = readBoolean(value.required);
   const description = readString(value.description);
@@ -191,10 +210,6 @@ function normalizeCriterion(
   const model = readString(value.model);
   const reasoningEffort = value.reasoning_effort;
   const timeoutSec = readNumber(value.timeout_sec);
-
-  if (!id) {
-    diagnostics.push({ path: `${path}.id`, message: "Eval criterion requires non-empty id." });
-  }
 
   if (!kind || !criterionKinds.has(kind as EvalCriterionKind)) {
     diagnostics.push({
@@ -308,7 +323,7 @@ function normalizeSuite(value: unknown, suiteDir: string, diagnostics: EvalDiagn
   );
 
   const version = value.version;
-  const suiteId = readString(value.suite_id);
+  const suiteId = readEvalId(value.suite_id, "$.suite_id", diagnostics);
   const objective = readString(value.objective);
   const defaultTrials = readNumber(value.default_trials);
   const scenarios = Array.isArray(value.scenarios) ? value.scenarios.filter((item): item is string => typeof item === "string") : [];
@@ -322,10 +337,6 @@ function normalizeSuite(value: unknown, suiteDir: string, diagnostics: EvalDiagn
 
   if (version !== "1") {
     diagnostics.push({ path: "$.version", message: 'Eval suite version must be "1".' });
-  }
-
-  if (!suiteId) {
-    diagnostics.push({ path: "$.suite_id", message: "Eval suite requires non-empty suite_id." });
   }
 
   if (!objective) {
@@ -344,8 +355,8 @@ function normalizeSuite(value: unknown, suiteDir: string, diagnostics: EvalDiagn
     diagnostics.push({ path: "$.variants", message: "Eval suite requires at least one variant path." });
   }
 
-  if (!Array.isArray(value.criteria) || criteria.length === 0) {
-    diagnostics.push({ path: "$.criteria", message: "Eval suite requires at least one criterion." });
+  if (!criteria.some((criterion) => criterion.required)) {
+    diagnostics.push({ path: "$.criteria", message: "Eval suite requires at least one required criterion." });
   }
 
   if (version !== "1" || !suiteId || !objective) {
@@ -371,7 +382,7 @@ function normalizeVariant(value: unknown, variantPath: string, diagnostics: Eval
     return undefined;
   }
 
-  const id = readString(value.id);
+  const id = readEvalId(value.id, `variant:${variantPath}.id`, diagnostics);
   const description = readString(value.description);
   const graphTemplate = readString(value.graph_template);
   const promptPack = readString(value.prompt_pack);
@@ -380,10 +391,6 @@ function normalizeVariant(value: unknown, variantPath: string, diagnostics: Eval
     isRecord(envValue)
       ? Object.fromEntries(Object.entries(envValue).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
       : {};
-
-  if (!id) {
-    diagnostics.push({ path: `variant:${variantPath}.id`, message: "Eval variant requires non-empty id." });
-  }
 
   if (!description) {
     diagnostics.push({ path: `variant:${variantPath}.description`, message: "Eval variant requires non-empty description." });
@@ -795,16 +802,18 @@ function normalizeScriptedResume(
   }
 
   const humanAction = readString(value.human_action);
-  const allowedActions = new Set(["approve", "fail", "add_context", "retry_with_guidance", "rebuild_context_then_retry"]);
-  if (!humanAction || !allowedActions.has(humanAction)) {
+  if (!supervisorResumeActions.some(action => action === humanAction)) {
     diagnostics.push({
       path: `${path}.human_action`,
-      message: "scripted_resume human_action must be approve, fail, add_context, retry_with_guidance, or rebuild_context_then_retry."
+      message: `scripted_resume human_action must be one of ${supervisorResumeActions.join(", ")}.`
     });
     return undefined;
   }
 
   const humanNote = typeof value.human_note === "string" ? value.human_note.trim() : undefined;
+  if (humanAction === "add_context" && !humanNote) {
+    diagnostics.push({ path: `${path}.human_note`, message: "add_context requires a human_note." });
+  }
   const resetSupervisorBudget = readBoolean(value.reset_supervisor_budget);
   if (value.reset_supervisor_budget !== undefined && resetSupervisorBudget === undefined) {
     diagnostics.push({ path: `${path}.reset_supervisor_budget`, message: "scripted_resume reset_supervisor_budget must be boolean." });
@@ -905,7 +914,7 @@ function normalizeScenario(
   );
 
   const scenarioDir = dirname(scenarioPath);
-  const id = readString(value.id);
+  const id = readEvalId(value.id, `scenario:${scenarioPath}.id`, diagnostics);
   const bucket = readString(value.bucket);
   const difficulty = readString(value.difficulty);
   const description = readString(value.description);
@@ -925,10 +934,6 @@ function normalizeScenario(
   );
   const criteria = normalizeScenarioCriteria(value.criteria, `scenario:${scenarioPath}.criteria`, diagnostics);
   const metadata = normalizeScenarioMetadata(value.metadata, scenarioDir, `scenario:${scenarioPath}.metadata`, diagnostics);
-
-  if (!id) {
-    diagnostics.push({ path: `scenario:${scenarioPath}.id`, message: "Eval scenario requires non-empty id." });
-  }
 
   if (!bucket) {
     diagnostics.push({ path: `scenario:${scenarioPath}.bucket`, message: "Eval scenario requires non-empty bucket." });
@@ -1128,11 +1133,14 @@ async function validateLoadedPaths(loaded: LoadedEvalSuite): Promise<void> {
     }
     seenCriteriaIds.add(criterion.id);
 
-    if (criterion.kind === "quality" && criterion.rubric_path && !await pathExists(criterion.rubric_path)) {
-      diagnostics.push({
-        path: `criterion:${criterion.id}.rubric`,
-        message: `Quality criterion rubric path does not exist: ${criterion.rubric_path}`
-      });
+    if (criterion.kind === "quality" && criterion.rubric_path) {
+      const rubric = await stat(criterion.rubric_path).catch(() => undefined);
+      if (!rubric?.isFile()) {
+        diagnostics.push({
+          path: `criterion:${criterion.id}.rubric`,
+          message: `Quality criterion rubric must be a file: ${criterion.rubric_path}`
+        });
+      }
     }
   }
 

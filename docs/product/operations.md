@@ -61,7 +61,7 @@ agentflow run --graph agentflow.graph.json
 
 Important launch behavior:
 
-- `workspace_backend: "worktree"` creates isolated git worktrees and cleans them up at terminal state.
+- `workspace_backend: "worktree"` creates isolated Git worktrees. Failed, canceled, and paused runs retain their worktrees under the run root for resume. A successful run removes its worktrees after capturing the changes. Capture compares against the launch commit, including commits made by the worker. If a patch cannot represent an entry, such as a nested Git repository or a changed submodule, the run retains the checkout and records the cause in `capture-error.txt`.
 - `workspace_backend: "inplace"` runs directly against the configured repo path.
 - Codex CLI and Cursor CLI receive the same Agentflow context, `af` runtime CLI, plugin tool, artifact, timeout, and sandbox contract.
 - Normal worker harnesses inherit native Codex/Cursor config by default to preserve direct-run quality. Set `profiles.*.harness_config.isolation: "isolated"` when reproducibility is more important than native harness parity. Runtime trust checks still force isolated config.
@@ -168,6 +168,8 @@ Resume revalidates the current graph, recompiles it, and compares the new contra
 
 Completed work is preserved only when the node contract and graph-level `intent` and `supervision` contracts remain compatible. Node contracts include prompt-affecting support such as context pointers, skills, CLI hints, managed tool grants/config, declared artifacts, policy, commands/checks, and managed lowering metadata. If the human contract or supervision contract changes, affected completed work restarts so the final evidence matches the current graph.
 
+A resumed worktree run continues in its recorded checkout, including uncommitted edits from completed nodes. Keep that checkout while the run may be resumed. If a retained checkout is missing, restore it or launch a new run. When retiring a failed run, remove its worktrees with `git worktree remove <workspace-path>` from the corresponding source repo after saving any changes you need.
+
 Use `--dry-run` before resuming a complicated run. It reports preserved nodes, restarted nodes, initially startable nodes, supervisor status, and remaining budget without reconciling artifacts, creating workspaces, or executing nodes. Use `--reset-supervisor-budget` when the previous run exhausted recovery actions and the operator has changed the graph, environment, credentials, or other blocking condition enough to justify a fresh recovery budget.
 
 Paused runs require explicit human input when actually executing the resume:
@@ -175,6 +177,8 @@ Paused runs require explicit human input when actually executing the resume:
 ```bash
 agentflow resume --run-root <run-root> --human-action retry_with_guidance --human-note "Reviewed the policy pause; retry with this constraint."
 ```
+
+Choose an action listed in the recorded pause. `retry_with_guidance` accepts an optional note. `add_context` requires a note. The resumed target receives the note in its context packet. `fail` records the rejection and leaves the run paused until the operator makes another decision.
 
 Dry-run previews of paused runs do not require `--human-action` because they do not mutate state or continue execution.
 
@@ -260,7 +264,7 @@ When a worktree run produced changes that should be moved into another checkout:
 agentflow apply --run-root <run-root> --repo main --target /path/to/checkout
 ```
 
-Use `--allow-dirty` only when the target checkout's existing changes are intentional. Use `--commit-message` when the application should create a commit in the target checkout.
+Use `--allow-dirty` only when the target checkout's existing changes are intentional. Use `--commit-message` to commit the captured paths. Those paths must be clean before applying. Unrelated staged files stay in the index.
 
 ## Local Validation Before Merge
 

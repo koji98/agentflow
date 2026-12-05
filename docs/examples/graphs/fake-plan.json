@@ -3,8 +3,7 @@
   "graph_id": "fake-plan-demo",
   "repos": {
     "main": {
-      "path": "../../..",
-      "default_branch": "main"
+      "path": "../../.."
     }
   },
   "defaults": {
@@ -14,7 +13,7 @@
   "profiles": {
     "default": {
       "harness": "codex-cli",
-      "model": "gpt-5.4-codex",
+      "model": "auto",
       "reasoning_effort": "medium",
       "sandbox": "read-only"
     },
@@ -48,22 +47,22 @@
             {
               "name": "readme",
               "path": "README.md",
-              "what": "Workspace file README.md.",
-              "why": "Needed to complete this node intent.",
+              "what": "Project introduction and documented first steps.",
+              "why": "Cross-check the advertised workflow against the commands available locally.",
               "kind": "workspace_file"
             },
             {
               "name": "package",
               "path": "package.json",
-              "what": "Workspace file package.json.",
-              "why": "Needed to complete this node intent.",
+              "what": "Package metadata, script definitions, and CLI entry points.",
+              "why": "Verify which developer commands the handoff can recommend.",
               "kind": "workspace_file"
             },
             {
               "name": "scope",
               "path": "docs/product/scope.md",
-              "what": "Workspace file docs/product/scope.md.",
-              "why": "Needed to complete this node intent.",
+              "what": "Product scope and supported local execution surfaces.",
+              "why": "Identify the operator boundaries that constrain a first run.",
               "kind": "workspace_file"
             }
           ]
@@ -75,8 +74,7 @@
         "check_kind": "deterministic",
         "command": "node",
         "args": [
-          "-e",
-          "const fs=require('node:fs'); const pkg=JSON.parse(fs.readFileSync('package.json','utf8')); const workspaces=Array.isArray(pkg.workspaces)?pkg.workspaces:[]; const passed=pkg.name==='agentflow' && workspaces.includes('web-app'); console.log(JSON.stringify({passed, package_name: pkg.name, workspace_count: workspaces.length}, null, 2));"
+          "docs/examples/graphs/check-package.mjs"
         ],
         "pass_if": {
           "json_path": "$.passed",
@@ -85,8 +83,7 @@
         "intent": {
           "goal": "Verify that package metadata matches the expected local Agentflow package shape.",
           "acceptance_criteria": [
-            "The package name is `agentflow`.",
-            "The package metadata exposes the expected workspace structure."
+            "The package is named `agentflow` and exposes validate, run, and inspect scripts."
           ],
           "constraints": []
         },
@@ -115,15 +112,15 @@
             {
               "ref": "inspect_repo.agent_response",
               "name": "inspection_response",
-              "what": "Artifact reference inspect_repo.agent_response.",
-              "why": "Needed to complete this node intent.",
+              "what": "Repository survey with supporting source paths.",
+              "why": "Use its evidence to explain what a new contributor should try first.",
               "kind": "artifact"
             },
             {
               "ref": "verify_package_contract.verification_json",
               "name": "package_contract_result",
-              "what": "Artifact reference verify_package_contract.verification_json.",
-              "why": "Needed to complete this node intent.",
+              "what": "Package compatibility check and the script names it tested.",
+              "why": "Confirm the handoff is consistent with the local package.",
               "kind": "artifact"
             }
           ]

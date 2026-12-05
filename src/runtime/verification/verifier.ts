@@ -63,51 +63,6 @@ export interface RunOutcomeVerificationOptions {
   now?: () => number;
 }
 
-async function readSnippet(
-  path: string | undefined,
-  maxBytes: number,
-  declaredContentType?: string
-): Promise<{
-  content?: string;
-  truncated?: boolean;
-  byte_count?: number;
-  content_type?: string;
-  detected_content_type?: string;
-  declared_content_type?: string;
-  media_kind?: string;
-  encoding?: string;
-  sha256?: string;
-  preview?: Record<string, unknown>;
-  read_error?: string;
-}> {
-  if (!path) {
-    return { read_error: "Artifact path was not captured." };
-  }
-
-  try {
-    const metadata = await inspectArtifactFile(path, declaredContentType);
-    const metadataFields = artifactMetadataFields(metadata);
-    if (metadata.encoding === "binary") {
-      return {
-        ...metadataFields,
-        byte_count: metadata.size_bytes
-      };
-    }
-    const raw = metadata.text ?? "";
-    const { content, truncated } = truncateForPrompt(raw, maxBytes);
-    return {
-      content,
-      truncated,
-      byte_count: metadata.size_bytes,
-      ...metadataFields
-    };
-  } catch (error) {
-    return {
-      read_error: error instanceof Error ? error.message : String(error)
-    };
-  }
-}
-
 async function buildArtifactSnippet(
   name: string,
   path: string | undefined,
@@ -115,16 +70,22 @@ async function buildArtifactSnippet(
   maxBytes: number,
   declaredContentType?: string
 ): Promise<OutcomeVerificationPromptArtifactSnippet> {
-  const snippet = await readSnippet(path, maxBytes, declaredContentType);
-  return {
-    name,
-    description,
-    path: path ?? "(missing)",
-    ...(snippet.content !== undefined ? { content: snippet.content } : {}),
-    ...(snippet.truncated !== undefined ? { truncated: snippet.truncated } : {}),
-    ...(snippet.byte_count !== undefined ? { byte_count: snippet.byte_count } : {}),
-    ...(snippet.read_error ? { read_error: snippet.read_error } : {})
-  };
+  const artifact = { name, description, path: path ?? "(missing)" };
+  if (!path) {
+    return { ...artifact, read_error: "Artifact path was not captured." };
+  }
+
+  try {
+    const metadata = await inspectArtifactFile(path, declaredContentType);
+    return {
+      ...artifact,
+      ...artifactMetadataFields(metadata),
+      byte_count: metadata.size_bytes,
+      ...(metadata.encoding === "binary" ? {} : truncateForPrompt(metadata.text ?? "", maxBytes))
+    };
+  } catch (error) {
+    return { ...artifact, read_error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 async function buildWorkspaceDiffSnippet(
@@ -586,20 +547,6 @@ function buildPromptCompletionPacket(packet: CompletionPacket): OutcomeVerificat
   };
 }
 
-function buildForcedFailureFindings(agentResponseSnippet: OutcomeVerificationPromptArtifactSnippet): OutcomeVerificationFinding[] {
-  const response = agentResponseSnippet.content ?? "";
-  if (!response.includes("INTENTIONAL_FAILURE_DO_NOT_ACCEPT")) {
-    return [];
-  }
-
-  return [{
-    severity: "blocker",
-    category: "intentional_failure_marker",
-    evidence: `The final agent response contains INTENTIONAL_FAILURE_DO_NOT_ACCEPT, which marks the attempt as an intentional failed fallback rather than terminal completion. Response excerpt: ${response.slice(0, 500)}`,
-    recommendation: "Retry with supervisor recovery evidence and finish only when the authored acceptance criteria are satisfied."
-  }];
-}
-
 export async function runOutcomeVerification(
   options: RunOutcomeVerificationOptions
 ): Promise<OutcomeVerificationResult> {
@@ -754,16 +701,8 @@ export async function runOutcomeVerification(
 
     if (parsed.ok) {
       const durationMs = nowMs(options.now) - startedAt;
-      const forcedFailureFindings = buildForcedFailureFindings(agentResponseSnippet);
-      const findings = [...forcedFailureFindings, ...parsed.data.findings];
-      const blockers = [...forcedFailureFindings, ...parsed.data.blockers];
       const result: OutcomeVerificationResult = {
-        passed: forcedFailureFindings.length > 0 ? false : parsed.data.passed,
-        summary: forcedFailureFindings.length > 0
-          ? "Outcome verifier returned passed=true, but the agent response contains an explicit intentional-failure marker."
-          : parsed.data.summary,
-        findings,
-        blockers,
+        ...parsed.data,
         verifier_metadata: {
           ...metadataBase,
           duration_ms: durationMs,

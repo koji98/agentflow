@@ -13,7 +13,7 @@ import type {
   CompiledGraph
 } from "../../graph/compiled.js";
 import { collectReferencedRepoAliases } from "../../graph/repo_aliases.js";
-import { createRunOwnerRecord, type RunOwnerRecord } from "../../artifacts/owner.js";
+import { createRunOwnerRecord, RunWriteLock, type RunOwnerRecord } from "../../artifacts/owner.js";
 import type { GraphDiagnostic, GraphOutcome, HarnessName } from "../../graph/schema.js";
 import type { EffectiveSupervisorPolicy } from "../../graph/profiles.js";
 import { ArtifactWriter } from "../../artifacts/writer.js";
@@ -78,11 +78,10 @@ import {
   registerActiveExecution,
   setNodeStatus,
   type RuntimeRunStatus,
-  type RuntimeSession,
-  type WorkspaceBinding
+  type RuntimeSession
 } from "../session.js";
 import { initializeInplaceWorkspace } from "../workspace/inplace.js";
-import type { NodeWorkspaceChangeArtifacts, WorkspaceSetup } from "../workspace/types.js";
+import type { NodeWorkspaceChangeArtifacts, WorkspaceBackendBinding, WorkspaceSetup } from "../workspace/types.js";
 import { captureWorkspaceChanges } from "../workspace/changes.js";
 import {
   createEphemeralInvestigationWorkspace,
@@ -121,6 +120,7 @@ import {
   spendSupervisorAction,
   type SupervisorBudgetState
 } from "../../supervisor/policy.js";
+import { supervisorResumeActions } from "../../supervisor/types.js";
 import type {
   SupervisorDecision,
   SupervisorInterventionRecord,
@@ -474,7 +474,7 @@ function predictWorkspaceBindings(
   backend: CompiledGraph["launch"]["workspace_backend"],
   runRoot: string,
   repoSources: Record<string, string>
-): Record<string, WorkspaceBinding> {
+): Record<string, WorkspaceBackendBinding> {
   return Object.fromEntries(
     Object.entries(repoSources).map(([repo_alias, source_path]) => [
       repo_alias,
@@ -707,19 +707,6 @@ function buildRunRecord(session: RuntimeSession, runOwner: RunOwnerRecord) {
   };
 }
 
-async function syncRunArtifacts(
-  session: RuntimeSession,
-  writer: ArtifactWriter,
-  runOwner: RunOwnerRecord
-): Promise<ReturnType<typeof buildRuntimeStateSnapshot>> {
-  const state = buildRuntimeStateSnapshot(session);
-  await Promise.all([
-    writer.writeState(state),
-    writer.writeRunRecord(buildRunRecord(session, runOwner))
-  ]);
-  return state;
-}
-
 async function writeTerminalRunSummary(
   session: RuntimeSession,
   writer: ArtifactWriter,
@@ -758,8 +745,7 @@ async function emitEvent(
   );
   session.next_event_seq += 1;
   events.push(event);
-  await writer.appendEvent(event);
-  await syncRunArtifacts(session, writer, runOwner);
+  await writer.persistEvent(event, buildRuntimeStateSnapshot(session), buildRunRecord(session, runOwner));
   if (onEvent) {
     try {
       await onEvent(event);
@@ -1570,6 +1556,20 @@ async function handleFailedNodeWithSupervisor(options: {
     events: options.events,
     onEvent: options.runOptions.on_event
   });
+  async function persistAuthorityPause(decisionId: string, reason: string, briefPath?: string): Promise<void> {
+    options.session.status = "paused";
+    options.session.supervisor.status = "paused";
+    options.session.supervisor.pause = {
+      decision_id: decisionId,
+      reason,
+      target_compiled_id: recoveryTargetNode.compiled_id,
+      target_execution_id: causalContext.selected_target.target_prior_execution_id ?? options.attempt.execution_id,
+      ...(briefPath ? { brief_path: briefPath } : {}),
+      resume_options: [...supervisorResumeActions]
+    };
+    await options.writer.persistAuthorityPause(buildRuntimeStateSnapshot(options.session));
+  }
+
   const action = retryActionForClassification(classification);
 
   if (!action) {
@@ -1612,15 +1612,7 @@ async function handleFailedNodeWithSupervisor(options: {
         spendRuntimeSupervisorAction(options.session, "pause_for_authority");
         options.session.supervisor.intervention_count += 1;
         decision.budget_cost = { total: 1, pause_for_authority: 1 };
-        options.session.supervisor.status = "paused";
-        options.session.supervisor.pause = {
-          decision_id: decisionId,
-          reason: classification.summary,
-          target_compiled_id: recoveryTargetNode.compiled_id,
-          target_execution_id: causalContext.selected_target.target_prior_execution_id ?? options.attempt.execution_id,
-          resume_options: ["retry_with_guidance", "fail", "add_context"]
-        };
-        options.session.status = "paused";
+        await persistAuthorityPause(decisionId, classification.summary);
       }
     }
     await options.writer.appendSupervisorDecision(decision);
@@ -1747,17 +1739,11 @@ async function handleFailedNodeWithSupervisor(options: {
         return false;
       }
       const recovery = recoveryAttempt.value;
-      options.session.supervisor.pause = {
-        ...(options.session.supervisor.pause ?? {
-          decision_id: decisionId,
-          reason: classification.summary,
-          resume_options: ["retry_with_guidance", "fail", "add_context"]
-        }),
-        reason: recovery.recovery_plan.pause_request?.reason ?? classification.summary,
-        ...(typeof recovery.intervention.artifact_paths.recovery_plan_markdown === "string"
-          ? { brief_path: recovery.intervention.artifact_paths.recovery_plan_markdown }
-          : {})
-      };
+      await persistAuthorityPause(
+        decisionId,
+        recovery.recovery_plan.pause_request?.reason ?? classification.summary,
+        recovery.intervention.artifact_paths.recovery_plan_markdown
+      );
       await options.writer.appendSupervisorIntervention(recovery.intervention);
       await emitEvent(
         options.session,
@@ -2001,6 +1987,13 @@ async function handleFailedNodeWithSupervisor(options: {
   }
   const recovery = recoveryAttempt.value;
 
+  if (recovery.recovery_plan.apply_action === "pause_for_authority") {
+    await persistAuthorityPause(
+      decisionId,
+      recovery.recovery_plan.pause_request?.reason ?? classification.summary,
+      recovery.intervention.artifact_paths.recovery_plan_markdown
+    );
+  }
   await options.writer.appendSupervisorIntervention(recovery.intervention);
   await emitEvent(
     options.session,
@@ -2030,21 +2023,7 @@ async function handleFailedNodeWithSupervisor(options: {
     }
   );
 
-  if (recovery.recovery_plan.apply_action === "pause_for_authority") {
-    options.session.supervisor.status = "paused";
-    options.session.status = "paused";
-    options.session.supervisor.pause = {
-      decision_id: decisionId,
-      reason: recovery.recovery_plan.pause_request?.reason ?? classification.summary,
-      target_compiled_id: recoveryTargetNode.compiled_id,
-      target_execution_id: causalContext.selected_target.target_prior_execution_id ?? options.attempt.execution_id,
-      ...(recovery.intervention.artifact_paths.recovery_plan_markdown
-        ? { brief_path: recovery.intervention.artifact_paths.recovery_plan_markdown }
-        : {}),
-      resume_options: ["retry_with_guidance", "fail", "add_context"]
-    };
-    return false;
-  }
+  if (recovery.recovery_plan.apply_action === "pause_for_authority") return false;
 
   if (recovery.recovery_plan.apply_action === "fail_terminal" || recovery.recovery_plan.apply_action === "fail_contract_gap") {
     options.session.supervisor.status = "exhausted";
@@ -2883,6 +2862,7 @@ function withSilentAgentHarnessFailureDiagnostic(
   if (
     node.kind !== "agent" ||
     result.status !== "failed" ||
+    isRuntimeFailureCode(result.metadata?.failure_code) ||
     hasText(result.stdout) ||
     hasText(result.stderr) ||
     hasText(result.agent_response)
@@ -3066,18 +3046,32 @@ async function defaultAgentExecutor(
   context.attempt.prompt_sha256 = createHash("sha256").update(`${renderedPrompt}\n`).digest("hex");
 
   const harnessResult = await harness.run(agentInvocation);
+  const metadata = { ...harnessResult.metadata };
+  if (harnessResult.status === "failed" && !isRuntimeFailureCode(metadata.failure_code)) {
+    const diagnostic = (typeof metadata.error === "string" ? metadata.error.trim() : undefined)
+      || harnessResult.stderr?.trim() || harnessResult.stdout?.trim() || harnessResult.transcript?.last_message?.trim();
+    if (metadata.timed_out === true) {
+      metadata.failure_code = "timeout";
+      metadata.error ??= `${harnessName} timed out after ${agentInvocation.timeoutSec} seconds.`;
+    } else if (diagnostic) {
+      const lines = diagnostic.split(/\r?\n/u).filter(line => line.trim()).reverse();
+      const detail = lines.find(line => /^error\b/iu.test(line.trim())) ?? lines[0];
+      metadata.failure_code = "harness_execution_failed";
+      metadata.error ??= `${harnessName} failed (exit ${harnessResult.exitCode}). ${detail?.slice(0, 1000) ?? ""}`.trim();
+    }
+  }
 
   return {
     status: harnessResult.status,
     ...(harnessResult.status !== "canceled" ? { outcome: harnessResult.status } : {}),
     result: {
       exit_code: harnessResult.exitCode,
-      metadata: harnessResult.metadata ?? {}
+      metadata
     },
     stdout: harnessResult.stdout,
     stderr: harnessResult.stderr,
     agent_response: harnessResult.transcript?.last_message ?? harnessResult.stdout ?? "",
-    ...(harnessResult.metadata ? { metadata: harnessResult.metadata } : {})
+    metadata
   };
 }
 
@@ -3736,7 +3730,7 @@ async function executeNode(
   const captureSnapshots = node.kind === "agent" || node.kind === "exec" || node.kind === "check";
   let baselineSnapshot: Awaited<ReturnType<typeof snapshotWorkspaceForNode>> | undefined;
   let workspaceChangeArtifacts: NodeWorkspaceChangeArtifacts | undefined;
-  let attemptMemoryMetadata: Record<string, string> | undefined;
+  let attemptMemoryMetadata: { attempt_memory_path: string; attempt_memory_markdown_path: string } | undefined;
   let executionWorkspacePath = workspace.workspace_path;
   let executionRepoWorkspaces: Record<string, string> = {};
   let ephemeralWorkspaceLease: EphemeralInvestigationWorkspaceLease | undefined;
@@ -3810,6 +3804,7 @@ async function executeNode(
         ...attemptMemoryMetadata
       };
     }
+    const guidance = session.supervisor.operator_guidance?.compiled_id === node.compiled_id ? session.supervisor.operator_guidance : undefined;
     context = await resolveExecutionContext({
       compiled_graph: session.graph,
       node,
@@ -3818,8 +3813,11 @@ async function executeNode(
       workspace_path: executionWorkspacePath,
       repo_workspaces: executionRepoWorkspaces,
       attempts: session.attempts,
+      ...(guidance ? { operator_guidance: guidance } : {}),
       ...(activeRecoveryEnvelope ? { recovery_envelope: activeRecoveryEnvelope } : {})
     });
+
+    if (guidance) delete session.supervisor.operator_guidance;
 
     await copyManagedArtifactForwards({
       node,
@@ -3867,57 +3865,32 @@ async function executeNode(
       );
     };
 
+    const executionContext = {
+      run_root: options.run_root,
+      run_id: session.run_id,
+      graph_id: session.graph.graph_id,
+      graph_intent: session.graph.intent,
+      credential_specs: session.graph.credential_specs ?? {},
+      attempt,
+      workspace_path: executionWorkspacePath,
+      execution_dir: attempt.execution_dir,
+      context_packet_path: context.packet_path,
+      context_manifest_path: context.manifest_path,
+      ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
+      ...attemptMemoryMetadata,
+      environment: runtimeEnvironment,
+      ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
+      signal
+    };
+    const output = { on_stdout_chunk: logSink.on_stdout_chunk, on_stderr_chunk: logSink.on_stderr_chunk };
+    const materials = context.packet.materials;
+    const usedCustomAgentExecutor = node.kind === "agent" && Boolean(options.executors?.agent);
     let result: RuntimeNodeExecutionResult;
-    const usedCustomAgentExecutor =
-      node.kind === "agent" && Boolean(options.executors?.agent);
-
     if (node.kind === "exec") {
+      const input = { ...executionContext, ...output, node, context_materials: materials };
       result = options.executors?.exec
-        ? await options.executors.exec({
-            run_root: options.run_root,
-            run_id: session.run_id,
-            graph_id: session.graph.graph_id,
-            graph_intent: session.graph.intent,
-            credential_specs: session.graph.credential_specs ?? {},
-            node,
-            attempt,
-            workspace_path: executionWorkspacePath,
-            execution_dir: attempt.execution_dir,
-            context_packet_path: context.packet_path,
-            context_manifest_path: context.manifest_path,
-            context_materials: context.packet.materials,
-            ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
-            ...(attemptMemoryMetadata?.attempt_memory_path ? { attempt_memory_path: attemptMemoryMetadata.attempt_memory_path } : {}),
-            ...(attemptMemoryMetadata?.attempt_memory_markdown_path ? { attempt_memory_markdown_path: attemptMemoryMetadata.attempt_memory_markdown_path } : {}),
-            emit_managed_progress: emitManagedProgress,
-            environment: runtimeEnvironment,
-            ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
-            signal,
-            on_stdout_chunk: logSink.on_stdout_chunk,
-            on_stderr_chunk: logSink.on_stderr_chunk
-          })
-        : await defaultExecExecutor({
-            run_root: options.run_root,
-            run_id: session.run_id,
-            graph_id: session.graph.graph_id,
-            graph_intent: session.graph.intent,
-            credential_specs: session.graph.credential_specs ?? {},
-            node,
-            attempt,
-            workspace_path: executionWorkspacePath,
-            execution_dir: attempt.execution_dir,
-            context_packet_path: context.packet_path,
-            context_manifest_path: context.manifest_path,
-            context_materials: context.packet.materials,
-            ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
-            ...(attemptMemoryMetadata?.attempt_memory_path ? { attempt_memory_path: attemptMemoryMetadata.attempt_memory_path } : {}),
-            ...(attemptMemoryMetadata?.attempt_memory_markdown_path ? { attempt_memory_markdown_path: attemptMemoryMetadata.attempt_memory_markdown_path } : {}),
-            environment: runtimeEnvironment,
-            ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
-            signal,
-            on_stdout_chunk: logSink.on_stdout_chunk,
-            on_stderr_chunk: logSink.on_stderr_chunk
-          });
+        ? await options.executors.exec({ ...input, emit_managed_progress: emitManagedProgress })
+        : await defaultExecExecutor(input);
     } else if (node.kind === "check") {
       await emitEvent(
         session,
@@ -3938,131 +3911,20 @@ async function executeNode(
           attempt_index: attempt.attempt_index
         }
       );
+      const input = { ...executionContext, ...output, node, context_materials: materials };
       result = options.executors?.check
-        ? await options.executors.check({
-            run_root: options.run_root,
-            run_id: session.run_id,
-            graph_id: session.graph.graph_id,
-            graph_intent: session.graph.intent,
-            credential_specs: session.graph.credential_specs ?? {},
-            node,
-            attempt,
-            workspace_path: executionWorkspacePath,
-            execution_dir: attempt.execution_dir,
-            context_packet_path: context.packet_path,
-            context_manifest_path: context.manifest_path,
-            context_materials: context.packet.materials,
-            ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
-            ...(attemptMemoryMetadata?.attempt_memory_path ? { attempt_memory_path: attemptMemoryMetadata.attempt_memory_path } : {}),
-            ...(attemptMemoryMetadata?.attempt_memory_markdown_path ? { attempt_memory_markdown_path: attemptMemoryMetadata.attempt_memory_markdown_path } : {}),
-            environment: runtimeEnvironment,
-            ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
-            signal,
-            on_stdout_chunk: logSink.on_stdout_chunk,
-            on_stderr_chunk: logSink.on_stderr_chunk
-          })
-        : await defaultCheckExecutor(
-            {
-              run_root: options.run_root,
-              run_id: session.run_id,
-              graph_id: session.graph.graph_id,
-              graph_intent: session.graph.intent,
-              credential_specs: session.graph.credential_specs ?? {},
-              node,
-              attempt,
-              workspace_path: executionWorkspacePath,
-              execution_dir: attempt.execution_dir,
-              context_packet_path: context.packet_path,
-              context_manifest_path: context.manifest_path,
-              context_materials: context.packet.materials,
-              ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
-              ...(attemptMemoryMetadata?.attempt_memory_path ? { attempt_memory_path: attemptMemoryMetadata.attempt_memory_path } : {}),
-              ...(attemptMemoryMetadata?.attempt_memory_markdown_path ? { attempt_memory_markdown_path: attemptMemoryMetadata.attempt_memory_markdown_path } : {}),
-              emit_managed_progress: emitManagedProgress,
-              environment: runtimeEnvironment,
-              ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
-              signal,
-              on_stdout_chunk: logSink.on_stdout_chunk,
-              on_stderr_chunk: logSink.on_stderr_chunk
-            },
-            options.harnesses ?? {}
-          );
+        ? await options.executors.check(input)
+        : await defaultCheckExecutor({ ...input, emit_managed_progress: emitManagedProgress }, options.harnesses ?? {});
     } else if (node.kind === "checkpoint") {
       if (!options.executors?.checkpoint) {
         throw new Error(`Checkpoint "${node.compiled_id}" requires a checkpoint executor.`);
       }
-
-      result = await options.executors.checkpoint({
-        run_root: options.run_root,
-        run_id: session.run_id,
-        graph_id: session.graph.graph_id,
-        graph_intent: session.graph.intent,
-        credential_specs: session.graph.credential_specs ?? {},
-        node,
-        attempt,
-        workspace_path: executionWorkspacePath,
-        execution_dir: attempt.execution_dir,
-        context_packet_path: context.packet_path,
-        context_manifest_path: context.manifest_path,
-        ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
-        ...(attemptMemoryMetadata?.attempt_memory_path ? { attempt_memory_path: attemptMemoryMetadata.attempt_memory_path } : {}),
-        ...(attemptMemoryMetadata?.attempt_memory_markdown_path ? { attempt_memory_markdown_path: attemptMemoryMetadata.attempt_memory_markdown_path } : {}),
-        environment: runtimeEnvironment,
-        ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
-        signal,
-        on_stdout_chunk: logSink.on_stdout_chunk,
-        on_stderr_chunk: logSink.on_stderr_chunk
-      });
+      result = await options.executors.checkpoint({ ...executionContext, ...output, node });
     } else {
+      const input = { ...executionContext, node, context_materials: materials, emit_managed_progress: emitManagedProgress };
       result = options.executors?.agent
-        ? await options.executors.agent({
-            run_root: options.run_root,
-            run_id: session.run_id,
-            graph_id: session.graph.graph_id,
-            graph_intent: session.graph.intent,
-            credential_specs: session.graph.credential_specs ?? {},
-            node,
-            attempt,
-            workspace_path: executionWorkspacePath,
-            execution_dir: attempt.execution_dir,
-            context_packet_path: context.packet_path,
-            context_manifest_path: context.manifest_path,
-            context_materials: context.packet.materials,
-            ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
-            ...(attemptMemoryMetadata?.attempt_memory_path ? { attempt_memory_path: attemptMemoryMetadata.attempt_memory_path } : {}),
-            ...(attemptMemoryMetadata?.attempt_memory_markdown_path ? { attempt_memory_markdown_path: attemptMemoryMetadata.attempt_memory_markdown_path } : {}),
-            emit_managed_progress: emitManagedProgress,
-            environment: runtimeEnvironment,
-            ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
-            signal
-          })
-        : await defaultAgentExecutor(
-            {
-              run_root: options.run_root,
-              run_id: session.run_id,
-              graph_id: session.graph.graph_id,
-              graph_intent: session.graph.intent,
-              credential_specs: session.graph.credential_specs ?? {},
-              node,
-              attempt,
-              workspace_path: executionWorkspacePath,
-              execution_dir: attempt.execution_dir,
-              context_packet_path: context.packet_path,
-              context_manifest_path: context.manifest_path,
-              context_materials: context.packet.materials,
-              ...(activeRecoveryEnvelope ? { supervisor_recovery_envelope: activeRecoveryEnvelope } : {}),
-              ...(attemptMemoryMetadata?.attempt_memory_path ? { attempt_memory_path: attemptMemoryMetadata.attempt_memory_path } : {}),
-              ...(attemptMemoryMetadata?.attempt_memory_markdown_path ? { attempt_memory_markdown_path: attemptMemoryMetadata.attempt_memory_markdown_path } : {}),
-              emit_managed_progress: emitManagedProgress,
-              environment: runtimeEnvironment,
-              ...(runtimeEnv ? { runtime_env: runtimeEnv } : {}),
-              signal,
-              on_stdout_chunk: logSink.on_stdout_chunk,
-              on_stderr_chunk: logSink.on_stderr_chunk
-            },
-            options.harnesses ?? {}
-          );
-
+        ? await options.executors.agent(input)
+        : await defaultAgentExecutor({ ...input, ...output }, options.harnesses ?? {});
     }
 
     if (node.kind === "check") {
@@ -5136,7 +4998,6 @@ async function finalizeRun(
       review_brief: deliveryManifest?.sections.review_brief,
       reason: message
     });
-    state = await syncRunArtifacts(session, writer, runOwner);
   }
 
   state = await writeTerminalRunSummary(session, writer, events, deliveryManifest);
@@ -5172,14 +5033,19 @@ async function finalizeRunWithWorkspaceCleanup(
       Object.values(workspace.repo_workspaces)
     );
 
-    try {
-      await workspace.cleanup();
-    } catch (error) {
+    const captureFailed = workspace.backend === "worktree" &&
+      Object.values(session.workspace_change_artifacts).some(artifact => artifact.capture_error_file);
+    if (outcome === "passed" && captureFailed) {
       finalOutcome = "failed";
-      const message = error instanceof Error ? error.message : String(error);
-      finalReason = finalReason
-        ? `${finalReason} | Workspace cleanup failed: ${message}`
-        : `Workspace cleanup failed: ${message}`;
+      finalReason = "Workspace capture failed. The worktrees have been retained for recovery.";
+    } else if (outcome === "passed") {
+      try {
+        await workspace.cleanup();
+      } catch (error) {
+        finalOutcome = "failed";
+        const message = error instanceof Error ? error.message : String(error);
+        finalReason = `Workspace cleanup failed: ${message}`;
+      }
     }
   }
 
@@ -5530,272 +5396,77 @@ async function executeRunLoop(
     const repeatScopeId = node.repeat_scope_id;
     const repeatScope = repeatScopeId ? session.repeat_scopes.get(repeatScopeId) : undefined;
 
-    if (
-      repeatScope &&
-      repeatScopeId &&
-      node.compiled_id === repeatScope.until_compiled_id &&
-      attempt.iteration_index !== undefined
-    ) {
-      await emitEvent(session, writer, runOwner, events, options.on_event, "repeat.iteration.completed", {
-        outcome,
-        iteration_index: attempt.iteration_index
-      }, {
-        compiled_id: undefined,
-        execution_id: undefined,
-        repeat_scope_id: repeatScopeId,
-        iteration_index: attempt.iteration_index,
-        attempt_index: undefined
-      });
+    if (repeatScope && repeatScopeId && attempt.iteration_index !== undefined) {
+      const until = node.compiled_id === repeatScope.until_compiled_id;
+      const bodyFailed = !until && outcome === "failed" && !hasFailureContinuation(topology, node)
+        && !hasActiveExecutionInRepeatIteration(activeExecutions, repeatScopeId, attempt.iteration_index);
+      if (until || bodyFailed) {
+        await emitEvent(session, writer, runOwner, events, options.on_event, "repeat.iteration.completed", {
+          outcome,
+          iteration_index: attempt.iteration_index,
+          ...(bodyFailed ? { failed_compiled_id: node.compiled_id } : {})
+        }, {
+          compiled_id: undefined,
+          execution_id: undefined,
+          repeat_scope_id: repeatScopeId,
+          iteration_index: attempt.iteration_index,
+          attempt_index: undefined
+        });
 
-      if (outcome === "failed") {
+        if (outcome === "passed") {
+          completeRepeatIteration(session, repeatScopeId, "passed");
+          continue;
+        }
+        const progress = {
+          session, writer, runOwner, events, onEvent: options.on_event,
+          repeatScopeId, repeatScopeAuthoredId: repeatScope.authored_id, node, attempt, outcome
+        };
         const attemptsRemaining = repeatScope.latest_iteration_index < repeatScope.max_attempts;
-
-        if (attemptsRemaining) {
-          const managedStalled = await emitManagedRepeatStalledProgress({
-            session,
-            writer,
-            runOwner,
-            events,
-            onEvent: options.on_event,
-            repeatScopeId,
-            repeatScopeAuthoredId: repeatScope.authored_id,
-            node,
-            attempt,
-            outcome
-          });
-
-          if (managedStalled) {
-            const retried = await handleFailedNodeWithSupervisor({
-              runOptions: options,
-              session,
-              writer,
-              runOwner,
-              events,
-              readyQueue,
-              topology,
-              node,
-              attempt,
-              result,
-              readyNode: {
-                compiled_id: node.compiled_id,
-                deps_satisfied: computeReadyDeps(session, topology, node, attempt.iteration_index) ?? [],
-                repeat_scope_id: attempt.repeat_scope_id,
-                iteration_index: attempt.iteration_index
-              }
-            });
-
-            if (retried) {
-              continue;
-            }
-
-            if (session.status === "paused") {
-              cancelActiveExecutions(activeExecutions);
-              continue;
-            }
-
-            completeRepeatIteration(session, repeatScopeId, "failed");
-            session.status = "failed";
-            await markPendingNodesBlocked(session, writer, runOwner, events, options.on_event, node);
-            cancelActiveExecutions(activeExecutions);
-            continue;
-          }
-
-          const updatedScope = openRepeatIteration(session, repeatScopeId);
+        const needsSupervisor = attemptsRemaining
+          ? until && await emitManagedRepeatStalledProgress(progress)
+          : await emitManagedRepeatExhaustedProgress(progress);
+        if (attemptsRemaining && !needsSupervisor) {
+          const updated = openRepeatIteration(session, repeatScopeId);
           await emitEvent(session, writer, runOwner, events, options.on_event, "repeat.iteration.started", {
-            max_attempts: updatedScope.max_attempts
+            max_attempts: updated.max_attempts
           }, {
             compiled_id: undefined,
             execution_id: undefined,
             repeat_scope_id: repeatScopeId,
-            iteration_index: updatedScope.active_iteration_index,
+            iteration_index: updated.active_iteration_index,
             attempt_index: undefined
           });
-
-          const bodyEntryDeps = topology.repeat_scopes_by_id.get(repeatScopeId)?.body_entry_node_ids.map(
-            (compiledId) =>
-              computeReadyDeps(
-                session,
-                topology,
-                topology.nodes_by_id.get(compiledId)!,
-                updatedScope.active_iteration_index
-              ) ?? []
-          ) ?? [];
-
-          await Promise.all(
-            (topology.repeat_scopes_by_id.get(repeatScopeId)?.body_entry_node_ids ?? []).map(
-              (compiledId, index) =>
-                queueReadyNode(readyQueue, session, writer, runOwner, events, options.on_event, {
-                  compiled_id: compiledId,
-                  deps_satisfied: bodyEntryDeps[index] ?? [],
-                  repeat_scope_id: repeatScopeId,
-                  iteration_index: updatedScope.active_iteration_index
-                })
-            )
-          );
+          const entries = topology.repeat_scopes_by_id.get(repeatScopeId)!.body_entry_node_ids;
+          await Promise.all(entries.map(compiledId => queueReadyNode(readyQueue, session, writer, runOwner, events, options.on_event, {
+            compiled_id: compiledId,
+            deps_satisfied: computeReadyDeps(session, topology, topology.nodes_by_id.get(compiledId)!, updated.active_iteration_index) ?? [],
+            repeat_scope_id: repeatScopeId,
+            iteration_index: updated.active_iteration_index
+          })));
           continue;
         }
-
-        const managedExhausted = await emitManagedRepeatExhaustedProgress({
-          session,
-          writer,
-          runOwner,
-          events,
-          onEvent: options.on_event,
-          repeatScopeId,
-          repeatScopeAuthoredId: repeatScope.authored_id,
-          node,
-          attempt,
-          outcome
-        });
-
-        if (managedExhausted) {
+        if (needsSupervisor) {
           const retried = await handleFailedNodeWithSupervisor({
-            runOptions: options,
-            session,
-            writer,
-            runOwner,
-            events,
-            readyQueue,
-            topology,
-            node,
-            attempt,
-            result,
+            runOptions: options, session, writer, runOwner, events, readyQueue, topology, node, attempt, result,
             readyNode: {
               compiled_id: node.compiled_id,
               deps_satisfied: computeReadyDeps(session, topology, node, attempt.iteration_index) ?? [],
-              repeat_scope_id: attempt.repeat_scope_id,
+              repeat_scope_id: repeatScopeId,
               iteration_index: attempt.iteration_index
             }
           });
-
-          if (retried) {
-            continue;
-          }
-
+          if (retried) continue;
           if (session.status === "paused") {
             cancelActiveExecutions(activeExecutions);
             continue;
           }
         }
-
         completeRepeatIteration(session, repeatScopeId, "failed");
         session.status = "failed";
         await markPendingNodesBlocked(session, writer, runOwner, events, options.on_event, node);
         cancelActiveExecutions(activeExecutions);
         continue;
       }
-
-      completeRepeatIteration(session, repeatScopeId, "passed");
-      continue;
-    }
-
-    if (
-      outcome === "failed" &&
-      repeatScope &&
-      repeatScopeId &&
-      node.compiled_id !== repeatScope.until_compiled_id &&
-      attempt.iteration_index !== undefined &&
-      !hasFailureContinuation(topology, node) &&
-      !hasActiveExecutionInRepeatIteration(activeExecutions, repeatScopeId, attempt.iteration_index)
-    ) {
-      await emitEvent(session, writer, runOwner, events, options.on_event, "repeat.iteration.completed", {
-        outcome,
-        iteration_index: attempt.iteration_index,
-        failed_compiled_id: node.compiled_id
-      }, {
-        compiled_id: undefined,
-        execution_id: undefined,
-        repeat_scope_id: repeatScopeId,
-        iteration_index: attempt.iteration_index,
-        attempt_index: undefined
-      });
-
-      const attemptsRemaining = repeatScope.latest_iteration_index < repeatScope.max_attempts;
-
-      if (attemptsRemaining) {
-        const updatedScope = openRepeatIteration(session, repeatScopeId);
-        await emitEvent(session, writer, runOwner, events, options.on_event, "repeat.iteration.started", {
-          max_attempts: updatedScope.max_attempts
-        }, {
-          compiled_id: undefined,
-          execution_id: undefined,
-          repeat_scope_id: repeatScopeId,
-          iteration_index: updatedScope.active_iteration_index,
-          attempt_index: undefined
-        });
-
-        const bodyEntryDeps = topology.repeat_scopes_by_id.get(repeatScopeId)?.body_entry_node_ids.map(
-          (compiledId) =>
-            computeReadyDeps(
-              session,
-              topology,
-              topology.nodes_by_id.get(compiledId)!,
-              updatedScope.active_iteration_index
-            ) ?? []
-        ) ?? [];
-
-        await Promise.all(
-          (topology.repeat_scopes_by_id.get(repeatScopeId)?.body_entry_node_ids ?? []).map(
-            (compiledId, index) =>
-              queueReadyNode(readyQueue, session, writer, runOwner, events, options.on_event, {
-                compiled_id: compiledId,
-                deps_satisfied: bodyEntryDeps[index] ?? [],
-                repeat_scope_id: repeatScopeId,
-                iteration_index: updatedScope.active_iteration_index
-              })
-          )
-        );
-        continue;
-      }
-
-      const managedExhausted = await emitManagedRepeatExhaustedProgress({
-        session,
-        writer,
-        runOwner,
-        events,
-        onEvent: options.on_event,
-        repeatScopeId,
-        repeatScopeAuthoredId: repeatScope.authored_id,
-        node,
-        attempt,
-        outcome
-      });
-
-      if (managedExhausted) {
-        const retried = await handleFailedNodeWithSupervisor({
-          runOptions: options,
-          session,
-          writer,
-          runOwner,
-          events,
-          readyQueue,
-          topology,
-          node,
-          attempt,
-          result,
-          readyNode: {
-            compiled_id: node.compiled_id,
-            deps_satisfied: computeReadyDeps(session, topology, node, attempt.iteration_index) ?? [],
-            repeat_scope_id: attempt.repeat_scope_id,
-            iteration_index: attempt.iteration_index
-          }
-        });
-
-        if (retried) {
-          continue;
-        }
-
-        if (session.status === "paused") {
-          cancelActiveExecutions(activeExecutions);
-          continue;
-        }
-      }
-
-      completeRepeatIteration(session, repeatScopeId, "failed");
-      session.status = "failed";
-      await markPendingNodesBlocked(session, writer, runOwner, events, options.on_event, node);
-      cancelActiveExecutions(activeExecutions);
-      continue;
     }
 
     if (outcome === "failed" && !hasFailureContinuation(topology, node)) {
@@ -5868,8 +5539,17 @@ function buildInitializeArtifactsOptions(
 export async function runCompiledGraph(
   options: RunCompiledGraphOptions
 ): Promise<RunCompiledGraphResult> {
+  await mkdir(options.run_root, { recursive: true });
+  using lock = await RunWriteLock.tryAcquire(options.run_root);
+  if (!lock) throw new Error("Another process owns this run root.");
   const run_id = deriveRunId(options.run_root);
   const writer = new ArtifactWriter(options.run_root, options.compiled_graph);
+  try {
+    await access(writer.paths.run_file);
+    throw new Error("This run root already contains a run. Resume it or choose a new root.");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   const activeRepoSources = filterActiveRepoSources(options.compiled_graph, options.repo_sources);
   const predictedBindings = predictWorkspaceBindings(
     options.compiled_graph.launch.workspace_backend,
@@ -5958,7 +5638,7 @@ export async function runCompiledGraph(
     repo_workspaces: session.manifest.repo_workspaces
   });
 
-  return executeRunLoop(
+  return await executeRunLoop(
     options,
     session,
     writer,
@@ -5970,11 +5650,14 @@ export async function runCompiledGraph(
 }
 
 export async function resumeCompiledGraph(
-  options: ResumeCompiledGraphOptions
+  options: ResumeCompiledGraphOptions,
+  lock: RunWriteLock
 ): Promise<RunCompiledGraphResult> {
+  lock.assertHeldFor(options.run_root);
   const writer = new ArtifactWriter(options.run_root, options.compiled_graph);
   const runOwner = await createRunOwnerRecord();
   const session = options.resumed_session;
+  session.manifest.repo_workspaces = options.workspace.repo_workspaces;
   const events = [...options.prior_events];
   const topology = buildSchedulerTopology(options.compiled_graph);
   const readiness = await evaluateGraphReadiness({

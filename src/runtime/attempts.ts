@@ -1,3 +1,5 @@
+import { basename, dirname } from "node:path";
+
 import type { GraphOutcome } from "../graph/schema.js";
 import type { CompiledExecutableNode } from "../graph/compiled.js";
 
@@ -27,6 +29,7 @@ export interface RuntimeNodeAttempt {
   context_provenance_path?: string;
   artifacts: Record<string, string>;
   metadata: Record<string, unknown>;
+  managed_items?: { contract_hash: string; accepted_attempt_paths: string[] };
 }
 
 export type AttemptSelector =
@@ -279,4 +282,24 @@ export function latestOutcomeForIteration(
     .filter((attempt) => attempt.iteration_index === iterationIndex);
 
   return attempts.at(-1)?.outcome;
+}
+
+export function finalAttemptIds(
+  attempts: readonly RuntimeNodeAttempt[],
+  selected: Record<string, { execution_id: string }>
+): Set<string> {
+  const final = new Set(Object.values(selected).map((attempt) => attempt.execution_id));
+  const acceptedItemDirs = new Set(attempts
+    .filter((attempt) => final.has(attempt.execution_id))
+    .flatMap((attempt) => attempt.managed_items?.accepted_attempt_paths ?? []));
+  // A parent retry can accept an item from an earlier parent execution.
+  // Its phase records live directly under that accepted item's phases/ directory.
+  for (const attempt of attempts) {
+    const parentDir = dirname(attempt.execution_dir);
+    if (acceptedItemDirs.has(attempt.execution_dir) ||
+        (basename(parentDir) === "phases" && acceptedItemDirs.has(dirname(parentDir)))) {
+      final.add(attempt.execution_id);
+    }
+  }
+  return final;
 }

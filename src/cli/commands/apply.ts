@@ -1,9 +1,8 @@
 import { execFile } from "node:child_process";
-import { access, readFile } from "node:fs/promises";
+import { access, lstat, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 
-import { resolveRunArtifactPaths } from "../../artifacts/paths.js";
 import { readExecutionManifest, readRunState } from "../../artifacts/reader.js";
 import {
   createResumeCliInvocation,
@@ -12,10 +11,6 @@ import {
 
 const execFileAsync = promisify(execFile);
 const gitMaxBuffer = 100 * 1024 * 1024;
-
-function safeSegment(value: string): string {
-  return value.replace(/[^A-Za-z0-9_.-]+/g, "_") || "repo";
-}
 
 function readErrorMessage(error: unknown): string {
   if (typeof error === "object" && error !== null) {
@@ -42,10 +37,6 @@ async function isGitWorktree(cwd: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-async function readJsonFile<TPayload>(filePath: string): Promise<TPayload> {
-  return JSON.parse(await readFile(filePath, "utf8")) as TPayload;
 }
 
 function pickRepoAlias(
@@ -112,7 +103,6 @@ export const applyCommand = {
     }
 
     const run_root = resolve(currentWorkingDirectory, runRootInput);
-    const paths = resolveRunArtifactPaths(run_root);
     const [manifest, state] = await Promise.all([
       readExecutionManifest(run_root),
       readRunState(run_root)
@@ -140,12 +130,25 @@ export const applyCommand = {
     const repo_alias = picked.repo_alias;
     const binding = manifest.repo_workspaces[repo_alias];
     const changeArtifact = state.workspace_change_artifacts[repo_alias];
+    if (changeArtifact?.capture_error_file) {
+      return {
+        exitCode: 1,
+        output: {
+          command: "apply",
+          status: "failed",
+          message: "Workspace change capture failed. Inspect the capture error before applying changes.",
+          run_root,
+          repo_alias,
+          capture_error_file: changeArtifact.capture_error_file
+        }
+      };
+    }
     const target_path =
       typeof options.target === "string"
         ? resolve(currentWorkingDirectory, options.target)
         : binding?.source_path;
 
-    if (!binding || !target_path) {
+    if (!changeArtifact || !binding || !target_path) {
       return {
         exitCode: 1,
         output: {
@@ -172,10 +175,7 @@ export const applyCommand = {
       };
     }
 
-    const diff_file =
-      changeArtifact?.diff_file ?? `${paths.workspace_changes_dir}/${safeSegment(repo_alias)}/diff.patch`;
-    const changed_files_file =
-      changeArtifact?.changed_files_file ?? `${paths.workspace_changes_dir}/${safeSegment(repo_alias)}/changed-files.json`;
+    const { diff_file, changed_files } = changeArtifact;
 
     try {
       await access(diff_file);
@@ -195,10 +195,6 @@ export const applyCommand = {
     }
 
     const diff = await readFile(diff_file, "utf8");
-    const changed_files = await readJsonFile<string[]>(changed_files_file).catch(
-      () => changeArtifact?.changed_files ?? []
-    );
-
     if (diff.trim().length === 0) {
       return {
         exitCode: 0,
@@ -215,6 +211,8 @@ export const applyCommand = {
       };
     }
 
+    const commitMessage =
+      typeof options["commit-message"] === "string" ? options["commit-message"].trim() : undefined;
     const allowDirty = options["allow-dirty"] === true;
     const targetStatus = await git(target_path, [
       "status",
@@ -238,6 +236,21 @@ export const applyCommand = {
       };
     }
 
+    const targetChangesToCommit = commitMessage && targetStatus && changed_files.length > 0
+      ? await git(target_path, ["--literal-pathspecs", "status", "--porcelain=v1", "--untracked-files=all", "--", ...changed_files])
+      : "";
+    if (commitMessage && (!changed_files.length || targetChangesToCommit.trim())) {
+      return {
+        exitCode: 1,
+        output: {
+          command: "apply",
+          status: "failed",
+          message: "Committing the patch requires a captured file list and clean target files.",
+          run_root, repo_alias, target_path
+        }
+      };
+    }
+
     try {
       await git(target_path, ["apply", "--check", "--binary", diff_file]);
       await git(target_path, ["apply", "--binary", diff_file]);
@@ -257,22 +270,31 @@ export const applyCommand = {
       };
     }
 
-    const commitMessage =
-      typeof options["commit-message"] === "string" ? options["commit-message"].trim() : undefined;
     let commit: { sha: string; message: string } | undefined;
 
     if (commitMessage) {
-      if (changed_files.length > 0) {
-        await git(target_path, ["add", "--", ...changed_files]);
-      }
-
       try {
-        await git(target_path, ["diff", "--cached", "--quiet"]);
-      } catch {
-        await git(target_path, ["commit", "-m", commitMessage]);
-        commit = {
-          sha: (await git(target_path, ["rev-parse", "HEAD"])).trim(),
-          message: commitMessage
+        await git(target_path, ["--literal-pathspecs", "add", "--", ...changed_files]);
+        const commitPaths = await Promise.all(changed_files.map(async (path) => {
+          try {
+            // A tracked file replaced by a directory needs a trailing slash for a path-limited commit.
+            return (await lstat(resolve(target_path, path))).isDirectory() ? path + "/" : path;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === "ENOENT" || code === "ENOTDIR") return path;
+            throw error;
+          }
+        }));
+        await git(target_path, ["--literal-pathspecs", "commit", "--only", "-m", commitMessage, "--", ...commitPaths]);
+        commit = { sha: (await git(target_path, ["rev-parse", "HEAD"])).trim(), message: commitMessage };
+      } catch (error) {
+        return {
+          exitCode: 1,
+          output: {
+            command: "apply", status: "failed", patch_applied: true,
+            message: `Patch applied, but the commit step failed: ${readErrorMessage(error)}`,
+            run_root, repo_alias, target_path, diff_file, changed_files
+          }
         };
       }
     }

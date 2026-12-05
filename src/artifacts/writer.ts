@@ -10,7 +10,7 @@ import {
   type NodeArtifactDirectoryOptions,
   resolveExecutionArtifactsDirectory,
   resolveExecutionHumanDebugHarnessDirectory,
-  resolveExecutionRuntimeDirectory,
+  resolveExecutionRecordPath,
   resolveExecutionRuntimeResultPath,
   resolveNodeExecutionDirectory,
   resolveRunArtifactPaths
@@ -19,16 +19,12 @@ import type { RuntimeNodeAttempt } from "../runtime/attempts.js";
 import type { RuntimeEventEnvelope } from "../runtime/events.js";
 import type {
   ExecutionManifest,
-  RuntimeStateSnapshot,
-  WorkspaceBinding
+  RuntimeStateSnapshot
 } from "../runtime/session.js";
+import { replaceJsonFile, serializeJson, writeJson } from "./json.js";
+import type { RunRecord } from "./reader.js";
 import type { RunOwnerRecord } from "./owner.js";
 import type { SupervisorDecision, SupervisorInterventionRecord } from "../supervisor/types.js";
-
-async function writeJson(filePath: string, payload: unknown): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(filePath, `${JSON.stringify(payload, null, 2)}\n`);
-}
 
 async function writeText(filePath: string, contents: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
@@ -42,7 +38,7 @@ function executionRuntimePaths(executionDir: string): {
   result_path: string;
 } {
   return {
-    execution_json_path: join(resolveExecutionRuntimeDirectory(executionDir), "execution.json"),
+    execution_json_path: resolveExecutionRecordPath(executionDir),
     stdout_log_path: join(resolveExecutionHumanDebugHarnessDirectory(executionDir), "stdout.log"),
     stderr_log_path: join(resolveExecutionHumanDebugHarnessDirectory(executionDir), "stderr.log"),
     result_path: resolveExecutionRuntimeResultPath(executionDir)
@@ -52,6 +48,7 @@ function executionRuntimePaths(executionDir: string): {
 export class ArtifactWriter {
   readonly run_root: string;
   readonly paths: ReturnType<typeof resolveRunArtifactPaths>;
+  private pendingEvent = Promise.resolve();
   private readonly node_directory_options: Map<string, NodeArtifactDirectoryOptions>;
 
   constructor(runRoot: string, graph?: Pick<CompiledGraph, "nodes">) {
@@ -69,33 +66,9 @@ export class ArtifactWriter {
     );
   }
 
-  async writeRunRecord(options: {
-    run_id: string;
-    graph_id: string;
-    launch_profile: string;
-    workspace_backend: ExecutionManifest["workspace_backend"];
-    graph_path?: string;
-    status: RuntimeStateSnapshot["status"];
-    started_at: string;
-    ended_at?: string;
-  } & RunOwnerRecord): Promise<void> {
-    await writeJson(this.paths.run_file, {
-      run_id: options.run_id,
-      graph_id: options.graph_id,
-      launch_profile: options.launch_profile,
-      workspace_backend: options.workspace_backend,
-      ...(options.graph_path ? { graph_path: options.graph_path } : {}),
-      status: options.status,
-      started_at: options.started_at,
-      ...(options.ended_at ? { ended_at: options.ended_at } : {}),
-      ...(options.owner_pid !== undefined ? { owner_pid: options.owner_pid } : {}),
-      ...(options.owner_started_at ? { owner_started_at: options.owner_started_at } : {}),
-      ...(options.owner_hostname ? { owner_hostname: options.owner_hostname } : {})
-    });
-  }
-
   async initializeRunArtifacts(options: {
     run_id: string;
+    graph_path?: string;
     graph: CompiledGraph;
     authored_graph?: AuthoredGraphDocument;
     manifest: ExecutionManifest;
@@ -107,13 +80,15 @@ export class ArtifactWriter {
     await mkdir(this.paths.workspace_changes_dir, { recursive: true });
     await mkdir(this.paths.nodes_dir, { recursive: true });
 
-    await this.writeRunRecord({
+    await writeJson(this.paths.run_file, {
       run_id: options.run_id,
       graph_id: options.graph.graph_id,
       launch_profile: options.graph.launch.launch_profile,
       workspace_backend: options.graph.launch.workspace_backend,
       status: options.state.status,
       started_at: options.state.started_at,
+      ...(options.state.ended_at ? { ended_at: options.state.ended_at } : {}),
+      ...(options.graph_path ? { graph_path: options.graph_path } : {}),
       ...(options.owner_pid !== undefined ? { owner_pid: options.owner_pid } : {}),
       ...(options.owner_started_at ? { owner_started_at: options.owner_started_at } : {}),
       ...(options.owner_hostname ? { owner_hostname: options.owner_hostname } : {})
@@ -137,8 +112,26 @@ export class ArtifactWriter {
     await this.initializeSupervisorLedger();
   }
 
-  async appendEvent(event: RuntimeEventEnvelope): Promise<void> {
-    await appendFile(this.paths.events_file, `${JSON.stringify(event)}\n`);
+  persistEvent(event: RuntimeEventEnvelope, state: RuntimeStateSnapshot, record: RunRecord): Promise<void> {
+    const eventLine = JSON.stringify(event) + "\n";
+    const stateJson = serializeJson(state);
+    const recordJson = serializeJson(record);
+    this.pendingEvent = this.pendingEvent.then(async () => {
+      await appendFile(this.paths.events_file, eventLine);
+      await Promise.all([
+        replaceJsonFile(this.paths.state_file, stateJson),
+        replaceJsonFile(this.paths.run_file, recordJson)
+      ]);
+    });
+    return this.pendingEvent;
+  }
+
+  // Commit the authority boundary before publishing any decision/intervention
+  // that announces it. Keep it ordered with already queued event snapshots.
+  persistAuthorityPause(state: RuntimeStateSnapshot): Promise<void> {
+    const contents = serializeJson(state);
+    this.pendingEvent = this.pendingEvent.then(() => replaceJsonFile(this.paths.state_file, contents));
+    return this.pendingEvent;
   }
 
   async initializeSupervisorLedger(): Promise<void> {
@@ -167,10 +160,6 @@ export class ArtifactWriter {
   async appendSupervisorIntervention(record: SupervisorInterventionRecord): Promise<void> {
     await mkdir(dirname(this.paths.interventions_file), { recursive: true });
     await appendFile(this.paths.interventions_file, `${JSON.stringify(record)}\n`);
-  }
-
-  async writeState(state: RuntimeStateSnapshot): Promise<void> {
-    await writeJson(this.paths.state_file, state);
   }
 
   async writeRunSummary(summary: string): Promise<void> {
@@ -209,19 +198,7 @@ export class ArtifactWriter {
     const executionDir = attempt.execution_dir;
     const paths = executionRuntimePaths(executionDir);
     await writeJson(paths.execution_json_path, {
-      execution_id: attempt.execution_id,
-      compiled_id: attempt.compiled_id,
-      authored_id: attempt.authored_id,
-      kind: attempt.kind,
-      repo_alias: attempt.repo_alias,
-      attempt_index: attempt.attempt_index,
-      ...(attempt.repeat_scope_id ? { repeat_scope_id: attempt.repeat_scope_id } : {}),
-      ...(attempt.iteration_index !== undefined ? { iteration_index: attempt.iteration_index } : {}),
-      ...(attempt.iteration_attempt_index !== undefined
-        ? { iteration_attempt_index: attempt.iteration_attempt_index }
-        : {}),
-      status: attempt.status,
-      started_at: attempt.started_at,
+      ...attempt,
       ...(context?.packet_path ? { context_packet_path: context.packet_path } : {}),
       ...(context?.manifest_path ? { context_manifest_path: context.manifest_path } : {}),
       ...(context?.provenance_path ? { context_provenance_path: context.provenance_path } : {})
@@ -243,7 +220,6 @@ export class ArtifactWriter {
   ): Promise<void> {
     const paths = executionRuntimePaths(attempt.execution_dir);
 
-    await writeJson(paths.execution_json_path, attempt);
     await writeJson(paths.result_path, payload.result);
 
     if (payload.stdout !== undefined) {
@@ -253,6 +229,8 @@ export class ArtifactWriter {
     if (payload.stderr !== undefined) {
       await writeText(paths.stderr_log_path, payload.stderr);
     }
+    // A terminal execution record is the durable completion marker used by resume.
+    await writeJson(paths.execution_json_path, attempt);
   }
 
   async appendExecutionLogChunk(logPath: string, chunk: string): Promise<void> {

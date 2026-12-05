@@ -69,6 +69,9 @@ describe("eval trace packets", () => {
             run_id: "run-test",
             graph_id: "trace-test",
             status: "passed",
+            delivery_status: "passed",
+            review_ready: true,
+            latest_execution_by_compiled_id: { ship: { execution_id: "exec__ship__attempt_1" } },
             counts: { total: 1, passed: 1 }
         });
         await mkdir(dirname(paths.events_file), { recursive: true });
@@ -192,7 +195,28 @@ describe("eval trace packets", () => {
             exit_code: 0,
             duration_ms: 6
         })}\n`, "utf8");
+        const draftPath = join(runRoot, "superseded.md");
+        await writeFile(draftPath, "An earlier draft", "utf8");
+        await writeJson(join(dirname(executionDir), "002-ship", "runtime", "execution.json"), {
+            execution_id: "superseded", compiled_id: "ship", authored_id: "ship", attempt_index: 2,
+            status: "failed", kind: "agent", artifacts: { draft: draftPath }, metadata: {}
+        });
+        await writeJson(join(paths.nodes_dir, "obsolete", "executions", "001", "runtime", "execution.json"), {
+            execution_id: "obsolete", compiled_id: "removed-node", authored_id: "removed-node", attempt_index: 1,
+            status: "passed", kind: "agent", artifacts: { removed: draftPath }, metadata: {}
+        });
+        const deliveryEvent = { seq: 2, type: "delivery.package.completed", run_id: "run-test", ts: "2026-05-03T12:00:06.000Z", payload: {} };
+        const events = await readFile(paths.events_file, "utf8") + [
+            { ...deliveryEvent, type: "supervisor.intervention.completed" },
+            { ...deliveryEvent, seq: 3, type: "supervisor.gate_rerun_scheduled" },
+            { ...deliveryEvent, seq: 4 }
+        ].map((event) => JSON.stringify(event) + "\n").join("");
+        await writeFile(paths.events_file, events);
         const packet = await buildEvalTracePacket({ run_root: runRoot });
+        expect(packet.metrics.recovery_cycles).toBe(1);
+        expect(packet.supervisor).toMatchObject({ intervention_count: 1, recovery_count: 1 });
+        expect(packet.artifacts.some((artifact) => artifact.path === draftPath)).toBe(false);
+        expect(packet.trajectory).toContainEqual(expect.objectContaining({ kind: "artifact_write", path: draftPath }));
         expect(packet.trajectory).toEqual(expect.arrayContaining([
             expect.objectContaining({
                 kind: "completion_packet",
@@ -252,6 +276,11 @@ describe("eval trace packets", () => {
             delivery_status: "passed",
             review_ready: true
         }));
+        expect(packet.delivery.manifest).toBeDefined();
+        await writeFile(paths.events_file, events + JSON.stringify({ ...deliveryEvent, seq: 5, type: "run.preflight_failed" }) + "\n");
+        const resumed = await buildEvalTracePacket({ run_root: runRoot });
+        expect(resumed.delivery.manifest_path).toBeUndefined();
+        expect(resumed.trajectory.some((event) => event.kind === "delivery")).toBe(false);
         await expect(readFile(completionPacketPath, "utf8")).resolves.toContain("ready_for_verification");
     });
 });

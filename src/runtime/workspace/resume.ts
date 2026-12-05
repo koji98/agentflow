@@ -1,6 +1,6 @@
-import { access, mkdir } from "node:fs/promises";
+import { access, realpath } from "node:fs/promises";
 import { execFile } from "node:child_process";
-import { dirname } from "node:path";
+import { join, relative } from "node:path";
 import { promisify } from "node:util";
 
 import type { ExecutionManifest } from "../session.js";
@@ -12,33 +12,32 @@ import { cleanupWorktreeBindings } from "./worktree.js";
 
 const execFileAsync = promisify(execFile);
 
-async function assertGitWorktree(path: string): Promise<void> {
-  const result = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
-    cwd: path
-  });
-
-  if (result.stdout.trim() !== "true") {
-    throw new Error(`Workspace "${path}" is not a git worktree.`);
-  }
-}
-
-async function ensureWorktreeBinding(binding: WorkspaceBackendBinding): Promise<void> {
-  await assertGitWorktree(binding.source_path);
-
+async function verifyRetainedWorktree(binding: WorkspaceBackendBinding, runRoot: string): Promise<void> {
   try {
-    await access(binding.workspace_path);
-    await assertGitWorktree(binding.workspace_path);
-    return;
+    const [runPath, workspacePath, sourceWorktrees, sourceGitDir, workspaceRootAndGitDir] = await Promise.all([
+      realpath(runRoot),
+      realpath(binding.workspace_path),
+      execFileAsync("git", ["worktree", "list", "--porcelain", "-z"], { cwd: binding.source_path }),
+      execFileAsync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: binding.source_path }),
+      execFileAsync("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], { cwd: binding.workspace_path })
+    ]);
+    const expectedPath = join(runPath, "workspaces", binding.repo_alias);
+    const registered = sourceWorktrees.stdout.split("\0").some(field =>
+      field.startsWith("worktree ") && relative(expectedPath, field.slice("worktree ".length)) === "");
+    const [toplevel, gitDir] = workspaceRootAndGitDir.stdout.trimEnd().split(/\r?\n/u);
+    if (workspacePath === expectedPath && registered && toplevel && gitDir &&
+        await realpath(toplevel) === expectedPath && await realpath(sourceGitDir.stdout.trim()) === await realpath(gitDir)) {
+      return;
+    }
   } catch {
-    await mkdir(dirname(binding.workspace_path), { recursive: true });
-    await execFileAsync("git", ["worktree", "add", "--detach", binding.workspace_path, "HEAD"], {
-      cwd: binding.source_path
-    });
+    // Report the recovery action for a missing or invalid binding below.
   }
+  throw new Error(`Resume requires the retained worktree for "${binding.repo_alias}" at ${binding.workspace_path}. Restore the worktree or launch a new run.`);
 }
 
 export async function resumeWorkspaceFromManifest(
-  manifest: ExecutionManifest
+  manifest: ExecutionManifest,
+  runRoot: string
 ): Promise<WorkspaceSetup> {
   const bindings = Object.values(manifest.repo_workspaces);
 
@@ -59,9 +58,7 @@ export async function resumeWorkspaceFromManifest(
     };
   }
 
-  for (const binding of bindings) {
-    await ensureWorktreeBinding(binding);
-  }
+  await Promise.all(bindings.map(binding => verifyRetainedWorktree(binding, runRoot)));
 
   return {
     backend: "worktree",

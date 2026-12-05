@@ -137,8 +137,6 @@ describe("delivery curation prompt", () => {
             delivery_dir: "/tmp/run/delivery"
         });
 
-        expect(prompt).toContain("Required `review-brief` heading outline:");
-        expect(prompt).toContain("Required `run-learnings` heading outline:");
         for (const heading of [
             "## Outcome",
             "## Reviewer Decision",
@@ -159,7 +157,7 @@ describe("delivery curation prompt", () => {
             "## What Worked",
             "## Evidence Links"
         ]) {
-            expect(prompt).toContain(heading);
+            expect(prompt.split("\n").filter((line) => line === heading)).toHaveLength(1);
         }
         expect(prompt).not.toContain("Delivery source JSON:");
         expect(prompt).not.toContain("/tmp/run/delivery/evidence/delivery-source.json");

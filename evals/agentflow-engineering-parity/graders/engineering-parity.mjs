@@ -430,13 +430,14 @@ export function runPairwiseJudge(options) {
 
   const prompt = [
     "You are an implementation quality judge.",
-    "Read pairwise-judge-packet.json in the current directory.",
+    "Grade the two candidates using only the supplied packet.",
     "Return only strict JSON with keys preferred_candidate, scores, rationale, and blockers.",
     "preferred_candidate must be \"A\", \"B\", or \"tie\".",
     "scores must contain integer 1-5 quality scores for A and B.",
     "rationale must be short and evidence-backed.",
     "blockers must be an array of short strings.",
-    "Do not mention Agentflow, direct Codex, variant names, or hidden mapping labels."
+    "Do not mention Agentflow, direct Codex, variant names, or hidden mapping labels.",
+    JSON.stringify(options.judgePacket)
   ].join("\n");
   const execution = runProcess(options.binary, [
     "--cd",
@@ -444,6 +445,9 @@ export function runPairwiseJudge(options) {
     "--sandbox",
     "read-only",
     "exec",
+    "--skip-git-repo-check",
+    "--ignore-user-config",
+    "--ignore-rules",
     "--output-last-message",
     responsePath,
     ...(options.model ? ["-m", options.model] : []),
@@ -458,8 +462,16 @@ export function runPairwiseJudge(options) {
   let parseError;
 
   try {
+    if (execution.exit_code !== 0 || execution.timed_out) {
+      throw new Error(execution.stderr.trim().slice(-1000) || "Pairwise judge invocation failed.");
+    }
     parsed = extractJsonObject(responseText);
+    if (!["A", "B", "tie"].includes(parsed.preferred_candidate)
+      || ![parsed.scores?.A, parsed.scores?.B].every((score) => Number.isInteger(score) && score >= 1 && score <= 5)) {
+      throw new Error("Pairwise judge must choose A, B, or tie and score both candidates from 1 to 5.");
+    }
   } catch (error) {
+    parsed = undefined;
     parseError = error instanceof Error ? error.message : String(error);
   }
 

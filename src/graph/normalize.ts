@@ -415,29 +415,6 @@ function readEnumValue<T extends readonly string[]>(
   return value as T[number];
 }
 
-function readEnumArray<T extends readonly string[]>(
-  value: unknown,
-  path: string,
-  allowed: T,
-  diagnostics: GraphDiagnostic[]
-): T[number][] | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  if (!Array.isArray(value)) {
-    diagnostics.push({
-      path,
-      message: `Expected an array containing only: ${allowed.join(", ")}.`
-    });
-    return undefined;
-  }
-
-  return value
-    .map((item, index) => readEnumValue(item, `${path}[${index}]`, allowed, diagnostics, { required: true }))
-    .filter((item): item is T[number] => item !== undefined);
-}
-
 function normalizePassIf(
   value: unknown,
   path: string,

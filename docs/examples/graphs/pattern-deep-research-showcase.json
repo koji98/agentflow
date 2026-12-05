@@ -3,8 +3,7 @@
   "graph_id": "pattern-deep-research-showcase",
   "repos": {
     "main": {
-      "path": "../../..",
-      "default_branch": "main"
+      "path": "../../.."
     }
   },
   "defaults": {
@@ -14,7 +13,7 @@
   "profiles": {
     "default": {
       "harness": "codex-cli",
-      "model": "gpt-5-codex",
+      "model": "auto",
       "reasoning_effort": "medium",
       "sandbox": "workspace-write"
     },
@@ -60,15 +59,15 @@
             {
               "name": "readme",
               "path": "README.md",
-              "what": "Workspace file README.md.",
-              "why": "Needed to complete this node intent.",
+              "what": "Project introduction and documented first steps.",
+              "why": "Cross-check the advertised workflow against the commands available locally.",
               "kind": "workspace_file"
             },
             {
               "name": "managed_patterns_doc",
               "path": "docs/product/managed-patterns.md",
-              "what": "Workspace file docs/product/managed-patterns.md.",
-              "why": "Needed to complete this node intent.",
+              "what": "Catalog of supported managed patterns and their contracts.",
+              "why": "Use current guarantees when describing where each pattern applies.",
               "kind": "workspace_file"
             }
           ]
@@ -101,8 +100,8 @@
             {
               "ref": "managed_patterns_research.research",
               "name": "managed_research",
-              "what": "Artifact reference managed_patterns_research.research.",
-              "why": "Needed to complete this node intent.",
+              "what": "Research findings, comparison, and cited evidence.",
+              "why": "Use the findings to recommend a pattern for the operator’s task.",
               "kind": "artifact"
             }
           ]

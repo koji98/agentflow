@@ -149,6 +149,8 @@ A missing declared artifact is a runtime failure, not a graph validation failure
 
 When an agent attempt reports success but required declared artifacts are missing, the supervisor may run `repair_artifact` if policy and budget allow. The runtime writes an agent-facing repair brief under `agent/` with missing artifacts, concise evidence pointers, and retry instructions. Raw harness logs stay under `human-debug/` for audit and diagnostic helpers. The repair is accepted only if the missing files now exist at the declared paths.
 
+A read-only agent can hand off its automatic `agent_response`. Its sandbox prohibits declared file outputs. A consumer that needs the check verdict can reference `verification_json` directly.
+
 When an agent harness fails, the runtime preserves the harness failure as the primary diagnostic and does not convert the attempt into a missing-artifact failure. Files written before the failure are not registered as declared artifacts for downstream refs. Later repair or retry prompts may still list those existing paths as prior-attempt evidence so the next worker can inspect useful partial work without treating it as a completed handoff.
 
 ## Why This Shape

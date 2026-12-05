@@ -3,8 +3,7 @@
   "graph_id": "feature-showcase",
   "repos": {
     "main": {
-      "path": "../../..",
-      "default_branch": "main"
+      "path": "../../.."
     }
   },
   "defaults": {
@@ -14,23 +13,23 @@
   "profiles": {
     "default": {
       "harness": "codex-cli",
-      "model": "gpt-5-codex",
+      "model": "auto",
       "reasoning_effort": "medium",
       "sandbox": "workspace-write"
     },
     "analysis": {
       "harness": "codex-cli",
-      "model": "gpt-5-codex",
+      "model": "auto",
       "reasoning_effort": "high",
       "sandbox": "workspace-write"
     },
     "review": {
       "harness": "codex-cli",
-      "model": "gpt-5-codex",
+      "model": "auto",
       "reasoning_effort": "medium",
       "sandbox": "workspace-write",
       "ai_check_defaults": {
-        "model": "gpt-5-codex",
+        "model": "auto",
         "reasoning_effort": "medium"
       }
     },
@@ -72,24 +71,17 @@
             {
               "name": "readme",
               "path": "README.md",
-              "what": "Workspace file README.md.",
-              "why": "Needed to complete this node intent.",
+              "what": "Project introduction and documented first steps.",
+              "why": "Cross-check the advertised workflow against the commands available locally.",
               "kind": "workspace_file"
             },
             {
               "name": "docs",
               "path": "docs/product/*.md",
               "max_files": 4,
-              "what": "Workspace files matching docs/product/*.md.",
-              "why": "Needed to complete this node intent.",
+              "what": "Product documentation for authors and operators.",
+              "why": "Find the prerequisites and review evidence for each stage of the CLI workflow.",
               "kind": "workspace_glob"
-            },
-            {
-              "name": "demo_goal",
-              "path": "README.md",
-              "what": "Repository README for the feature showcase fixture.",
-              "why": "Needed to complete this node intent.",
-              "kind": "workspace_file"
             }
           ]
         }
@@ -125,8 +117,7 @@
             "check_kind": "deterministic",
             "command": "node",
             "args": [
-              "-e",
-              "const fs=require('node:fs'); const pkg=JSON.parse(fs.readFileSync('package.json','utf8')); const passed=pkg.name==='agentflow' && typeof pkg.scripts?.validate==='string' && typeof pkg.scripts?.compile==='string' && typeof pkg.scripts?.run==='string'; console.log(JSON.stringify({passed, package_name: pkg.name, has_validate: typeof pkg.scripts?.validate==='string', has_compile: typeof pkg.scripts?.compile==='string', has_run: typeof pkg.scripts?.run==='string'}, null, 2));"
+              "docs/examples/graphs/check-package.mjs"
             ],
             "pass_if": {
               "json_path": "$.passed",
@@ -142,8 +133,7 @@
             "intent": {
               "goal": "Verify package metadata has the expected Agentflow CLI command scripts.",
               "acceptance_criteria": [
-                "The package name is `agentflow`.",
-                "The package scripts include validate, compile, and run entries."
+                "The package is named `agentflow` and exposes validate, run, and inspect scripts."
               ],
               "constraints": []
             },
@@ -180,17 +170,17 @@
         "support": {
           "context": [
             {
-              "ref": "survey_repo.agent_response",
+              "ref": "survey_repo.survey_notes",
               "name": "survey_response",
-              "what": "Artifact reference survey_repo.agent_response.",
-              "why": "Needed to complete this node intent.",
+              "what": "Repository survey and documented entry points.",
+              "why": "Ground the walkthrough in the repository that was inspected.",
               "kind": "artifact"
             },
             {
               "ref": "verify_package_contract.package_contract",
               "name": "package_contract",
-              "what": "Artifact reference verify_package_contract.package_contract.",
-              "why": "Needed to complete this node intent.",
+              "what": "Package name and availability of the operator scripts.",
+              "why": "Recommend only entry points the package exposes.",
               "kind": "artifact"
             }
           ]
@@ -231,17 +221,17 @@
               "support": {
                 "context": [
                   {
-                    "ref": "synthesize_constraints.agent_response",
+                    "ref": "synthesize_constraints.constraints_brief",
                     "name": "constraints_response",
-                    "what": "Artifact reference synthesize_constraints.agent_response.",
-                    "why": "Needed to complete this node intent.",
+                    "what": "Evidence-backed operator constraints.",
+                    "why": "Use these boundaries when describing what the operator can run.",
                     "kind": "artifact"
                   },
                   {
-                    "ref": "survey_repo.agent_response",
+                    "ref": "survey_repo.survey_notes",
                     "name": "survey_response",
-                    "what": "Artifact reference survey_repo.agent_response.",
-                    "why": "Needed to complete this node intent.",
+                    "what": "Repository survey and documented entry points.",
+                    "why": "Ground the walkthrough in the repository that was inspected.",
                     "kind": "artifact"
                   }
                 ]
@@ -258,10 +248,10 @@
                 }
               },
               "intent": {
-                "goal": "Review the drafted walkthrough, tighten weak spots, and make sure it clearly explains the CLI order, the role of the web UI, and the read-only nature of this showcase.",
+                "goal": "Review the drafted walkthrough, tighten weak spots, and make sure it clearly explains the CLI order, where to find delivery evidence, and the read-only nature of this showcase.",
                 "acceptance_criteria": [
                   "The final walkthrough fixes clarity gaps from the draft.",
-                  "The final walkthrough explains CLI order, web UI role, and read-only behavior."
+                  "The final walkthrough explains CLI order, delivery evidence, and read-only behavior."
                 ],
                 "constraints": [
                   "Do not modify files."
@@ -274,10 +264,10 @@
               "support": {
                 "context": [
                   {
-                    "ref": "draft_walkthrough.agent_response",
+                    "ref": "draft_walkthrough.walkthrough_draft",
                     "name": "draft_response",
-                    "what": "Artifact reference draft_walkthrough.agent_response.",
-                    "why": "Needed to complete this node intent.",
+                    "what": "Draft operator walkthrough.",
+                    "why": "Revise the actual instructions and preserve the steps that already work.",
                     "kind": "artifact"
                   },
                   {
@@ -285,15 +275,15 @@
                     "name": "failed_review_verification",
                     "iteration": "latest_failed",
                     "if_available": true,
-                    "what": "Artifact reference review_walkthrough.verification_json.",
-                    "why": "Needed to complete this node intent.",
+                    "what": "Earlier review findings, when available.",
+                    "why": "Address previously identified gaps in the revised walkthrough.",
                     "kind": "artifact"
                   },
                   {
                     "ref": "verify_package_contract.verification_json",
                     "name": "package_contract_result",
-                    "what": "Artifact reference verify_package_contract.verification_json.",
-                    "why": "Needed to complete this node intent.",
+                    "what": "Package compatibility check and the script names it tested.",
+                    "why": "Confirm the handoff is consistent with the local package.",
                     "kind": "artifact"
                   }
                 ]
@@ -303,11 +293,11 @@
               "type": "check",
               "id": "review_walkthrough",
               "check_kind": "ai",
-              "rubric": "Pass only if the walkthrough clearly mentions validate, compile, run, and ui or web monitor flow, accurately describes the repository as local-first, and does not claim the showcase edits files. Fail if any of those are missing or misleading.",
+              "rubric": "Pass only if the walkthrough clearly mentions how to validate with --show-compiled, run, and inspect the run root, accurately describes the repository as local-first, and does not claim the showcase edits files. Fail if any of those are missing or misleading.",
               "intent": {
                 "goal": "Review the current walkthrough and decide whether it is clear, concrete, and sufficient for a developer to validate, compile, run, and inspect a graph in this repository.",
                 "acceptance_criteria": [
-                  "The walkthrough mentions validate, compile, run, and inspect or monitor flow.",
+                  "The walkthrough mentions how to validate with --show-compiled, run, and inspect the run root.",
                   "The walkthrough is accurate about local-first and read-only behavior."
                 ],
                 "constraints": []
@@ -319,17 +309,17 @@
               "support": {
                 "context": [
                   {
-                    "ref": "tighten_walkthrough.agent_response",
+                    "ref": "tighten_walkthrough.walkthrough_final",
                     "name": "walkthrough_response",
-                    "what": "Artifact reference tighten_walkthrough.agent_response.",
-                    "why": "Needed to complete this node intent.",
+                    "what": "Revised operator walkthrough.",
+                    "why": "Check the commands a reader will actually be given.",
                     "kind": "artifact"
                   },
                   {
-                    "ref": "synthesize_constraints.agent_response",
+                    "ref": "synthesize_constraints.constraints_brief",
                     "name": "constraints_response",
-                    "what": "Artifact reference synthesize_constraints.agent_response.",
-                    "why": "Needed to complete this node intent.",
+                    "what": "Evidence-backed operator constraints.",
+                    "why": "Use these boundaries when describing what the operator can run.",
                     "kind": "artifact"
                   }
                 ]
@@ -361,28 +351,35 @@
         "support": {
           "context": [
             {
-              "ref": "survey_repo.agent_response",
+              "ref": "survey_repo.survey_notes",
               "name": "survey_response",
-              "what": "Artifact reference survey_repo.agent_response.",
-              "why": "Needed to complete this node intent.",
+              "what": "Repository survey and documented entry points.",
+              "why": "Ground the walkthrough in the repository that was inspected.",
               "kind": "artifact"
             },
             {
               "ref": "verify_package_contract.package_contract",
               "name": "package_contract",
-              "what": "Artifact reference verify_package_contract.package_contract.",
-              "why": "Needed to complete this node intent.",
+              "what": "Package name and availability of the operator scripts.",
+              "why": "Recommend only entry points the package exposes.",
               "kind": "artifact"
             },
             {
               "ref": "review_walkthrough.verification_json",
               "name": "review_report",
               "iteration": "latest_passed",
-              "what": "Artifact reference review_walkthrough.verification_json.",
-              "why": "Needed to complete this node intent.",
+              "what": "Passing walkthrough review with supporting observations.",
+              "why": "Record what the reviewer confirmed and any remaining qualifications.",
               "kind": "artifact"
             }
           ]
+        },
+        "artifacts": {
+          "handoff": {
+            "from": "output_dir",
+            "path": "operator-handoff.md",
+            "description": "Verified first-run instructions with review evidence."
+          }
         }
       }
     ]

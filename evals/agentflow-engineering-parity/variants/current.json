@@ -3,7 +3,7 @@
   "description": "Current primitive Agentflow worker prompt and harness behavior.",
   "graph_template": "templates/primitive-agent.graph.template.json",
   "env": {
-    "AGENTFLOW_CODEX_MODEL": "gpt-5.5",
+    "AGENTFLOW_CODEX_MODEL": "gpt-6.2-sol",
     "AGENTFLOW_CODEX_REASONING_EFFORT": "high"
   }
 }

@@ -17,7 +17,7 @@ async function createMockCodexBinary(tempRoot: string): Promise<{
   const stdin_path = join(tempRoot, "stdin.txt");
   const env_path = join(tempRoot, "env.json");
   const source = `#!/usr/bin/env node
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 
 const argvPath = process.env.MOCK_ARGV_PATH;
 const stdinPath = process.env.MOCK_STDIN_PATH;
@@ -57,9 +57,6 @@ process.stdin.on("end", () => {
     }, null, 2));
   }
 
-  if (process.env.MOCK_CONFIG_PATH) {
-    writeFileSync(process.env.MOCK_CONFIG_PATH, readFileSync(process.env.CODEX_HOME + "/config.toml", "utf8"));
-  }
   const args = process.argv.slice(2);
   const outputIndex = args.findIndex((arg) => arg === "--output-last-message");
   const lastMessagePath = outputIndex >= 0 ? args[outputIndex + 1] : undefined;
@@ -145,6 +142,7 @@ describe("codex cli harness", () => {
         repoPath: repoDir,
         sandbox,
         model: "auto",
+        toolEnv: { AGENTFLOW_AF_BROKER_DIR: join(tempRoot, "worker broker") },
         baseEnv: { ...process.env, MOCK_ARGV_PATH: mock.argv_path, MOCK_ENV_PATH: mock.env_path },
         nodeGoal: "Run tests within the declared file permissions.",
         contextPacketPath: join(tempRoot, "context.json"),
@@ -163,8 +161,12 @@ describe("codex cli harness", () => {
         expect(argv.some((arg) => arg.startsWith("permissions.agentflow_judge_permissions="))).toBe(false);
       } else {
         expect(argv).toContain('default_permissions="agentflow_judge_permissions"');
-        expect(argv).toContain(`permissions.agentflow_judge_permissions={ extends = "${baseProfile}", network = { enabled = true } }`);
+        const requestAccess = sandbox === "read-only"
+          ? `, filesystem = { ${JSON.stringify(join(tempRoot, "worker broker", "requests"))} = "write" }`
+          : "";
+        expect(argv).toContain(`permissions.agentflow_judge_permissions={ extends = "${baseProfile}", network = { enabled = true }${requestAccess} }`);
       }
+      expect(argv.includes("--add-dir")).toBe(sandbox === "workspace-write");
       expect(argv).not.toContain("--sandbox");
       expect(env.AGENTFLOW_CODEX_NETWORK_ACCESS).toBe("true");
     } finally {
@@ -207,12 +209,12 @@ describe("codex cli harness", () => {
     const repoDir = join(tempRoot, "repo");
     await mkdir(repoDir);
     const mock = await createMockCodexBinary(tempRoot);
-    const configPath = join(tempRoot, "captured-config.toml");
     try {
       const result = await createCodexCliHarness({ binary: mock.binary_path }).run({
         promptKind: "ai_check",
         runId: "run-judge-network",
         executionId: "exec-judge-network",
+        toolEnv: { AGENTFLOW_AF_BROKER_DIR: join(tempRoot, "worker broker") },
         repoAlias: "main",
         repoPath: repoDir,
         sandbox: "read-only",
@@ -220,8 +222,7 @@ describe("codex cli harness", () => {
         baseEnv: {
           ...process.env,
           MOCK_ARGV_PATH: mock.argv_path,
-          MOCK_ENV_PATH: mock.env_path,
-          MOCK_CONFIG_PATH: configPath
+          MOCK_ENV_PATH: mock.env_path
         },
         nodeGoal: "Check the work without editing it.",
         contextPacketPath: join(tempRoot, "context.json"),
@@ -244,15 +245,14 @@ describe("codex cli harness", () => {
       });
       const argv = JSON.parse(await readFile(mock.argv_path, "utf8")) as string[];
       const env = JSON.parse(await readFile(mock.env_path, "utf8")) as Record<string, string>;
-      const config = await readFile(configPath, "utf8");
       expect(result.status).toBe("passed");
       expect(argv).toContain('default_permissions="agentflow_judge_permissions"');
       expect(argv).toContain(`permissions.agentflow_judge_permissions={ extends = ":read-only", network = { enabled = ${networkAccess} } }`);
       expect(argv.join(" ")).not.toContain("danger-full-access");
       expect(argv.join(" ")).not.toContain("must-not-run");
+      expect(argv).not.toContain("--add-dir");
       expect(argv).not.toContain("--sandbox");
-      expect(config).not.toContain("sandbox_mode");
-      expect(config).not.toContain("sandbox_workspace_write");
+      expect(argv).toEqual(expect.arrayContaining(["--ignore-user-config", "--ignore-rules"]));
       expect(env.CODEX_HOME).toContain("agentflow-codex-home-");
       expect(env.AGENTFLOW_CODEX_NETWORK_ACCESS).toBe(String(networkAccess));
     } finally {
@@ -441,6 +441,8 @@ describe("codex cli harness", () => {
         ])
       );
       expect(argv).not.toContain("mcp_servers={}");
+      expect(argv).not.toContain("--ignore-user-config");
+      expect(argv).not.toContain("--ignore-rules");
       expect(argv).not.toContain("plugins={}");
       expect(argv).not.toContain("notify=[]");
       expect(prompt).toContain("## Role");
@@ -708,6 +710,8 @@ describe("codex cli harness", () => {
       expect(env).not.toHaveProperty("CODEX_SHELL");
       expect(env).not.toHaveProperty("CODEX_CI");
       expect(argv).not.toContain("mcp_servers={}");
+      expect(argv).not.toContain("--ignore-user-config");
+      expect(argv).not.toContain("--ignore-rules");
       expect(argv).not.toContain("plugins={}");
       expect(argv).not.toContain("notify=[]");
     } finally {

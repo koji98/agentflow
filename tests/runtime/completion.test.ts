@@ -265,10 +265,11 @@ describe("completion packet", () => {
             "1 milestone(s) are blocked."
         ]));
     });
-    it("blocks read-only nodes with declared write artifacts", async () => {
+    it("blocks read-only nodes with declared workspace writes", async () => {
         const packet = await buildCompletionPacket({
             runRoot,
             node: makeNode({
+                declared_artifacts: { summary: { from: "workspace", path: "summary.md", description: "Summary" } },
                 effective_policy: {
                     profile_name: "default",
                     sandbox: "read-only",

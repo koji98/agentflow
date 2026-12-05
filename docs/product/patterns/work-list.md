@@ -61,6 +61,8 @@ During `agentflow run` and `agentflow resume`, the CLI shows item-lifecycle prog
 
 On parent `run_items` retry or resume, Agentflow first reuses verified aggregate item results when they exist. If a prior attempt did not reach aggregate publication but did update the runtime ledger with completed item attempts, Agentflow can reconstruct the completed prefix from the ledger and item artifact directories. It still executes items sequentially and never mutates the frozen list.
 
+Each parent execution records a hash of the graph intent, compiled item coordinator, and frozen list before it starts work. Reuse requires the same hash on the original execution. Changing the worker instructions, completion criteria, or frozen list reruns the items. Eval traces and the delivery audit select each accepted item attempt and its phases, including items accepted during a previous parent execution.
+
 `work-list.json` must include:
 
 - `planning_summary`

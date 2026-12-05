@@ -10,12 +10,14 @@ import { managedPromptContract } from "../../managed/foundation.js";
 import type { PatternDeepWorkPhaseName, PatternDeepWorkPhaseOverride } from "../../managed/pattern_deep_work.js";
 import { resolveSubpathWithinRoot } from "../../path_rules.js";
 import { readRunExecutionAttempts } from "../../artifacts/reader.js";
+import { writeJson } from "../../artifacts/json.js";
 import {
   resolveExecutionAgentContextPath,
   resolveExecutionAgentPromptPath,
   resolveExecutionAgentResponsePath,
   resolveExecutionArtifactsDirectory,
   resolveExecutionHumanDebugHarnessDirectory,
+  resolveExecutionRecordPath,
   resolveExecutionRuntimeContextPath,
   resolveExecutionRuntimeDirectory,
   resolveExecutionRuntimeResultPath
@@ -692,6 +694,7 @@ function managedItemPhaseExecutionId(parentAttempt: RuntimeNodeAttempt, itemId: 
 
 async function writeManagedWorkListReuseDecision(options: {
   parentExecutionDir: string;
+  contractHash: string;
   node: CompiledAgentNode;
   config: ManagedWorkListRuntimeConfig;
   frozen: ManagedWorkListFrozen;
@@ -709,11 +712,7 @@ async function writeManagedWorkListReuseDecision(options: {
     item_id: options.item.id,
     decision: "reuse_prior_completed_item",
     accepted_attempt_path: options.result.accepted_attempt_path,
-    contract_hash: sha256({
-      parent_intent: options.config.parent_intent,
-      item_guidance: options.config.item_guidance,
-      item_worker: options.config.item_worker
-    }),
+    contract_hash: options.contractHash,
     frozen_list_hash: sha256(options.frozen),
     frozen_item_hash: sha256(options.item),
     criterion_thresholds_hash: sha256(options.config.item_worker.kind === "deep_work"
@@ -775,7 +774,7 @@ async function writeManagedItemAttemptStart(attempt: RuntimeNodeAttempt): Promis
   const harnessDir = resolveExecutionHumanDebugHarnessDirectory(attempt.execution_dir);
   await mkdir(runtimeDir, { recursive: true });
   await mkdir(harnessDir, { recursive: true });
-  await writeFile(join(runtimeDir, "execution.json"), `${JSON.stringify(attempt, null, 2)}\n`, "utf8");
+  await writeJson(resolveExecutionRecordPath(attempt.execution_dir), attempt);
   await writeFile(join(harnessDir, "stdout.log"), "", "utf8");
   await writeFile(join(harnessDir, "stderr.log"), "", "utf8");
 }
@@ -808,14 +807,14 @@ async function writeManagedItemAttemptResult(options: {
     }
   };
 
-  await writeFile(join(resolveExecutionRuntimeDirectory(options.attempt.execution_dir), "execution.json"), `${JSON.stringify(completed, null, 2)}\n`, "utf8");
-  await writeFile(resolveExecutionRuntimeResultPath(options.attempt.execution_dir), `${JSON.stringify({
+  await writeJson(resolveExecutionRuntimeResultPath(options.attempt.execution_dir), {
     status: options.result.status,
     exit_code: options.result.exitCode,
     metadata: options.result.metadata ?? {}
-  }, null, 2)}\n`, "utf8");
+  });
   await writeFile(completed.stdout_log_path!, options.result.stdout ?? "", "utf8");
   await writeFile(completed.stderr_log_path!, options.result.stderr ?? "", "utf8");
+  await writeJson(resolveExecutionRecordPath(completed.execution_dir), completed);
   return completed;
 }
 
@@ -1523,6 +1522,7 @@ async function loadPriorManagedWorkListProgressFromLedger(options: {
 async function loadPriorManagedWorkListProgress(options: {
   context: RuntimeNodeExecutorContext<CompiledAgentNode>;
   frozen: ManagedWorkListFrozen;
+  contractHash: string;
 }): Promise<ManagedWorkListPriorProgress> {
   if (options.context.attempt.attempt_index <= 1) {
     return { accepted_results: [] };
@@ -1537,6 +1537,7 @@ async function loadPriorManagedWorkListProgress(options: {
     .sort((left, right) => right.attempt_index - left.attempt_index);
 
   for (const attempt of previousAttempts) {
+    if (attempt.managed_items?.contract_hash !== options.contractHash) break;
     try {
       const aggregateProgress = await loadPriorManagedWorkListProgressFromAggregate({ attempt, frozen: options.frozen });
       if (aggregateProgress) {
@@ -2256,8 +2257,13 @@ export async function runManagedWorkListItems(
   await mkdir(outputDir, { recursive: true });
   await mkdir(runtimeDir, { recursive: true });
 
-  const priorProgress = await loadPriorManagedWorkListProgress({ context, frozen });
+  const contractHash = sha256({ graph_intent: context.graph_intent, node: context.node, frozen });
+  const acceptedItemPaths: string[] = [];
+  context.attempt.managed_items = { contract_hash: contractHash, accepted_attempt_paths: acceptedItemPaths };
+  await writeJson(resolveExecutionRecordPath(context.execution_dir), context.attempt);
+  const priorProgress = await loadPriorManagedWorkListProgress({ context, frozen, contractHash });
   const acceptedResults: ManagedWorkListItemResult[] = [...priorProgress.accepted_results];
+  acceptedItemPaths.push(...acceptedResults.flatMap(result => result.accepted_attempt_path ?? []));
   let ledger = {
     schema_version: 1,
     status: "running",
@@ -2271,7 +2277,7 @@ export async function runManagedWorkListItems(
     }))
   };
   const runtimeLedgerPath = join(runtimeDir, "work-list-ledger.json");
-  await writeFile(runtimeLedgerPath, `${JSON.stringify(ledger, null, 2)}\n`, "utf8");
+  await writeJson(runtimeLedgerPath, ledger);
   await context.emit_managed_progress?.({
     phase: "run_items",
     status: "list_frozen",
@@ -2284,6 +2290,7 @@ export async function runManagedWorkListItems(
     const reuseDecisionPath = frozenItem
       ? await writeManagedWorkListReuseDecision({
           parentExecutionDir: context.execution_dir,
+          contractHash,
           node: context.node,
           config,
           frozen,
@@ -2554,6 +2561,7 @@ export async function runManagedWorkListItems(
         ...(cycles ? { cycles } : {})
       };
       acceptedResults.push(accepted);
+      acceptedItemPaths.push(itemExecutionDir);
       ledger = {
         ...ledger,
         items: ledger.items.map((entry) =>
@@ -2562,7 +2570,7 @@ export async function runManagedWorkListItems(
             : entry
         )
       };
-      await writeFile(runtimeLedgerPath, `${JSON.stringify(ledger, null, 2)}\n`, "utf8");
+      await writeJson(runtimeLedgerPath, ledger);
       await context.emit_managed_progress?.({
         phase: "run_item",
         status: "item_completed",
@@ -2588,8 +2596,8 @@ export async function runManagedWorkListItems(
           entry.id === item.id ? { ...entry, status: "failed", summary: lastFailure } : entry
         )
       };
-      await writeFile(runtimeLedgerPath, `${JSON.stringify(ledger, null, 2)}\n`, "utf8");
-      await writeFile(join(outputDir, "item-results.json"), `${JSON.stringify({ items: acceptedResults }, null, 2)}\n`, "utf8");
+      await writeJson(runtimeLedgerPath, ledger);
+      await writeJson(join(outputDir, "item-results.json"), { items: acceptedResults });
       await context.emit_managed_progress?.({
         phase: "run_item",
         status: "item_failed",
@@ -2610,7 +2618,7 @@ export async function runManagedWorkListItems(
     }
   }
 
-  await writeFile(join(outputDir, "item-results.json"), `${JSON.stringify({ items: acceptedResults }, null, 2)}\n`, "utf8");
+  await writeJson(join(outputDir, "item-results.json"), { items: acceptedResults });
   await context.emit_managed_progress?.({
     phase: "run_items",
     status: "items_completed",

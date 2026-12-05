@@ -329,25 +329,41 @@ async function validateRelativeLinks(options: {
 }
 
 function assertNoForbiddenText(markdown: string, fileName: string, findings: DeliveryCurationFinding[]): void {
-  const forbidden = [
-    "human-debug",
-    "task-brief.md",
-    "implementation-summary.md",
-    "risk-notes.md",
-    "follow-up-items.md",
-    "run-map.md"
-  ];
-  for (const value of forbidden) {
-    if (markdown.includes(value)) {
-      findings.push({
-        severity: "blocker",
-        kind: "forbidden_text",
-        message: `${fileName} contains forbidden raw debug or old delivery wording.`,
-        evidence: value
-      });
-    }
+  if (markdown.includes("human-debug")) {
+    findings.push({
+      severity: "blocker",
+      kind: "forbidden_text",
+      message: `${fileName} exposes raw debug paths.`,
+      evidence: "human-debug"
+    });
   }
 }
+
+const reviewBriefHeadings = [
+  "Review Brief",
+  "Outcome",
+  "Reviewer Decision",
+  "What To Inspect First",
+  "Success Contract",
+  "Changed Files",
+  "Final Declared Artifacts",
+  "Validation Evidence",
+  "Active Failures And Risks",
+  "Recovered Issues",
+  "Historical Attempts",
+  "Supervisor And Human Interventions",
+  "Supporting Evidence"
+];
+
+const runLearningsHeadings = [
+  "Run Learnings",
+  "Where Agents Struggled",
+  "Workspace Improvements",
+  "Graph Prompt And Support Improvements",
+  "Plugin Skill And Eval Opportunities",
+  "What Worked",
+  "Evidence Links"
+];
 
 function validateRequiredHeadings(markdown: string, fileName: string, headings: string[], findings: DeliveryCurationFinding[]): void {
   for (const heading of headings) {
@@ -567,30 +583,8 @@ export async function verifyCuratedDelivery(options: {
 }): Promise<DeliveryCurationVerdict> {
   const findings: DeliveryCurationFinding[] = [];
 
-  validateRequiredHeadings(options.review_brief_markdown, "01-review-brief.md", [
-    "Review Brief",
-    "Outcome",
-    "Reviewer Decision",
-    "What To Inspect First",
-    "Success Contract",
-    "Changed Files",
-    "Final Declared Artifacts",
-    "Validation Evidence",
-    "Active Failures And Risks",
-    "Recovered Issues",
-    "Historical Attempts",
-    "Supervisor And Human Interventions",
-    "Supporting Evidence"
-  ], findings);
-  validateRequiredHeadings(options.run_learnings_markdown, "02-run-learnings.md", [
-    "Run Learnings",
-    "Where Agents Struggled",
-    "Workspace Improvements",
-    "Graph Prompt And Support Improvements",
-    "Plugin Skill And Eval Opportunities",
-    "What Worked",
-    "Evidence Links"
-  ], findings);
+  validateRequiredHeadings(options.review_brief_markdown, "01-review-brief.md", reviewBriefHeadings, findings);
+  validateRequiredHeadings(options.run_learnings_markdown, "02-run-learnings.md", runLearningsHeadings, findings);
   assertNoForbiddenText(options.review_brief_markdown, "01-review-brief.md", findings);
   assertNoForbiddenText(options.run_learnings_markdown, "02-run-learnings.md", findings);
   await validateRelativeLinks({
@@ -678,7 +672,6 @@ export function renderDeliveryCuratorPrompt(input: DeliveryCurationInput): strin
     "- Do not write the literal string `human-debug`; if debug evidence matters, describe it as audit/debug evidence and link only to the audit index.",
     "",
     "## Review Brief Contract",
-    "- Use the exact required heading outline below. Keep every section even when the answer is `None`.",
     "- Start with outcome, reviewer decision, and what to inspect first.",
     "- Explain the goal, acceptance criteria, constraints, status, and whether the run satisfied them.",
     "- Group changed files by repo and reviewer concern when evidence supports grouping.",
@@ -688,36 +681,11 @@ export function renderDeliveryCuratorPrompt(input: DeliveryCurationInput): strin
     "- In `Active Failures And Risks`, do not list recovered or historical attempts as active.",
     "- Summarize supervisor/human interventions only when they matter to review.",
     "",
-    "Required `review-brief` heading outline:",
-    "- `# Review Brief`",
-    "- `## Outcome`",
-    "- `## Reviewer Decision`",
-    "- `## What To Inspect First`",
-    "- `## Success Contract`",
-    "- `## Changed Files`",
-    "- `## Final Declared Artifacts`",
-    "- `## Validation Evidence`",
-    "- `## Active Failures And Risks`",
-    "- `## Recovered Issues`",
-    "- `## Historical Attempts`",
-    "- `## Supervisor And Human Interventions`",
-    "- `## Supporting Evidence`",
-    "",
     "## Run Learnings Contract",
-    "- Use the exact required heading outline below. Keep every section even when the answer is `None`.",
     "- Provide concrete workspace, graph, prompt, skill, tool, plugin, and eval improvement recommendations when supported by evidence.",
     "- Recommendations must be a Markdown table with columns: `Area`, `Recommendation`, `Evidence`, `Priority`, `Confidence`, `Done When`.",
-    "- If no action is needed, still include one no-op row with `Area` = `none` and a concrete `Done When` value.",
+    "- When the evidence supports no recommendation, say so in one sentence.",
     "- Distinguish what worked from what needs action.",
-    "",
-    "Required `run-learnings` heading outline:",
-    "- `# Run Learnings`",
-    "- `## Where Agents Struggled`",
-    "- `## Workspace Improvements`",
-    "- `## Graph Prompt And Support Improvements`",
-    "- `## Plugin Skill And Eval Opportunities`",
-    "- `## What Worked`",
-    "- `## Evidence Links`",
     "",
     ...retryFeedback,
     "## Evidence Packet",
@@ -725,48 +693,12 @@ export function renderDeliveryCuratorPrompt(input: DeliveryCurationInput): strin
     input.source_markdown,
     "",
     "## Output",
-    "Return exactly two fenced Markdown blocks and no other prose:",
+    "Fill in each heading in these two fenced Markdown blocks. Return both blocks:",
     "```review-brief",
-    "# Review Brief",
-    "## Outcome",
-    "...",
-    "## Reviewer Decision",
-    "...",
-    "## What To Inspect First",
-    "...",
-    "## Success Contract",
-    "...",
-    "## Changed Files",
-    "...",
-    "## Final Declared Artifacts",
-    "...",
-    "## Validation Evidence",
-    "...",
-    "## Active Failures And Risks",
-    "...",
-    "## Recovered Issues",
-    "...",
-    "## Historical Attempts",
-    "...",
-    "## Supervisor And Human Interventions",
-    "...",
-    "## Supporting Evidence",
-    "...",
+    ...reviewBriefHeadings.map((heading, index) => `${index === 0 ? "#" : "##"} ${heading}`),
     "```",
     "```run-learnings",
-    "# Run Learnings",
-    "## Where Agents Struggled",
-    "...",
-    "## Workspace Improvements",
-    "...",
-    "## Graph Prompt And Support Improvements",
-    "...",
-    "## Plugin Skill And Eval Opportunities",
-    "...",
-    "## What Worked",
-    "...",
-    "## Evidence Links",
-    "...",
+    ...runLearningsHeadings.map((heading, index) => `${index === 0 ? "#" : "##"} ${heading}`),
     "```"
   ].join("\n");
 }

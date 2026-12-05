@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
 import {
   artifactMetadataFields,
@@ -18,6 +18,7 @@ import {
 
 async function writeTempFile(name: string, contents: Buffer | string): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "agentflow-metadata-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
   const filePath = join(root, name);
   await writeFile(filePath, contents);
   return filePath;
@@ -157,6 +158,39 @@ describe("artifact metadata", () => {
       await writeTempFile("doc.bin", "%PDF-1.7\n1 0 obj\n<< /Type /Page >>\n2 0 obj\n<< /Type /Page >>\n")
     );
     expect(pdf.preview).toEqual({ kind: "pdf", page_count: 2 });
+  });
+
+  it.each([
+    ["preview.png", Buffer.from([0x89, 0x50, 0x4e, 0x47]), "image/png"],
+    ["preview.jpeg", Buffer.from([0xff, 0xd8]), "image/jpeg"],
+    ["preview.gif", Buffer.from("GIF87a"), "image/gif"],
+    ["preview.webp", Buffer.from("RIFF0000WEBP"), "image/webp"],
+    ["doc.pdf", Buffer.from("%PDF-1.7\n<< /Type /Pages >>"), "application/pdf"]
+  ] as const)("omits unknown dimensions and page counts for %s", async (name, contents, contentType) => {
+    const metadata = await inspectArtifactFile(await writeTempFile(name, contents));
+    expect(metadata.detected_content_type).toBe(contentType);
+    expect(metadata.preview).toEqual({ kind: contentType === "application/pdf" ? "pdf" : "image" });
+    expect(metadata.text).toBeUndefined();
+  });
+
+  it("recognizes empty and split archives regardless of declared text format", async () => {
+    for (const signature of [[0x50, 0x4b, 0x05, 0x06], [0x50, 0x4b, 0x07, 0x08]]) {
+      const metadata = await inspectArtifactFile(await writeTempFile("output.txt", Buffer.from(signature)), "text/plain");
+      expect(artifactMetadataFields(metadata)).toMatchObject({
+        declared_content_type: "text/plain", detected_content_type: "application/zip",
+        media_kind: "archive", preview: { kind: "binary" }
+      });
+      expect(contentTypeMismatch(metadata)).toEqual({ expected: "text/plain", detected: "application/zip" });
+      expect(metadata.text).toBeUndefined();
+    }
+  });
+
+  it("finds a progressive JPEG frame after its application metadata", async () => {
+    const frame = jpegSofBuffer(711, 502);
+    frame[3] = 0xc2;
+    const jpeg = Buffer.concat([frame.subarray(0, 2), Buffer.from([0xff, 0xe1, 0, 4, 23, 42]), frame.subarray(2)]);
+    const inspected = await inspectArtifactFile(await writeTempFile("scan", jpeg));
+    expect(inspected.preview).toEqual({ kind: "image", width: 711, height: 502 });
   });
 
   it("reports declared content-type mismatches only when useful", () => {

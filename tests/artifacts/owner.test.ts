@@ -1,9 +1,56 @@
-import { hostname } from "node:os";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { createRunOwnerRecord, isRecordedRunOwnerActive } from "../../src/artifacts/owner.js";
+import { createRunOwnerRecord, isRecordedRunOwnerActive, RunWriteLock } from "../../src/artifacts/owner.js";
 
 describe("run owner records", () => {
+  it("releases exclusive ownership when another process is killed", async () => {
+    const root = await mkdtemp(join(tmpdir(), "agentflow-owner-"));
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import { RunWriteLock } from "./src/artifacts/owner.ts";
+      const lock = await RunWriteLock.tryAcquire(process.argv[1]);
+      process.send(Boolean(lock));
+      setInterval(() => {}, 1000);
+    `, root], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+    const closed = once(child, "exit");
+    try {
+      const [acquired] = await Promise.race([once(child, "message"), closed]);
+      expect(acquired).toBe(true);
+      expect(await RunWriteLock.tryAcquire(root)).toBeUndefined();
+      child.kill("SIGKILL");
+      await closed;
+      using recovered = await RunWriteLock.tryAcquire(root);
+      expect(recovered).toBeDefined();
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await closed;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects mutation of another run root or use of a released lock", async () => {
+    const root = await mkdtemp(join(tmpdir(), "agentflow-owner-"));
+    try {
+      const lock = await RunWriteLock.tryAcquire(root);
+      expect(lock).toBeDefined();
+      try {
+        expect(() => lock!.assertHeldFor(root)).not.toThrow();
+        expect(() => lock!.assertHeldFor(join(root, "another-run"))).toThrow("A write lock is required");
+      } finally {
+        lock![Symbol.dispose]();
+      }
+      expect(() => lock!.assertHeldFor(root)).toThrow("A write lock is required");
+      using reacquired = await RunWriteLock.tryAcquire(root);
+      expect(reacquired).toBeDefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("reports invalid owner records as indeterminate", async () => {
     await expect(isRecordedRunOwnerActive({})).resolves.toBeUndefined();
     await expect(isRecordedRunOwnerActive({ owner_pid: -1 })).resolves.toBeUndefined();
@@ -50,7 +97,7 @@ describe("run owner records", () => {
         ...owner,
         owner_started_at: `${owner.owner_started_at ?? "unknown-start"} mismatch`
       })
-    ).resolves.toBe(false);
+    ).resolves.toBe(owner.owner_started_at ? false : undefined);
   });
 
   it("creates owner records without a start fingerprint for invalid pids", async () => {

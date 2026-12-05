@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -40,6 +40,7 @@ async function gitDiffNoIndex(cwd: string, filePath: string): Promise<string> {
     if (
       typeof error === "object" &&
       error !== null &&
+      "code" in error && error.code === 1 &&
       "stdout" in error &&
       typeof error.stdout === "string"
     ) {
@@ -54,10 +55,10 @@ async function collectUntrackedDiff(cwd: string, files: string[]): Promise<strin
   const chunks: string[] = [];
 
   for (const file of files) {
-    const fileStat = await stat(join(cwd, file)).catch(() => undefined);
+    const fileStat = await lstat(join(cwd, file));
 
-    if (!fileStat?.isFile()) {
-      continue;
+    if (!fileStat.isFile() && !fileStat.isSymbolicLink()) {
+      throw new Error(`Cannot capture untracked entry "${file}" as a file patch.`);
     }
 
     chunks.push(await gitDiffNoIndex(cwd, file));
@@ -88,14 +89,28 @@ async function captureOneWorkspaceChange(
   };
 
   try {
-    const [status, trackedDiff, changedTracked, untracked] = await Promise.all([
+    const baseCommit = binding.base_commit ?? (binding.backend === "inplace" ? "HEAD" : undefined);
+    if (!baseCommit) {
+      throw new Error("Worktree binding is missing its launch commit.");
+    }
+    const [status, trackedDiff, rawTracked, untracked] = await Promise.all([
       git(binding.workspace_path, ["status", "--porcelain=v1", "--untracked-files=all"]),
-      git(binding.workspace_path, ["diff", "--binary", "HEAD", "--"]),
-      git(binding.workspace_path, ["diff", "--name-only", "-z", "HEAD", "--"]),
+      git(binding.workspace_path, ["diff", "--binary", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", baseCommit, "--"]),
+      git(binding.workspace_path, ["diff", "--no-renames", "--ignore-submodules=none", "--raw", "-z", baseCommit, "--"]),
       git(binding.workspace_path, ["ls-files", "--others", "--exclude-standard", "-z"])
     ]);
     const untrackedFiles = splitNulList(untracked);
-    const changedFiles = [...new Set([...splitNulList(changedTracked), ...untrackedFiles])].sort();
+    const trackedEntries = splitNulList(rawTracked);
+    const changedTracked: string[] = [];
+    for (let i = 0; i < trackedEntries.length; i += 2) {
+      const modes = trackedEntries[i]!.slice(1).split(" ", 2);
+      const path = trackedEntries[i + 1]!;
+      if (modes.includes("160000")) {
+        throw new Error(`Cannot capture changes to Git submodule "${path}" as a file patch.`);
+      }
+      changedTracked.push(path);
+    }
+    const changedFiles = [...new Set([...changedTracked, ...untrackedFiles])].sort();
     const untrackedDiff = await collectUntrackedDiff(binding.workspace_path, untrackedFiles);
     const diff = `${trackedDiff}${trackedDiff && untrackedDiff ? "\n" : ""}${untrackedDiff}`;
 

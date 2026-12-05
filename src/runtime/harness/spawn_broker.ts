@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { constants, mkdirSync } from "node:fs";
+import { open, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import type { AgentInvocation } from "./types.js";
 import {
@@ -40,11 +41,14 @@ async function readHelperSession(path: string): Promise<HelperSession | undefine
   }
 }
 
-function pathIsInside(parent: string, candidate: string): boolean {
-  const resolvedParent = resolve(parent);
-  const resolvedCandidate = resolve(candidate);
-  const relativePath = relative(resolvedParent, resolvedCandidate);
-  return relativePath.length === 0 || (!relativePath.startsWith("..") && !isAbsolute(relativePath));
+async function readRequestFile(path: string): Promise<Buffer> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("The broker expects a regular file.");
+    return await file.readFile();
+  } finally {
+    await file.close();
+  }
 }
 
 async function readAfPolicy(metadataPath: string | undefined): Promise<AfCommandPolicy> {
@@ -74,6 +78,12 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
   const afCliValue = afCli;
   const afBrokerDirValue = afBrokerDir;
 
+  if (afBrokerDirValue) {
+    // Sandboxed clients write requests; only the host creates responses.
+    mkdirSync(join(afBrokerDirValue, "requests"), { recursive: true });
+    mkdirSync(join(afBrokerDirValue, "responses"), { recursive: true });
+  }
+
   const launched = new Set<string>();
   const handledAfRequests = new Set<string>();
   let stopped = false;
@@ -85,39 +95,35 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
 
     handledAfRequests.add(request.id);
     const responsePath = join(afBrokerDirValue, "responses", `${request.id}.json`);
+    const rejectRequest = (message: string) => writeFile(responsePath, JSON.stringify({
+      exit_code: 2,
+      stdout: `${JSON.stringify({ command: "af", status: "failed", message }, null, 2)}\n`,
+      stderr: ""
+    }), "utf8");
+    if (!Array.isArray(request.argv) || !request.argv.every((arg) => typeof arg === "string" && !arg.includes("\0"))) {
+      await rejectRequest("af broker expects string arguments.");
+      return;
+    }
     const policy = await readAfPolicy(invocation.toolEnv?.AGENTFLOW_RUNTIME_METADATA);
     const commandDecision = decideAfCommand(request.argv, policy);
     if (!commandDecision.allowed) {
-      await mkdir(join(afBrokerDirValue, "responses"), { recursive: true });
-      await writeFile(responsePath, `${JSON.stringify({
-        exit_code: 2,
-        stdout: `${JSON.stringify({
-          command: "af",
-          status: "failed",
-          message: commandDecision.reason ?? "af command is not allowed by this runtime policy."
-        }, null, 2)}\n`,
-        stderr: ""
-      }, null, 2)}\n`, "utf8");
+      await rejectRequest(commandDecision.reason ?? "af command is not allowed by this runtime policy.");
       return;
     }
 
-    let stdin = Buffer.alloc(0);
-    if (request.stdin_path) {
-      const requestsRoot = join(afBrokerDirValue, "requests");
-      if (!pathIsInside(requestsRoot, request.stdin_path)) {
-        await mkdir(join(afBrokerDirValue, "responses"), { recursive: true });
-        await writeFile(responsePath, `${JSON.stringify({
-          exit_code: 2,
-          stdout: `${JSON.stringify({
-            command: "af",
-            status: "failed",
-            message: "af broker stdin_path must stay inside the broker requests directory."
-          }, null, 2)}\n`,
-          stderr: ""
-        }, null, 2)}\n`, "utf8");
+    let stdin: Buffer = Buffer.alloc(0);
+    if (request.stdin_path !== undefined) {
+      const stdinPath = join(afBrokerDirValue, "requests", `${request.id}.stdin`);
+      if (request.stdin_path !== stdinPath) {
+        await rejectRequest("af broker stdin_path must identify this request's stdin file.");
         return;
       }
-      stdin = await readFile(request.stdin_path).catch(() => Buffer.alloc(0));
+      try {
+        stdin = await readRequestFile(stdinPath);
+      } catch {
+        await rejectRequest("af broker could not read this request's stdin file.");
+        return;
+      }
     }
 
     const result = await new Promise<{
@@ -162,7 +168,6 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
       child.stdin.end(stdin);
     });
 
-    await mkdir(join(afBrokerDirValue, "responses"), { recursive: true });
     await writeFile(responsePath, `${JSON.stringify(result, null, 2)}\n`, "utf8");
   }
 
@@ -184,13 +189,17 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
       if (handledAfRequests.has(requestId)) {
         continue;
       }
-      const request = await readFile(join(requestsDir, entry), "utf8")
-        .then((content) => JSON.parse(content) as AfBrokerRequest)
+      const request = await readRequestFile(join(requestsDir, entry))
+        .then((content) => JSON.parse(content.toString("utf8")) as AfBrokerRequest)
         .catch(() => undefined);
-      if (!request || request.id !== requestId || !Array.isArray(request.argv)) {
+      if (!request || request.id !== requestId || stopped) {
         continue;
       }
-      await runAfBrokerRequest(request);
+      try {
+        await runAfBrokerRequest(request);
+      } catch (error) {
+        if (!stopped) throw error;
+      }
     }
   }
 

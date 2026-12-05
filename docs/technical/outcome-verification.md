@@ -2,6 +2,8 @@
 
 Outcome verification is the runtime contract that grades every passing `agent` node attempt against the graph and node intent before the engine is allowed to mark the attempt `passed`. It is always on; there is no per-profile flag and no per-node opt-out.
 
+When recorded tests leave an acceptance criterion in doubt, the verifier can run a concrete boundary case, derive the expected result independently, and cite the input and observed result. A reproducible mismatch gives the supervisor a specific repair to request.
+
 ## Why It Exists
 
 Without an external grader, an agent that "claims" to satisfy the acceptance criteria is the only authority that says it did. Outcome verification turns acceptance criteria into a real runtime contract: the agent does the work, then a fresh-context judge with no edit authority audits the captured response, declared artifacts, milestone evidence, and supporting workspace-change provenance against the authored intent.
@@ -47,11 +49,11 @@ Workspace diffs are useful for debugging and manual review, but they are not the
 
 ## Verifier Invocation
 
-The verifier reuses the same `HarnessAdapter` and the same `model` as the executor of the agent node. Differences:
+The verifier launches a fresh session using the supervision profile.
 
 - `promptKind` is `"outcome_verification"`.
 - The harness session is fresh (`executionId` is suffixed with `__verifier`) so verifier and executor never share working memory.
-- `sandbox` is `"read-only"`. Cursor and Codex adapters add `Write`, `Shell`, `WebFetch`, and `Mcp` to their deny lists when this prompt kind is set.
+- `sandbox` is `"read-only"`. The harness applies its read-only permissions.
 - `tools` is empty. The verifier has filesystem read access via the harness default but no plugin tools.
 - `nodeAcceptanceCriteria` and `nodeConstraints` on the verifier invocation enforce JSON-only output.
 - `rubric` carries the rendered verifier prompt, which is what the harness sees verbatim.

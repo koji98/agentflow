@@ -74,10 +74,6 @@ function isExecutableNode(node: AuthoredGraphNode): node is ExecutableGraphNode 
   return node.type === "agent" || node.type === "exec" || node.type === "check" || node.type === "checkpoint";
 }
 
-function isAiCheck(node: ExecutableGraphNode): node is CheckNode & { check_kind: "ai" } {
-  return node.type === "check" && node.check_kind === "ai";
-}
-
 function dedupe(values: string[]): string[] {
   return [...new Set(values)];
 }

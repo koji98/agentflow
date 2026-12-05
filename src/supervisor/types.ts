@@ -610,3 +610,6 @@ export interface SupervisorFailureFingerprintState {
   last_execution_id: string;
   last_seen_at: string;
 }
+
+export const supervisorResumeActions = ["retry_with_guidance", "fail", "add_context"] as const;
+export type SupervisorResumeAction = typeof supervisorResumeActions[number];

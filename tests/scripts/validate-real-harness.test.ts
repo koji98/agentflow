@@ -7,6 +7,20 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 describe("validate:real-harness contract", () => {
+  it.each(["codex-cli", "cursor-cli"])("builds a valid live eval with a required quality grade for %s", async (harness) => {
+    const { writeRealEvalSuite } = await import("../../scripts/validate-real-evals.mjs");
+    const { loadEvalSuite } = await import("../../src/evals/suite.js");
+    const root = await mkdtemp(join(tmpdir(), "agentflow-real-eval-spec-"));
+    try {
+      const path = await writeRealEvalSuite(root, harness, "auto");
+      const loaded = await loadEvalSuite(root, path);
+      expect(loaded.diagnostics).toEqual([]);
+      expect(loaded.criteria).toContainEqual(expect.objectContaining({ kind: "quality", harness, required: true, threshold: 4 }));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("pins the optional real-harness smoke contract and package script", async () => {
     const scriptModule = await import("../../scripts/validate-real-harness.mjs");
     const packageJson = JSON.parse(
@@ -20,8 +34,7 @@ describe("validate:real-harness contract", () => {
       selectionEnvVar: "AGENTFLOW_REAL_HARNESS",
       smokeGraph: {
         workspaceBackend: "inplace",
-        nodeKind: "agent",
-        timeoutSec: 180
+        nodeKind: "agent"
       },
       artifactChecks: [
         "run.json status",
@@ -52,27 +65,20 @@ describe("validate:real-harness contract", () => {
   it("parses harness selection from CLI flags and environment with CLI precedence", async () => {
     const scriptModule = await import("../../scripts/validate-real-harness.mjs");
 
-    expect(scriptModule.parseRequestedHarnessKinds(["--harness", "cursor-cli"], {
+    const { parseRealHarnessOptions } = scriptModule;
+    expect(parseRealHarnessOptions(["--harness", "cursor-cli"], {
       AGENTFLOW_REAL_HARNESS: "codex-cli"
-    })).toEqual(["cursor-cli"]);
-    expect(scriptModule.parseRequestedHarnessKinds([], {
+    }).kinds).toEqual(["cursor-cli"]);
+    expect(parseRealHarnessOptions([], {
       AGENTFLOW_REAL_HARNESS: "codex-cli,cursor-cli"
-    })).toEqual(["codex-cli", "cursor-cli"]);
-    expect(scriptModule.parseRequestedHarnessKinds(["--harness=all"], {})).toEqual([
-      "codex-cli",
-      "cursor-cli"
-    ]);
-    expect(scriptModule.parseRequestedHarnessKinds(["--scenario", "supervisor-recovery", "--harness", "codex-cli"], {})).toEqual(["codex-cli"]);
-    expect(() => scriptModule.parseRequestedHarnessKinds(["--harness", "unknown-cli"], {})).toThrow(
-      'Unsupported harness "unknown-cli". Use codex-cli, cursor-cli, or all.'
-    );
-    expect(scriptModule.parseRequestedScenario(["--scenario", "supervisor-recovery"], {})).toBe("supervisor-recovery");
-    expect(scriptModule.parseRequestedScenario([], {
-      AGENTFLOW_REAL_HARNESS_SCENARIO: "supervisor-recovery"
-    })).toBe("supervisor-recovery");
-    expect(() => scriptModule.parseRequestedScenario(["--scenario", "unknown"], {})).toThrow(
-      'Unsupported scenario "unknown". Use smoke or supervisor-recovery.'
-    );
+    }).kinds).toEqual(["codex-cli", "cursor-cli"]);
+    expect(parseRealHarnessOptions(["--harness=all"], {})).toEqual({ kinds: ["codex-cli", "cursor-cli"], scenario: "smoke" });
+    expect(parseRealHarnessOptions(["--scenario", "supervisor-recovery", "--harness", "codex-cli"], {}))
+      .toEqual({ kinds: ["codex-cli"], scenario: "supervisor-recovery" });
+    expect(parseRealHarnessOptions([], { AGENTFLOW_REAL_HARNESS_SCENARIO: "supervisor-recovery" }).scenario).toBe("supervisor-recovery");
+    expect(() => parseRealHarnessOptions(["--harness", "unknown-cli"], {})).toThrow('Unsupported harness "unknown-cli"');
+    expect(() => parseRealHarnessOptions(["--scenario", "unknown"], {})).toThrow('Unsupported scenario "unknown"');
+    expect(() => parseRealHarnessOptions(["--typo"], {})).toThrow();
   });
 
   it("allows the real Codex smoke model to be overridden", async () => {
@@ -80,17 +86,17 @@ describe("validate:real-harness contract", () => {
     const codexSpec = scriptModule.realHarnessSpecs.find((spec: { kind: string }) => spec.kind === "codex-cli");
 
     expect(codexSpec).toBeDefined();
-    expect(codexSpec.defaultModel).not.toBe("gpt-5-codex");
+    expect(codexSpec.defaultModel).toBe("auto");
     expect(scriptModule.resolveHarnessModel(codexSpec, {})).toBe(codexSpec.defaultModel);
     expect(scriptModule.resolveHarnessModel(codexSpec, {
-      AGENTFLOW_CODEX_MODEL: "gpt-5.4-mini"
-    })).toBe("gpt-5.4-mini");
+      AGENTFLOW_CODEX_MODEL: "gpt-6.2-sol"
+    })).toBe("gpt-6.2-sol");
     expect(scriptModule.buildSmokeGraphDocument(codexSpec, {
-      AGENTFLOW_CODEX_MODEL: "gpt-5.4-mini"
-    }).profiles.default.model).toBe("gpt-5.4-mini");
+      AGENTFLOW_CODEX_MODEL: "gpt-6.2-sol"
+    }).profiles.default.model).toBe("gpt-6.2-sol");
     expect(scriptModule.buildSupervisorRecoveryGraphDocument(codexSpec, "http://127.0.0.1:1234/fixturelib", {
-      AGENTFLOW_CODEX_MODEL: "gpt-5.4-mini"
-    }).graph.steps[0].intent.goal).toContain("af orient");
+      AGENTFLOW_CODEX_MODEL: "gpt-6.2-sol"
+    }).graph.steps[0].intent.goal).toContain("http://127.0.0.1:1234/fixturelib");
   });
 
   it("detects explicit binary overrides and skips cleanly when no binaries are available", async () => {

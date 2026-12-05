@@ -6,10 +6,10 @@ Use evals to measure workflow behavior before relying on prompt, runtime, or sup
 
 ```bash
 agentflow eval validate evals/agentflow-workflow-quality
-agentflow eval run evals/agentflow-workflow-quality --variant current --scenario all --trials 3 --eval-root .agentflow/evals/workflow-quality --concurrency 4
-agentflow eval report .agentflow/evals/workflow-quality --format markdown
-agentflow eval inspect .agentflow/evals/workflow-quality --scenario missing-dependency-docs --variant current --trial 1
-agentflow eval compare .agentflow/evals/workflow-quality --baseline current --candidate terse
+agentflow eval run evals/agentflow-workflow-quality --variant current --scenario all --trials 3 --eval-root .task-runtime/evals/workflow-quality --concurrency 4
+agentflow eval report .task-runtime/evals/workflow-quality --format markdown
+agentflow eval inspect .task-runtime/evals/workflow-quality --scenario missing-dependency-docs --variant current --trial 1
+agentflow eval compare .task-runtime/evals/workflow-quality --baseline current --candidate terse
 ```
 
 For the larger local-repo capability suite:
@@ -17,7 +17,7 @@ For the larger local-repo capability suite:
 ```bash
 npm run setup:eval-repos
 agentflow eval validate evals/agentflow-capability-workflows
-agentflow eval run evals/agentflow-capability-workflows --variant current --scenario all --trials 1 --eval-root .agentflow/evals/capability-workflows --concurrency 2
+agentflow eval run evals/agentflow-capability-workflows --variant current --scenario all --trials 1 --eval-root .task-runtime/evals/capability-workflows --concurrency 2
 ```
 
 `--concurrency` controls trial-level parallelism, not the scheduler behavior inside one graph run.
@@ -27,7 +27,7 @@ For the pinned real-world GitHub issue suite:
 ```bash
 npm run setup:realworld-evals
 agentflow eval validate evals/agentflow-realworld-issues
-agentflow eval run evals/agentflow-realworld-issues --variant current --scenario all --trials 1 --eval-root .agentflow/evals/realworld-issues --concurrency 1
+agentflow eval run evals/agentflow-realworld-issues --variant current --scenario all --trials 1 --eval-root .task-runtime/evals/realworld-issues --concurrency 1
 ```
 
 Use `--trials 5` after a single-trial pass is stable. This suite clones MIT upstream repos into ignored `eval-repos/agentflow-realworld-issues/`, applies local regression patches, and should not depend on live GitHub during normal eval runs after setup.

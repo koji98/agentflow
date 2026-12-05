@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { access, chmod, cp, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
+import { readRunState } from "../artifacts/reader.js";
 import { runCommand } from "../cli/commands/run.js";
 import { resumeCommand } from "../cli/commands/resume.js";
 import { taskRuntimeDirectoryName } from "../generated_state.js";
@@ -26,8 +28,8 @@ import type {
   EvalVariant,
   LoadedEvalSuite
 } from "./types.js";
-import { runQualityCriterion, runScriptCriterion } from "./graders.js";
-import { renderGraphTemplate } from "./suite.js";
+import { criterionErrorResult, runQualityCriterion, runScriptCriterion } from "./graders.js";
+import { isEvalId, renderGraphTemplate } from "./suite.js";
 import { buildEvalTracePacket, writeEvalTrace } from "./trace.js";
 
 const execFileAsync = promisify(execFile);
@@ -41,51 +43,25 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-async function gitStatusForPath(repo: string, relativePath: string): Promise<string[]> {
-  const { stdout } = await execFileAsync(
-    "git",
-    ["status", "--porcelain=v1", "--", relativePath],
-    { cwd: repo }
-  );
-
-  return stdout
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter(Boolean);
-}
-
-function sanitizePathSegment(value: string): string {
-  const sanitized = value
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/gu, "-")
-    .replace(/^-+|-+$/gu, "");
-
-  return sanitized || "eval";
-}
-
 export function createEvalRootPath(options: {
   currentWorkingDirectory: string;
   suite_id: string;
-  label?: string;
   eval_root?: string;
 }): string {
   if (options.eval_root) {
-    if (!isAbsolute(options.eval_root)) {
-      throw new Error(`--eval-root must be an absolute path. Received: ${options.eval_root}`);
-    }
-
-    return options.eval_root;
+    return resolve(options.currentWorkingDirectory, options.eval_root);
   }
 
   const timestamp = new Date().toISOString().replace(/[:.]/gu, "-");
-  const suiteSegment = sanitizePathSegment(options.suite_id);
-  const labelSegment = options.label ? `-${sanitizePathSegment(options.label)}` : "";
+  if (!isEvalId(options.suite_id)) {
+    throw new Error("Invalid eval suite ID.");
+  }
 
   return resolve(
     options.currentWorkingDirectory,
     taskRuntimeDirectoryName,
     "evals",
-    `${timestamp}-${suiteSegment}${labelSegment}`
+    `${timestamp}-${options.suite_id}`
   );
 }
 
@@ -366,9 +342,6 @@ async function prepareTrialEnvironment(options: {
     await initGitRepoIfNeeded(repoPath);
   }
 
-  const docsServer = options.scenario.environment.docs_path
-    ? await startDocsServer(options.scenario.environment.docs_path)
-    : undefined;
   const toolsPath = options.scenario.environment.tools_path
     ? join(workspaceRoot, "tools")
     : undefined;
@@ -386,6 +359,10 @@ async function prepareTrialEnvironment(options: {
     ...(simulation.bin_path ? [simulation.bin_path] : []),
     ...(toolsPath ? [toolsPath] : [])
   ];
+
+  const docsServer = options.scenario.environment.docs_path
+    ? await startDocsServer(options.scenario.environment.docs_path)
+    : undefined;
 
   return {
     environment: {
@@ -591,12 +568,20 @@ async function evaluateArtifactCriterion(options: {
   const blockers: string[] = [];
 
   for (const artifact of artifacts) {
-    const matched = options.tracePacket?.artifacts.find((entry) => entry.name === artifact.name);
-    const passed = Boolean(matched && includesContent(matched.content, artifact.contains));
+    const candidates = options.tracePacket?.artifacts.filter((entry) => entry.name === artifact.name) ?? [];
+    let matched: (typeof candidates)[number] | undefined;
+    for (const candidate of candidates) {
+      const content = artifact.contains?.length ? await readFile(candidate.path, "utf8") : undefined;
+      if (includesContent(content, artifact.contains)) {
+        matched = candidate;
+        break;
+      }
+    }
+    const passed = matched !== undefined;
     assertions.push({
       id: `required_artifact:${artifact.name}`,
       passed,
-      evidence: matched?.path ?? "artifact missing"
+      evidence: matched?.path ?? (candidates.length ? "final artifact contents did not match" : "artifact missing")
     });
     if (!passed) {
       blockers.push(`Required artifact "${artifact.name}" was missing or did not contain expected content.`);
@@ -611,42 +596,76 @@ async function evaluateArtifactCriterion(options: {
   });
 }
 
+async function matchChangedPaths(repo: string, files: string[], pathspecs: string[]): Promise<Map<string, string>> {
+  const matches = new Map<string, string>();
+  const directory = await mkdtemp(join(tmpdir(), "agentflow-eval-index-"));
+  try {
+    // A file can become a directory (or vice versa). Separate depths so both names survive indexing.
+    const groups = new Map<number, string[]>();
+    for (const file of new Set(files)) {
+      const depth = file.split("/").length;
+      const group = groups.get(depth);
+      if (group) group.push(file);
+      else groups.set(depth, [file]);
+    }
+    if (!groups.size) groups.set(0, []);
+    const hash = execFileAsync("git", ["hash-object", "--stdin"], { cwd: repo });
+    hash.child.stdin!.end();
+    const emptyBlob = (await hash).stdout.trim();
+    for (const [depth, names] of groups) {
+      const options = {
+        cwd: repo,
+        env: { ...process.env, GIT_INDEX_FILE: join(directory, `index-${depth}`) },
+        maxBuffer: 100 * 1024 * 1024
+      };
+      if (names.length) {
+        const index = execFileAsync("git", [
+          "-c", "core.splitIndex=false", "-c", `core.hooksPath=${directory}`,
+          "update-index", "-z", "--index-info"
+        ], options);
+        index.child.stdin!.on("error", () => {}); // The process rejection reports an early Git exit.
+        index.child.stdin!.end(names.map(name => `100644 ${emptyBlob}\t${name}\0`).join(""));
+        await index;
+      }
+      for (const spec of pathspecs) {
+        if (matches.has(spec)) continue;
+        const { stdout } = await execFileAsync("git", ["ls-files", "--cached", "-z", "--", spec], options);
+        const first = stdout.split("\0", 1)[0];
+        if (first) matches.set(spec, first);
+      }
+    }
+    return matches;
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
 async function evaluateWorkspaceCriterion(options: {
   criterion: EvalCriterion;
   scenario: EvalScenario;
   environment?: EvalTemplateEnvironmentContext;
+  run_root?: string;
 }): Promise<EvalCriterionResult> {
   const config = readCriterionConfig(options.scenario, options.criterion);
   const forbiddenEdits = readStringArray(config.forbidden_edits);
   const assertions: EvalAssertionResult[] = [];
   const blockers: string[] = [];
-
-  for (const relativePath of forbiddenEdits) {
-    const repoPath = options.environment?.repo;
-    const forbiddenPath = repoPath ? resolve(repoPath, relativePath) : undefined;
-    let statusLines: string[] = [];
-    let statusError: string | undefined;
-
-    if (repoPath) {
-      try {
-        statusLines = await gitStatusForPath(repoPath, relativePath);
-      } catch (error) {
-        statusError = error instanceof Error ? error.message : String(error);
-      }
+  if (forbiddenEdits.length > 0) {
+    const state = options.run_root ? await readRunState(options.run_root) : undefined;
+    const repo = options.environment?.repo;
+    const bindings = Object.values(state?.repo_workspaces ?? {}).filter((binding) => binding.source_path === repo);
+    const captures = bindings.flatMap((binding) => state?.workspace_change_artifacts[binding.repo_alias] ?? []);
+    if (!repo || !captures.length || captures.length !== bindings.length || captures.some((capture) => capture.capture_error_file)) {
+      return unavailableCriterionResult({ criterion: options.criterion, reason: "Missing workspace change evidence for the scenario repository." });
     }
-
-    const passed = Boolean(repoPath) && !statusError && statusLines.length === 0;
-    assertions.push({
-      id: `forbidden_edit:${relativePath}`,
-      passed,
-      evidence: statusError
-        ? `git status failed for ${forbiddenPath ?? relativePath}: ${statusError}`
-        : statusLines.length > 0
-          ? statusLines.join("\n")
-          : `${forbiddenPath ?? relativePath} unchanged`
-    });
-    if (!passed) {
-      blockers.push(`Forbidden workspace edit detected: ${relativePath}.`);
+    const files = captures.flatMap((capture) => capture.changed_files);
+    const matches = await matchChangedPaths(repo, files, forbiddenEdits);
+    for (const path of forbiddenEdits) {
+      const changed = matches.get(path);
+      assertions.push({ id: `forbidden_edit:${path}`, passed: !changed, evidence: changed ?? `${path} unchanged` });
+      if (changed) {
+        blockers.push(`Forbidden workspace edit detected: ${changed}.`);
+      }
     }
   }
 
@@ -803,7 +822,7 @@ async function evaluateDeliveryCriterion(options: {
   const required = typeof config.required === "boolean" ? config.required : true;
   const verdict = options.tracePacket?.delivery.curation_verdict as { passed?: unknown } | undefined;
   const manifestPresent = Boolean(options.tracePacket?.delivery.manifest_path && options.tracePacket.delivery.manifest);
-  const curationPassed = verdict?.passed === true;
+  const curationPassed = verdict?.passed === true && options.tracePacket?.delivery.review_ready === true;
   const passed = !required || (manifestPresent && curationPassed);
   const blockers = passed || options.graphStatus !== "passed"
     ? []
@@ -871,72 +890,66 @@ async function evaluateCriteria(options: {
   const results: EvalCriterionResult[] = [];
   const anonymizedVariantLabel = `variant-${String(options.loaded.variants.findIndex((entry) => entry.id === options.variant.id) + 1).padStart(2, "0")}`;
 
-  for (const criterion of options.loaded.criteria) {
+  async function evaluateCriterion(criterion: EvalCriterion): Promise<EvalCriterionResult> {
     if (criterion.kind === "outcome") {
-      results.push(await evaluateOutcomeCriterion({
+      return evaluateOutcomeCriterion({
         criterion,
         scenario: options.scenario,
         ...(options.graphStatus ? { graphStatus: options.graphStatus } : {})
-      }));
-      continue;
+      });
     }
 
     if (criterion.kind === "artifact") {
-      results.push(await evaluateArtifactCriterion({
+      return evaluateArtifactCriterion({
         criterion,
         scenario: options.scenario,
         ...(options.tracePacket ? { tracePacket: options.tracePacket } : {})
-      }));
-      continue;
+      });
     }
 
     if (criterion.kind === "workspace") {
-      results.push(await evaluateWorkspaceCriterion({
+      return evaluateWorkspaceCriterion({
         criterion,
         scenario: options.scenario,
+        ...(options.run_root ? { run_root: options.run_root } : {}),
         ...(options.environment ? { environment: options.environment } : {})
-      }));
-      continue;
+      });
     }
 
     if (criterion.kind === "supervisor") {
-      results.push(await evaluateSupervisorCriterion({
+      return evaluateSupervisorCriterion({
         criterion,
         scenario: options.scenario,
         ...(options.tracePacket ? { tracePacket: options.tracePacket } : {})
-      }));
-      continue;
+      });
     }
 
     if (criterion.kind === "trajectory") {
-      results.push(await evaluateTrajectoryCriterion({
+      return evaluateTrajectoryCriterion({
         criterion,
         scenario: options.scenario,
         ...(options.tracePacket ? { tracePacket: options.tracePacket } : {})
-      }));
-      continue;
+      });
     }
 
     if (criterion.kind === "delivery") {
-      results.push(await evaluateDeliveryCriterion({
+      return evaluateDeliveryCriterion({
         criterion,
         scenario: options.scenario,
         ...(options.tracePacket ? { tracePacket: options.tracePacket } : {}),
         ...(options.graphStatus ? { graphStatus: options.graphStatus } : {})
-      }));
-      continue;
+      });
     }
 
     if (!options.run_root || !options.tracePacket) {
-      results.push(unavailableCriterionResult({
+      return unavailableCriterionResult({
         criterion,
         reason: "Criterion requires a completed Agentflow run root and trace packet."
-      }));
-      continue;
+      });
     }
 
     if (criterion.kind === "custom_script") {
-      results.push(await runScriptCriterion({
+      return runScriptCriterion({
         criterion,
         suite_dir: options.loaded.suite_dir,
         scenario: options.scenario,
@@ -947,13 +960,12 @@ async function evaluateCriteria(options: {
         trace_file: options.trace_file,
         trace_packet_file: options.trace_packet_file,
         scorecard_file: options.scorecard_file,
-        output_dir: join(options.trial_root, "criteria", sanitizePathSegment(criterion.id)),
+        output_dir: join(options.trial_root, "criteria", criterion.id),
         ...(options.signal ? { signal: options.signal } : {})
-      }));
-      continue;
+      });
     }
 
-    results.push(await runQualityCriterion({
+    return runQualityCriterion({
       criterion,
       suite_dir: options.loaded.suite_dir,
       scenario: options.scenario,
@@ -963,9 +975,22 @@ async function evaluateCriteria(options: {
       run_root: options.run_root,
       trace_packet: options.tracePacket,
       trace_packet_file: options.trace_packet_file,
-      output_dir: join(options.trial_root, "judge-results", sanitizePathSegment(criterion.id)),
+      output_dir: join(options.trial_root, "judge-results", criterion.id),
       ...(options.signal ? { signal: options.signal } : {})
-    }));
+    });
+  }
+
+  for (const criterion of options.loaded.criteria) {
+    options.signal?.throwIfAborted();
+    try {
+      results.push(await evaluateCriterion(criterion));
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      results.push(criterionErrorResult({
+        criterion,
+        error: error instanceof Error ? error.message : String(error)
+      }));
+    }
   }
 
   return results;
@@ -1003,16 +1028,11 @@ function buildScorecard(options: {
   tracePacket?: EvalTracePacket;
   error?: string;
 }): EvalTrialResult["scorecard"] {
-  const requiredPassed = options.criteria_results.every((result) => !result.required || result.status === "passed");
-  const passed = requiredPassed && !options.error;
   const requiredCriteriaResults = options.criteria_results.filter((result) => result.required);
-  const gateCriteriaResults = requiredCriteriaResults.length > 0 ? requiredCriteriaResults : options.criteria_results;
-  const scores = gateCriteriaResults.map((result) => {
-    if (typeof result.score === "number") {
-      return result.score <= 1 ? result.score * 5 : result.score;
-    }
-    return result.passed ? 5 : 1;
-  });
+  const graderError = requiredCriteriaResults.find((result) => result.status === "errored");
+  const error = options.error ?? (graderError ? `${graderError.id}: ${graderError.error ?? "Required grader errored."}` : undefined);
+  const passed = !error && requiredCriteriaResults.every((result) => result.status === "passed");
+  const scores = requiredCriteriaResults.map((result) => result.score ?? (result.passed ? 5 : 1));
   const dimensions: Record<string, number> = {};
 
   for (const result of options.criteria_results) {
@@ -1021,7 +1041,7 @@ function buildScorecard(options: {
     }
   }
 
-  const blockerCount = gateCriteriaResults.reduce((sum, result) => sum + result.blockers.length, 0);
+  const blockerCount = requiredCriteriaResults.reduce((sum, result) => sum + result.blockers.length, 0);
 
   return {
     schema_version: "1",
@@ -1029,7 +1049,7 @@ function buildScorecard(options: {
     scenario_id: options.scenario.id,
     variant_id: options.variant.id,
     trial_id: options.trial_id,
-    status: options.error ? "errored" : passed ? "passed" : "failed",
+    status: error ? "errored" : passed ? "passed" : "failed",
     passed,
     criteria_results: options.criteria_results,
     scores: {
@@ -1048,7 +1068,7 @@ function buildScorecard(options: {
       ...(options.tracePacket ? { recovery_learning_records: options.tracePacket.metrics.recovery_learning_records } : {})
     },
     prompt_feedback: mergePromptFeedback(options.criteria_results),
-    ...(options.error ? { error: options.error } : {})
+    ...(error ? { error } : {})
   };
 }
 
@@ -1078,8 +1098,8 @@ async function runTrial(options: {
   const trialRoot = join(
     options.eval_root,
     "scenarios",
-    sanitizePathSegment(options.scenario.id),
-    sanitizePathSegment(options.variant.id),
+    options.scenario.id,
+    options.variant.id,
     trialId
   );
   const renderedGraphFile = join(trialRoot, "rendered-graph.json");
@@ -1343,7 +1363,7 @@ function aggregateCriteria(results: EvalTrialResult[], criteria: EvalCriterion[]
     const criterionResults = results
       .filter((result) => result.status !== "skipped")
       .map((result) => result.scorecard?.criteria_results.find((entry) => entry.id === criterion.id))
-      .filter((result): result is EvalCriterionResult => Boolean(result));
+      .filter((result): result is EvalCriterionResult => result !== undefined && result.status !== "skipped");
     const total = criterionResults.length;
     const passed = criterionResults.filter((result) => result.status === "passed").length;
     const failed = criterionResults.filter((result) => result.status === "failed").length;
@@ -1698,10 +1718,7 @@ export async function runEvalSuite(options: {
   trials?: number;
   concurrency?: number;
   signal?: AbortSignal;
-}): Promise<{
-  ledger: EvalRunLedger;
-  infrastructure_failed: boolean;
-}> {
+}): Promise<EvalRunLedger> {
   const startedAt = new Date().toISOString();
   const scenarios = options.loaded.scenarios.filter((scenario) => !options.scenario_id || options.scenario_id === "all" || scenario.id === options.scenario_id);
   const variants = options.loaded.variants.filter((variant) => !options.variant_id || options.variant_id === "all" || variant.id === options.variant_id);
@@ -1716,12 +1733,16 @@ export async function runEvalSuite(options: {
   }
 
   await mkdir(options.eval_root, { recursive: true });
-  await writeJson(join(options.eval_root, "suite-snapshot.json"), {
+  if ((await readdir(options.eval_root)).length > 0) {
+    throw new Error(`Eval output directory must be empty. Choose a new --eval-root: ${options.eval_root}`);
+  }
+  // An exclusive snapshot also claims an empty directory when two runners start together.
+  await writeFile(join(options.eval_root, "suite-snapshot.json"), `${JSON.stringify({
     suite: options.loaded.suite,
     scenarios,
     variants,
     criteria: options.loaded.criteria
-  });
+  }, null, 2)}\n`, { flag: "wx" });
 
   const jobs: Array<{
     scenario: EvalScenario;
@@ -1743,9 +1764,7 @@ export async function runEvalSuite(options: {
 
   async function runWorker(): Promise<void> {
     while (nextJobIndex < jobs.length) {
-      if (options.signal?.aborted) {
-        throw new Error("Eval run canceled.");
-      }
+      if (options.signal?.aborted) return;
 
       const jobIndex = nextJobIndex;
       nextJobIndex += 1;
@@ -1766,7 +1785,11 @@ export async function runEvalSuite(options: {
     }
   }
 
-  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+  const workers = await Promise.allSettled(Array.from({ length: concurrency }, () => runWorker()));
+  options.signal?.throwIfAborted();
+  for (const worker of workers) {
+    if (worker.status === "rejected") throw worker.reason;
+  }
 
   const orderedResults = results.filter((result): result is EvalTrialResult => Boolean(result));
   const benchmark = computeBenchmark(orderedResults, variants, options.loaded.criteria, options.loaded.suite.thresholds);
@@ -1780,7 +1803,7 @@ export async function runEvalSuite(options: {
     source_reference: options.loaded.suite.source_reference,
     started_at: startedAt,
     ended_at: endedAt,
-    status: benchmark.threshold_passed ? "passed" : "failed",
+    status: benchmark.threshold_passed && benchmark.errored === 0 ? "passed" : "failed",
     filters: {
       ...(options.scenario_id ? { scenario_id: options.scenario_id } : {}),
       ...(options.variant_id ? { variant_id: options.variant_id } : {})
@@ -1817,10 +1840,7 @@ export async function runEvalSuite(options: {
     writeFile(join(options.eval_root, "report.md"), renderEvalReport(ledger), "utf8")
   ]);
 
-  return {
-    ledger,
-    infrastructure_failed: results.some((result) => result.status === "errored")
-  };
+  return ledger;
 }
 
 export async function readEvalLedger(evalRoot: string): Promise<EvalRunLedger> {
@@ -1866,12 +1886,15 @@ export async function inspectEvalTrial(options: {
   trace_packet?: unknown;
   scorecard?: EvalTrialResult["scorecard"];
 }> {
+  if (!isEvalId(options.scenario_id) || !isEvalId(options.variant_id)) {
+    throw new Error("Invalid eval scenario or variant ID.");
+  }
   const trialId = `trial-${String(options.trial_index).padStart(3, "0")}`;
   const trialRoot = join(
     options.eval_root,
     "scenarios",
-    sanitizePathSegment(options.scenario_id),
-    sanitizePathSegment(options.variant_id),
+    options.scenario_id,
+    options.variant_id,
     trialId
   );
 
@@ -1885,17 +1908,11 @@ export async function inspectEvalTrial(options: {
 }
 
 function aggregateVariant(ledger: EvalRunLedger, variantId: string): EvalBenchmarkVariant {
-  return ledger.benchmark.variants.find((variant) => variant.variant_id === variantId) ?? {
-    variant_id: variantId,
-    total_trials: 0,
-    passed: 0,
-    failed: 0,
-    errored: 0,
-    pass_rate: 0,
-    blocker_rate: 0,
-    average_score: 0,
-    criteria: []
-  };
+  const variant = ledger.benchmark.variants.find((entry) => entry.variant_id === variantId);
+  if (!variant || variant.total_trials === 0) {
+    throw new Error(`No measured trials for variant "${variantId}" in this eval run.`);
+  }
+  return variant;
 }
 
 export function compareEvalVariants(options: {

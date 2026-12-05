@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { executeCli } from "../../src/cli/index.js";
@@ -227,6 +228,32 @@ describe("plugin workflows", () => {
         }
         else {
             process.env.AGENTFLOW_CODEX_CLI_BIN = previousCodexBin;
+        }
+    });
+    it("publishes the documented babysit workflow artifact from the actual command", async () => {
+        const root = fileURLToPath(new URL("../../", import.meta.url));
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-babysit-demo-"));
+        try {
+            const example = JSON.parse(await readFile(join(root, "docs/examples/graphs/ship-feature.graph.json"), "utf8"));
+            const graphPath = join(tempRoot, "graph.json");
+            example.repos.main.path = root;
+            example.plugins.babysit.path = join(root, "docs/examples/plugins/babysit");
+            example.defaults.launch_profile = "supervisor";
+            example.graph.steps = [{ type: "plugin", id: "sample", uses: "babysit/poll-pr", config: { pr_id: "47" } }];
+            await writeFile(graphPath, JSON.stringify(example));
+            const resolved = await executeCli(["plugin", "resolve", "--graph", graphPath], tempRoot);
+            expect(resolved.exitCode, resolved.stdout).toBe(0);
+            const compiled = await executeCli(["validate", "--strict", "--graph", graphPath, "--show-compiled"], tempRoot);
+            expect(compiled.exitCode, compiled.stdout).toBe(0);
+            const [publisher] = JSON.parse(compiled.stdout).compiled_graph.nodes;
+            const { stdout } = await execFileAsync(publisher.command, publisher.args, {
+                env: { ...process.env, AGENTFLOW_OUTPUT_DIR: tempRoot, AGENTFLOW_CREDENTIAL_BABYSIT_DEMO_TOKEN: "sample" }
+            });
+            const published = JSON.parse(await readFile(join(tempRoot, publisher.declared_artifacts.pr_status.path), "utf8"));
+            expect(published).toEqual({ pr_id: "47", state: "open", checks_passing: true, once: true, token_present: true });
+            expect(JSON.parse(stdout)).toEqual(published);
+        } finally {
+            await rm(tempRoot, { recursive: true, force: true });
         }
     });
     it("rejects plugin tools that reference unknown credential scopes", async () => {

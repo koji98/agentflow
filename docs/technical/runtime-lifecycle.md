@@ -72,12 +72,14 @@ Authored ids remain visible for humans. Compiled ids are stable runtime ids that
 2. Evaluates readiness that must block execution, such as missing repos, commands, env vars, plugin tool help, credentials, or harness binaries for reachable nodes.
 3. Initializes the workspace backend:
    - `inplace` binds repo aliases to the configured checkout paths.
-   - `worktree` creates isolated Git worktrees under the run root and cleans them up at terminal state.
+   - `worktree` creates isolated Git worktrees under the run root and retains them across failed, paused, and canceled runs. After a successful run and workspace capture, the runtime removes them.
 4. Starts the scheduler loop with the compiled topology.
 5. Opens an attempt directory for each runnable node.
 6. Materializes context and prepares runtime tooling for harnessed agent nodes.
 7. Executes the node through an agent harness, local `exec`, deterministic check, AI check, or checkpoint executor.
 8. Records result files, logs, artifacts, events, state, and supervisor decisions.
+
+Parallel attempts share an ordered event stream. The runtime appends each event before publishing its matching run record and state snapshot by atomic file replacement. Live readers can see a previous complete snapshot while the next event is being persisted.
 
 ## Node Attempt Boundary
 
@@ -140,7 +142,9 @@ Authority pauses are last resort. The runtime pauses only when a trusted compone
 
 ## Resume
 
-Resume is contract-aware. It does not blindly continue old state.
+Launch and resume take an exclusive operating-system lock on the run root through delivery and the final summary. The lock uses a local SQLite transaction in `.owner.sqlite`. The operating system releases it if the owner exits or is killed. Inspectors acquire the same lock before repairing an interrupted run and reload the snapshots under that lock. If the attempt record already contains a completed result, recovery keeps it even when the last snapshot still lists the attempt as active.
+
+When a supervisor decision or recovery plan requires operator authority, the runtime atomically writes the paused state before publishing the decision or intervention. The snapshot retains the decision ID, target execution, allowed resume actions, and remaining supervisor budget across an interruption.
 
 1. Load the prior run root and run state.
 2. Re-load and recompile the current graph.

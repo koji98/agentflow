@@ -1,4 +1,3 @@
-import { accessSync, constants } from "node:fs";
 import { stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -7,10 +6,10 @@ import type { CompiledExecutableNode, CompiledGraph, ResolvedTool } from "../gra
 import type { HarnessName } from "../graph/schema.js";
 import { resolveSubpathWithinRoot } from "../path_rules.js";
 import type { HarnessAdapter } from "./harness/types.js";
-import { resolveCliBinary } from "./harness/types.js";
+import { commandAvailable, resolveCliBinary } from "./harness/types.js";
 import { createCredentialStore } from "../auth/store.js";
 import type { CredentialScopeSpec } from "../auth/types.js";
-import { analyzeGraphContext } from "./context/analyze.js";
+import { analyzeGraphContext, type ContextAnalysisReport } from "./context/analyze.js";
 
 export type ReadinessCheckStatus = "passed" | "warning" | "blocked";
 export type ReadinessStatus = "ready" | "warnings" | "blocked";
@@ -43,42 +42,6 @@ function readQualifiedRepoPath(pathValue: string): string {
 
 function quoteForSingleQuotedShell(value: string): string {
   return value.replace(/'/g, `'\"'\"'`);
-}
-
-function commandAvailable(command: string, environment: NodeJS.ProcessEnv): boolean {
-  if (process.platform === "win32") {
-    const result = spawnSync("where", [command], {
-      env: environment,
-      stdio: "ignore"
-    });
-
-    return result.status === 0;
-  }
-
-  const result = spawnSync("sh", ["-lc", `command -v -- '${quoteForSingleQuotedShell(command)}' >/dev/null 2>&1`], {
-    env: environment,
-    stdio: "ignore"
-  });
-
-  return result.status === 0;
-}
-
-function canAccessExecutable(path: string): boolean {
-  try {
-    accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    if (process.platform !== "win32") {
-      return false;
-    }
-
-    try {
-      accessSync(path, constants.F_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  }
 }
 
 function summarizeStatus(checks: ReadinessCheckResult[]): GraphReadinessResult {
@@ -273,7 +236,7 @@ async function evaluateNodeCommand(
 
   if (commandUsesPath(command)) {
     const commandPath = isAbsolute(command) ? command : resolve(cwd, command);
-    const passed = canAccessExecutable(commandPath);
+    const passed = commandAvailable(commandPath, environment);
 
     return buildIssue(
       "command",
@@ -286,7 +249,7 @@ async function evaluateNodeCommand(
     );
   }
 
-  const passed = commandAvailable(command, commandEnvironment);
+  const passed = commandAvailable(command, commandEnvironment, cwd);
 
   return buildIssue(
     "command",
@@ -319,7 +282,7 @@ async function evaluateCliHint(
       );
     }
     const commandPath = isAbsolute(command) ? command : resolve(repoRoot!, command);
-    const passed = canAccessExecutable(commandPath);
+    const passed = commandAvailable(commandPath, environment);
     return buildIssue(
       "cli",
       true,
@@ -331,7 +294,7 @@ async function evaluateCliHint(
     );
   }
 
-  const passed = commandAvailable(command, environment);
+  const passed = commandAvailable(command, environment, repoRoot);
   return buildIssue(
     "cli",
     true,
@@ -799,6 +762,7 @@ export async function evaluateGraphReadiness(options: {
   graph: Partial<Pick<CompiledGraph, "launch" | "nodes" | "credential_specs" | "supervisor_effective_policy">>;
   repo_sources: Record<string, string>;
   repo_source_diagnostics?: Array<{ path: string; message: string }>;
+  context_analysis?: ContextAnalysisReport;
   env?: NodeJS.ProcessEnv;
   machine_checks?: boolean;
   harnesses?: Partial<Record<HarnessName, HarnessAdapter>>;
@@ -817,7 +781,7 @@ export async function evaluateGraphReadiness(options: {
   }
 
   if (options.graph.nodes) {
-    const context = await analyzeGraphContext({
+    const context = options.context_analysis ?? await analyzeGraphContext({
       graph: { nodes: options.graph.nodes },
       repo_workspaces: options.repo_sources
     });
@@ -842,7 +806,8 @@ export async function evaluateGraphReadiness(options: {
         graph: {
           launch: options.graph.launch,
           nodes: options.graph.nodes,
-          credential_specs: options.graph.credential_specs ?? {}
+          credential_specs: options.graph.credential_specs ?? {},
+          ...(options.graph.supervisor_effective_policy ? { supervisor_effective_policy: options.graph.supervisor_effective_policy } : {})
         },
         repo_sources: options.repo_sources,
         env: environment,

@@ -64,6 +64,7 @@ export interface ResolveContextOptions {
   repo_workspaces: Record<string, string>;
   attempts: AttemptRegistry;
   recovery_envelope?: SupervisorRecoveryEnvelope;
+  operator_guidance?: { decision_id: string; note: string };
 }
 
 async function writeRuntimeContextFile(
@@ -1052,6 +1053,17 @@ export async function resolveExecutionContext(
     materials: [],
     omitted: []
   };
+
+  if (options.operator_guidance) {
+    const { decision_id, note } = options.operator_guidance;
+    appendPointerItem(accumulator, {
+      key: "operator_guidance",
+      source: { name: "operator_guidance", from: "runtime_operator_resume", decision_id },
+      description: "Operator guidance for the resumed attempt within its existing graph contract.",
+      ...await writeRuntimeContextFile(join(options.execution_dir, "agent", "operator-guidance.md"), note),
+      ...priorityMetadata({ bucket: "read_first", reason: "The operator provided this note when resolving the authority pause." })
+    });
+  }
 
   await materializeSupervisorRecoveryEnvelopeContext(
     options,
