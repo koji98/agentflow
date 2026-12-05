@@ -114,6 +114,8 @@ If completion is incomplete, the classifier treats it as `completion_contract_fa
 
 If a node’s first attempt has a retryable semantic failure, the supervisor can send the verifier's evidence and recommendations directly to the worker. This applies when the selected repair target is the same node, no investigation is required, and every blocker is an `incorrect_output` finding with evidence and a recommendation suitable for the worker. The supervisor records the plan, spends one intervention, and verifies the repaired attempt. The original sandbox, repository and acceptance criteria stay in force. Repeated symptoms, mixed categories and uncertain targets retain the ordinary investigation path.
 
+For a repair that meets the same target and blocker conditions, the worker's required next action includes every blocker’s evidence and suggested remedy, even after investigation on a subsequent attempt. The worker is asked to identify the rule each example exercises, repair it across the supported inputs and outputs, and check a related case that would expose a partial fix. When the preceding intervention repaired the same node, its finding summary can help explain what the earlier approach missed. Each retry remains subject to the original contract and intervention budget.
+
 If the relevant supervisor action budget is exhausted, the run fails with the recovery classification and the failed verifier verdict in the delivery package.
 
 ## Resume Safety

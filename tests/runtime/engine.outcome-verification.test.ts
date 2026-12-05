@@ -452,6 +452,57 @@ describe("runtime engine outcome verification", () => {
         expect(payload.verifier_metadata.decision_log_count).toBe(1);
         await rm(tempRoot, { recursive: true, force: true });
     });
+    it("carries each fresh blocker into the worker prompt after a different repair failed", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-successive-repairs-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = makeAgentGraph("successive-repairs");
+            graph.supervision.max_total_interventions = 2;
+            const blocker = (evidence: string, recommendation: string) => ({
+                severity: "blocker", category: "incorrect_output", evidence, recommendation
+            });
+            const earlier = "Failure details lose repeated spaces.";
+            const latest = [
+                blocker("A tab and a space render alike.", "Compare their rendered details."),
+                blocker("Distinct IDs share a label.", "Check the label in dependency rows.")
+            ];
+            const verdicts = [
+                fencedJson({ passed: false, summary: earlier, findings: [blocker(earlier, "Check whitespace rendering.")] }),
+                fencedJson({ passed: false, summary: "Labels and details lose information.", findings: latest }),
+                passingVerification()
+            ];
+            const helperRounds: number[] = [];
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "outcome_verification") return harnessOk(invocation, verdicts.shift()!);
+                if (invocation.promptKind === "supervisor_evidence") {
+                    helperRounds.push(3 - verdicts.length);
+                    return { status: "passed", exitCode: 0, outputJson: {} };
+                }
+                return harnessOk(invocation);
+            });
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness }
+            });
+            expect(run.outcome).toBe("passed");
+            expect(run.state.supervisor.intervention_count).toBe(2);
+            expect(new Set(helperRounds)).toEqual(new Set([2]));
+            const prompts = await Promise.all(run.attempts.map(attempt => readFile(attempt.prompt_path!, "utf8")));
+            for (const b of latest) {
+                expect(prompts[2]).toContain(b.evidence);
+                expect(prompts[2]).toContain(b.recommendation);
+            }
+            expect(prompts[2]).toContain(earlier);
+            for (const prompt of prompts.slice(1)) {
+                expect(prompt).toContain("underlying rule");
+                expect(prompt).toContain("related case");
+            }
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
     it.each([
         { count: 1, mixed: false },
         { count: 2, mixed: false },

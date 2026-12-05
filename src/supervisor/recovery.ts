@@ -682,18 +682,16 @@ async function writeEvidencePatch(options: {
   return patch;
 }
 
-function directVerifierGuidance(options: {
+function actionableVerifierGuidance(options: {
   classification: FailureClassification;
   attempt: RuntimeNodeAttempt;
-  repeated_fingerprint_count: number;
+  prior_interventions: SupervisorInterventionRecord[];
   causal_context?: SupervisorCausalContext;
 }): string | undefined {
   const target = options.causal_context?.selected_target;
   if (
     options.classification.class !== "semantic_misalignment" ||
     !options.classification.retryable ||
-    options.repeated_fingerprint_count !== 1 ||
-    options.attempt.attempt_index !== 1 ||
     target?.operation !== "repair_current_node" ||
     target.target_compiled_id !== options.attempt.compiled_id ||
     target.requires_investigation
@@ -703,8 +701,15 @@ function directVerifierGuidance(options: {
   if (!isRecord(verdict) || verdict.passed !== false || !Array.isArray(verdict.blockers) || !verdict.blockers.length) return undefined;
 
   const guidance = [
-    "Verify and fix the reported defects within the original node contract. Inspect prior results before repeating an operation with external effects."
+    "Identify the underlying rule each example tests. Repair it across the inputs and outputs covered by the original node contract. Verify the reported examples and a related case that would expose a partial fix. Inspect prior results before repeating an operation with external effects."
   ];
+  if ((options.attempt.iteration_attempt_index ?? options.attempt.attempt_index) > 1) {
+    const prior = [...options.prior_interventions].reverse().find(item => item.target_compiled_id === options.attempt.compiled_id);
+    if (prior?.status === "passed" && prior.evidence.symptom_compiled_id === options.attempt.compiled_id &&
+      isRecord(prior.evidence.outcome_verification) && isAgentFacingGuidance(prior.reason)) {
+      guidance.push(`The previous repair addressed “${prior.reason.slice(0, 400)}”. Check which assumptions in that repair still hold for the new cases.`);
+    }
+  }
   for (const blocker of verdict.blockers) {
     if (
       !isRecord(blocker) || blocker.category !== "incorrect_output" ||
@@ -2165,8 +2170,9 @@ export async function runSupervisorRecoveryCycle(options: {
     ? await readFile(options.context_manifest_path, "utf8").catch(() => undefined)
     : undefined;
   // The verifier already supplies the defect and repair guidance for the retry directive.
-  const verifierGuidance = directVerifierGuidance(options);
-  const gatherPlan = verifierGuidance ? { max_parallel: 0, gathers: [] } : options.classification.gather_plan;
+  const verifierGuidance = actionableVerifierGuidance(options);
+  const skipGather = verifierGuidance && options.attempt.attempt_index === 1 && options.repeated_fingerprint_count === 1;
+  const gatherPlan = skipGather ? { max_parallel: 0, gathers: [] } : options.classification.gather_plan;
   const gathers = gatherPlan.gathers.slice(0, evidenceConcurrencyCap);
   const evidencePatches = await Promise.all(
     gathers.map((gatherRequest) =>
