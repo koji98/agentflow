@@ -2,7 +2,7 @@
 
 Outcome verification is the runtime contract that grades every passing `agent` node attempt against the graph and node intent before the engine is allowed to mark the attempt `passed`. It is always on; there is no per-profile flag and no per-node opt-out.
 
-When recorded tests leave an acceptance criterion in doubt, the verifier can run a concrete boundary case, derive the expected result independently, and cite the input and observed result. A reproducible mismatch gives the supervisor a specific repair to request.
+When recorded tests leave an acceptance criterion in doubt, the verifier can run a concrete boundary case, derive the expected result independently, and cite the input and observed result. The task, public API or repository usage should establish both the input domain and the expected behavior. A reproducible mismatch inside that domain gives the supervisor a specific repair to request. An uncertain domain belongs in a non-blocking finding.
 
 ## Why It Exists
 

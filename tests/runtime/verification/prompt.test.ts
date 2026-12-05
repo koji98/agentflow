@@ -80,7 +80,7 @@ describe("renderOutcomeVerificationPrompt", () => {
   it("frames verifier work without runtime product branding", () => {
     const prompt = renderOutcomeVerificationPrompt(buildInput());
     expect(prompt).toContain("You are an external outcome verifier.");
-    expect(prompt).toContain("Judge its authored criteria and constraints at this stage.");
+    expect(prompt).toContain("Judge this node's authored criteria and constraints at this stage.");
     expect(prompt).not.toContain("Agentflow");
   });
 

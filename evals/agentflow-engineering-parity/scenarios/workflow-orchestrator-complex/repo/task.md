@@ -14,13 +14,14 @@ Validation command: `npm test`
 
 `definition.tasks` is an array of task records:
 
-- `id`: unique task id.
+- `id`: unique nonblank string that identifies the task.
 - `run`: key used to find a runner function in the `runners` object.
-- `deps`: optional array of task ids that must pass first.
+- `deps`: optional array of exact string IDs of tasks that must pass first.
 - `retries`: optional number of retries after the first failed attempt.
 
 Validate during `createWorkflowRunner`:
 
+- reject non-string or blank task IDs and non-string dependency IDs before execution. Match IDs exactly without coercion.
 - duplicate task ids throw an error mentioning duplicate ids;
 - unknown dependency ids throw an error mentioning unknown dependencies;
 - missing runner keys throw an error mentioning runner;

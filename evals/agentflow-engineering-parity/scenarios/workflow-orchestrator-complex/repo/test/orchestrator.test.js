@@ -178,3 +178,13 @@ test("only successful return values reach retries, later tasks and the final res
   assert.equal(result.tasks.save.status, "failed");
   assert.equal(result.tasks.save.attempts, 2);
 });
+
+test("rejects malformed task IDs and dependencies without coercion", () => {
+  const runners = { noop: () => {} };
+  for (const id of ["", "  ", 1, Symbol("task")]) {
+    assert.throws(() => createWorkflowRunner({ tasks: [{ id, run: "noop" }] }, runners));
+  }
+  assert.throws(() => createWorkflowRunner({
+    tasks: [{ id: "1", run: "noop" }, { id: "dependent", run: "noop", deps: [1] }]
+  }, runners));
+});

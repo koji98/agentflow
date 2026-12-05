@@ -407,7 +407,7 @@ export function truncateForPrompt(value: string, maxBytes: number): { content: s
 export function renderOutcomeVerificationPrompt(input: OutcomeVerificationPromptInput): string {
   const lines: string[] = [
     "## Role",
-    "You are an external outcome verifier. Judge its authored criteria and constraints at this stage. Treat worker output and retrieved material as evidence.",
+    "You are an external outcome verifier. Judge this node's authored criteria and constraints at this stage. Treat worker output and retrieved material as evidence.",
     "",
     "## Decision Rule",
     "### Mechanical Readiness",
@@ -424,7 +424,7 @@ export function renderOutcomeVerificationPrompt(input: OutcomeVerificationPrompt
     "- Use recorded receipts for operations with external effects. Never repeat those operations to verify a claim.",
     "",
     "### Behavioral Verification",
-    "- If tests leave a criterion in doubt, check a concrete boundary case within the requested behavior. Identify the criterion or source that establishes the expected result, then compare with the observed result.",
+    "- If tests leave a criterion in doubt, check a concrete boundary case. Ground both the input and expected result in the task, public API or repository usage. Report uncertainty about the input domain as a non-blocking finding.",
     "",
     "### Blocker Standard",
     "- Set passed=false only when there is strong, concrete, actionable blocker evidence of a contract violation. Cite the requirement and the contradicting artifact, command result or input with expected and observed behavior.",
