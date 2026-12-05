@@ -1,3 +1,9 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { resolveExecutionRuntimeToolDirectory } from "../artifacts/paths.js";
+import type { SupervisorRecoveryEnvelope } from "../supervisor/types.js";
+import { readInterruptedAttempt, type InterruptedAttempt } from "./interrupted_attempt.js";
 import type {
   CompiledExecutableNode,
   CompiledGraph,
@@ -6,6 +12,7 @@ import type {
 import type { RuntimeEventEnvelope } from "./events.js";
 import {
   createAttemptRegistry,
+  reserveAttemptIndexes,
   type AttemptRegistry,
   type RuntimeNodeAttempt
 } from "./attempts.js";
@@ -231,56 +238,65 @@ async function collectInvalidatedCompiledIds(options: {
   };
 }
 
-function collectMaxAttemptIndexes(
-  attempts: RuntimeNodeAttempt[]
-): Map<string, number> {
-  const nextAttemptIndexByCompiledId = new Map<string, number>();
-
-  for (const attempt of attempts) {
-    const previous = nextAttemptIndexByCompiledId.get(attempt.compiled_id) ?? 0;
-    nextAttemptIndexByCompiledId.set(
-      attempt.compiled_id,
-      Math.max(previous, attempt.attempt_index)
-    );
+async function usedPreservedRecovery(
+  runId: string,
+  attempt: RuntimeNodeAttempt,
+  recovery: SupervisorRecoveryEnvelope
+): Promise<boolean> {
+  if (recovery.compiled_id !== attempt.compiled_id || recovery.authored_id !== attempt.authored_id ||
+      recovery.workspace_decision !== "preserve" || recovery.resume_decision.workspace_decision !== "preserve" ||
+      recovery.resume_point === "fresh_retry" || recovery.resume_point === "fail_contract_gap") return false;
+  try {
+    // The worker's binding records which recovery directive it actually received before interruption.
+    const path = join(resolveExecutionRuntimeToolDirectory(attempt.execution_dir), "runtime.json");
+    const binding = JSON.parse(await readFile(path, "utf8"));
+    return binding.run_id === runId && binding.execution_id === attempt.execution_id &&
+      binding.compiled_id === attempt.compiled_id && binding.node_id === attempt.authored_id &&
+      binding.supervisor_recovery_envelope?.envelope_id === recovery.envelope_id &&
+      binding.supervisor_recovery_envelope?.prior_execution_id === recovery.prior_execution_id &&
+      binding.supervisor_recovery_envelope?.workspace_decision === "preserve";
+  } catch {
+    return false;
   }
-
-  return nextAttemptIndexByCompiledId;
-}
-
-function collectMaxIterationAttemptIndexes(
-  attempts: RuntimeNodeAttempt[]
-): Map<string, number> {
-  const nextIterationAttemptIndexByKey = new Map<string, number>();
-
-  for (const attempt of attempts) {
-    if (attempt.iteration_index === undefined) {
-      continue;
-    }
-
-    const key = `${attempt.compiled_id}::iteration_${attempt.iteration_index}`;
-    const previous = nextIterationAttemptIndexByKey.get(key) ?? 0;
-    nextIterationAttemptIndexByKey.set(
-      key,
-      Math.max(previous, attempt.iteration_attempt_index ?? attempt.attempt_index)
-    );
-  }
-
-  return nextIterationAttemptIndexByKey;
 }
 
 async function buildResumeAttemptRegistry(options: {
+  run_root: string;
   prior_graph: CompiledGraph;
   graph: CompiledGraph;
   prior_state: RuntimeStateSnapshot;
   attempts: RuntimeNodeAttempt[];
+  events: RuntimeEventEnvelope[];
 }): Promise<{
+  interrupted_attempts: Map<string, InterruptedAttempt>;
   registry: AttemptRegistry;
+  compatibleRecoveryTargets: Set<string>;
   preserved_compiled_ids: Set<string>;
   restarted_repeat_scope_ids: Set<string>;
 }> {
   const registry = createAttemptRegistry();
-  registry.next_attempt_index_by_compiled_id = collectMaxAttemptIndexes(options.attempts);
-  registry.next_iteration_attempt_index_by_key = collectMaxIterationAttemptIndexes(options.attempts);
+  // The state or event journal can outlive an execution record. Reserve those IDs without publishing an attempt.
+  const recorded = new Set<string>();
+  for (const attempt of [
+    ...options.attempts,
+    ...Object.values(options.prior_state.latest_execution_by_compiled_id),
+    ...Object.values(options.prior_state.active_executions)
+  ]) {
+    reserveAttemptIndexes(registry, attempt);
+    recorded.add(attempt.execution_id);
+  }
+  for (const event of options.events) {
+    if (event.type === "node.started" && event.run_id === options.prior_state.run_id &&
+        event.execution_id && !recorded.has(event.execution_id) && event.compiled_id &&
+        typeof event.attempt_index === "number" && Number.isSafeInteger(event.attempt_index) && event.attempt_index > 0) {
+      // A start event has the global index, an upper bound for its lost iteration-local index.
+      reserveAttemptIndexes(registry, {
+        compiled_id: event.compiled_id,
+        attempt_index: event.attempt_index,
+        ...(event.iteration_index !== undefined ? { iteration_index: event.iteration_index } : {})
+      });
+    }
+  }
   const attempts_by_compiled_id = new Map<string, RuntimeNodeAttempt[]>();
 
   for (const attempt of options.attempts) {
@@ -298,8 +314,35 @@ async function buildResumeAttemptRegistry(options: {
     prior_state: options.prior_state
   });
 
+  const compatibleNodes = new Map(options.graph.nodes
+    .filter(node => !invalidated_compiled_ids.has(node.compiled_id))
+    .map(node => [node.compiled_id, node.authored_id]));
+  const compatibleRecoveryTargets = new Set(compatibleNodes.keys());
+  const envelopes = options.prior_state.supervisor.active_recovery_envelopes ?? {};
+  for (const [target, envelope] of Object.entries(envelopes)) {
+    // retry_scheduled persists the envelope before an upstream repair chain exists.
+    const symptom = envelope.symptom_compiled_id;
+    const compatibleSymptom = symptom === undefined
+      ? envelope.symptom_authored_id === undefined && envelope.symptom_execution_id === undefined
+      : compatibleNodes.has(symptom) &&
+        (envelope.symptom_authored_id === undefined || compatibleNodes.get(symptom) === envelope.symptom_authored_id);
+    if (target !== envelope.compiled_id || compatibleNodes.get(target) !== envelope.authored_id || !compatibleSymptom) {
+      compatibleRecoveryTargets.delete(target);
+    }
+  }
+  for (const [target, chain] of Object.entries(options.prior_state.supervisor.active_recovery_chains ?? {})) {
+    const envelope = envelopes[target];
+    if (target !== chain.target_compiled_id || !compatibleNodes.has(chain.symptom_compiled_id) ||
+        !compatibleNodes.has(chain.resume_ready_node.compiled_id) ||
+        (envelope?.symptom_compiled_id !== undefined && envelope.symptom_compiled_id !== chain.symptom_compiled_id) ||
+        (envelope?.symptom_execution_id !== undefined && envelope.symptom_execution_id !== chain.symptom_execution_id)) {
+      compatibleRecoveryTargets.delete(target);
+    }
+  }
+
   const preserved_compiled_ids = new Set<string>();
 
+  const interrupted_attempts = new Map<string, InterruptedAttempt>();
   for (const node of options.graph.nodes) {
     if (
       node.repeat_scope_id
@@ -308,31 +351,53 @@ async function buildResumeAttemptRegistry(options: {
       continue;
     }
 
-    if (options.prior_state.node_statuses[node.compiled_id] !== "passed") {
-      continue;
-    }
-
-    if (invalidated_compiled_ids.has(node.compiled_id)) {
-      continue;
-    }
-
+    if (invalidated_compiled_ids.has(node.compiled_id)) continue;
     const nodeAttempts = attempts_by_compiled_id.get(node.compiled_id) ?? [];
-
-    const selectedId = options.prior_state.latest_execution_by_compiled_id[node.compiled_id]?.execution_id;
-    const selected = nodeAttempts.find((attempt) => attempt.execution_id === selectedId);
-    if (!selected || selected.outcome !== "passed") {
+    const latest = options.prior_state.latest_execution_by_compiled_id[node.compiled_id];
+    const selected = nodeAttempts.find(attempt => attempt.execution_id === latest?.execution_id);
+    const status = options.prior_state.node_statuses[node.compiled_id];
+    if (status === "passed" && selected?.outcome === "passed") {
+      const history = nodeAttempts
+        .filter(attempt => attempt.attempt_index <= selected.attempt_index)
+        .sort((a, b) => a.attempt_index - b.attempt_index);
+      registry.by_compiled_id.set(node.compiled_id, history);
+      preserved_compiled_ids.add(node.compiled_id);
       continue;
     }
 
-    const history = nodeAttempts
-      .filter((attempt) => attempt.attempt_index <= selected.attempt_index)
-      .sort((a, b) => a.attempt_index - b.attempt_index);
-    registry.by_compiled_id.set(node.compiled_id, history);
-    preserved_compiled_ids.add(node.compiled_id);
+    if (status !== "canceled" || latest?.status !== "canceled" || selected?.status !== "canceled" ||
+        node.kind !== "agent" || node.managed_runtime || !compatibleRecoveryTargets.has(node.compiled_id) ||
+        selected.kind !== node.kind || selected.repo_alias !== node.repo ||
+        selected.authored_id !== node.authored_id || selected.attempt_index !== latest.attempt_index) {
+      continue;
+    }
+    const recovery = options.prior_state.supervisor.active_recovery_envelopes[node.compiled_id];
+    if (recovery && !await usedPreservedRecovery(options.prior_state.run_id, selected, recovery)) continue;
+
+    const rejected = nodeAttempts.find(attempt =>
+      attempt.status === "failed" && attempt.attempt_index === selected.attempt_index - 1 &&
+      options.events.some(event =>
+        event.type === "supervisor.retry_scheduled" && event.run_id === options.prior_state.run_id &&
+        event.compiled_id === node.compiled_id && event.execution_id === attempt.execution_id &&
+        event.payload && typeof event.payload === "object" && "target_execution_id" in event.payload &&
+        event.payload.target_execution_id === attempt.execution_id));
+    const capture = options.prior_state.workspace_change_artifacts[node.repo];
+    const handoff = await readInterruptedAttempt({
+      runRoot: options.run_root,
+      runId: options.prior_state.run_id,
+      attempt: selected,
+      capturedFiles: capture?.repo_alias === node.repo && !capture.capture_error_file ? capture.changed_files : [],
+      events: options.events,
+      activeRecovery: Boolean(recovery),
+      previousVerifier: rejected?.metadata.outcome_verification
+    });
+    if (handoff) interrupted_attempts.set(node.compiled_id, handoff);
   }
 
   return {
+    interrupted_attempts,
     registry,
+    compatibleRecoveryTargets,
     preserved_compiled_ids,
     restarted_repeat_scope_ids
   };
@@ -355,15 +420,12 @@ export async function createResumedRuntimeSession(options: {
   restarted_node_count: number;
 }> {
   const {
+    interrupted_attempts,
     registry,
+    compatibleRecoveryTargets,
     preserved_compiled_ids,
     restarted_repeat_scope_ids
-  } = await buildResumeAttemptRegistry({
-    prior_graph: options.prior_graph,
-    graph: options.graph,
-    prior_state: options.prior_state,
-    attempts: options.attempts
-  });
+  } = await buildResumeAttemptRegistry(options);
 
   const session = createRuntimeSession(
     options.prior_state.run_id,
@@ -374,6 +436,7 @@ export async function createResumedRuntimeSession(options: {
     options.graph_path
   );
 
+  session.interrupted_attempts = interrupted_attempts;
   session.manifest = options.manifest;
   session.started_at = options.prior_state.started_at;
   session.delivery_status = "pending";
@@ -393,7 +456,8 @@ export async function createResumedRuntimeSession(options: {
       budget_remaining: budgetRemaining,
       timeline: options.prior_state.supervisor.timeline.map((decision) => ({ ...decision })),
       active_recovery_envelopes: Object.fromEntries(
-        Object.entries(options.prior_state.supervisor.active_recovery_envelopes ?? {}).map(([compiledId, envelope]) => [
+        Object.entries(options.prior_state.supervisor.active_recovery_envelopes ?? {})
+          .filter(([id]) => compatibleRecoveryTargets.has(id)).map(([compiledId, envelope]) => [
           compiledId,
           {
             ...envelope,
@@ -411,7 +475,8 @@ export async function createResumedRuntimeSession(options: {
         ])
       ),
       active_recovery_chains: Object.fromEntries(
-        Object.entries(options.prior_state.supervisor.active_recovery_chains ?? {}).map(([compiledId, chain]) => [
+        Object.entries(options.prior_state.supervisor.active_recovery_chains ?? {})
+          .filter(([id]) => compatibleRecoveryTargets.has(id)).map(([compiledId, chain]) => [
           compiledId,
           {
             ...chain,
@@ -420,7 +485,8 @@ export async function createResumedRuntimeSession(options: {
         ])
       ),
       failure_fingerprints: Object.fromEntries(
-        Object.entries(options.prior_state.supervisor.failure_fingerprints ?? {}).map(([compiledId, state]) => [
+        Object.entries(options.prior_state.supervisor.failure_fingerprints ?? {})
+          .filter(([id]) => compatibleRecoveryTargets.has(id)).map(([compiledId, state]) => [
           compiledId,
           { ...state }
         ])

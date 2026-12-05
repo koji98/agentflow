@@ -34,6 +34,7 @@ import {
   resolveExecutionRuntimeVerifierPath,
   resolveInterventionDirectory
 } from "../../artifacts/paths.js";
+import { hasUsableCapturedAgentResponse, missingAgentResponseMessage } from "../attempt_evidence.js";
 import { renderRunSummary } from "../delivery/summary.js";
 import { writeDeliveryPackage, type DeliveryPackageManifest } from "../delivery/package.js";
 import {
@@ -287,7 +288,6 @@ interface ArtifactRepairMetadata {
   missing_artifacts: string[];
 }
 
-const missingAgentResponseMessage = "No final response was captured from the agent harness.";
 
 class ArtifactMaterializationError extends Error {
   readonly repair_metadata: ArtifactRepairMetadata | undefined;
@@ -3294,23 +3294,6 @@ async function copyManagedArtifactForwards(options: {
   }
 }
 
-async function hasUsableCapturedAgentResponse(
-  automaticArtifacts: Record<string, string>
-): Promise<boolean> {
-  const agentResponsePath = automaticArtifacts.agent_response;
-  if (!agentResponsePath) {
-    return false;
-  }
-
-  try {
-    const agentResponse = await readFile(agentResponsePath, "utf8");
-    const trimmedResponse = agentResponse.trim();
-    return trimmedResponse.length > 0 && trimmedResponse !== missingAgentResponseMessage;
-  } catch {
-    return false;
-  }
-}
-
 async function materializeDeclaredArtifactsWithRepair(options: {
   node: CompiledExecutableNode;
   attempt: RuntimeNodeAttempt;
@@ -3354,7 +3337,7 @@ async function materializeDeclaredArtifactsWithRepair(options: {
       throw error;
     }
 
-    if (!(await hasUsableCapturedAgentResponse(options.automaticArtifacts))) {
+    if (!(await hasUsableCapturedAgentResponse(options.automaticArtifacts.agent_response))) {
       throw new ArtifactMaterializationError(
         `Agent harness produced no final response while required declared artifacts are missing: ${missingArtifacts.map((artifact) => `${artifact.name} at ${artifact.path}`).join(", ")}. This is a harness/no-op failure, not an artifact repair candidate.`,
         {
@@ -3804,6 +3787,7 @@ async function executeNode(
       };
     }
     const guidance = session.supervisor.operator_guidance?.compiled_id === node.compiled_id ? session.supervisor.operator_guidance : undefined;
+    const interruptedAttempt = session.interrupted_attempts?.get(node.compiled_id);
     context = await resolveExecutionContext({
       compiled_graph: session.graph,
       node,
@@ -3813,9 +3797,11 @@ async function executeNode(
       repo_workspaces: executionRepoWorkspaces,
       attempts: session.attempts,
       ...(guidance ? { operator_guidance: guidance } : {}),
+      ...(interruptedAttempt ? { interrupted_attempt: interruptedAttempt } : {}),
       ...(activeRecoveryEnvelope ? { recovery_envelope: activeRecoveryEnvelope } : {})
     });
 
+    session.interrupted_attempts?.delete(node.compiled_id);
     if (guidance) delete session.supervisor.operator_guidance;
 
     await copyManagedArtifactForwards({

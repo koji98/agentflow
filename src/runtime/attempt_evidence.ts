@@ -1,3 +1,4 @@
+import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -14,6 +15,19 @@ import {
 } from "../artifacts/paths.js";
 import type { AttemptEvidenceBundle } from "../supervisor/types.js";
 import type { RuntimeNodeAttempt } from "./attempts.js";
+
+export const missingAgentResponseMessage = "No final response was captured from the agent harness.";
+
+export async function hasUsableCapturedAgentResponse(path: string | undefined): Promise<boolean> {
+  if (!path) return false;
+  try {
+    if (!(await lstat(path)).isFile()) return false;
+    const response = (await readFile(path, "utf8")).trim();
+    return response.length > 0 && response !== missingAgentResponseMessage;
+  } catch {
+    return false;
+  }
+}
 
 export function buildAttemptEvidenceBundleFromAttempt(
   attempt: RuntimeNodeAttempt,

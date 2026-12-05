@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -9,10 +8,8 @@ import {
   resolveExecutionRuntimeAttemptMemoryPath
 } from "../artifacts/paths.js";
 import type { RuntimeNodeAttempt } from "./attempts.js";
-import type {
-  RuntimeMilestone,
-  RuntimeMilestoneState
-} from "./completion/index.js";
+import type { RuntimeMilestone } from "./completion/types.js";
+import { readExecutionMilestones } from "./completion/builder.js";
 import type {
   AttemptEvidenceBundle,
   RecoveryResumeDecision,
@@ -86,26 +83,6 @@ async function readJsonFile<T>(path: string | undefined): Promise<T | undefined>
   } catch {
     return undefined;
   }
-}
-
-function safeRuntimeStateSegment(value: string): string {
-  const sanitized = value
-    .replace(/[^A-Za-z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "") || "execution";
-  if (sanitized.length <= 120) {
-    return sanitized;
-  }
-  const hash = createHash("sha1").update(value).digest("hex").slice(0, 16);
-  const prefix = sanitized.slice(0, 96).replace(/_+$/g, "") || "execution";
-  return `${prefix}_${hash}`;
-}
-
-async function readPriorMilestones(priorExecutionId: string, runRoot: string): Promise<RuntimeMilestone[]> {
-  const milestonePath = join(runRoot, "runtime", "milestones", `${safeRuntimeStateSegment(priorExecutionId)}.json`);
-  const state = await readJsonFile<Partial<RuntimeMilestoneState>>(milestonePath);
-  return Array.isArray(state?.milestones)
-    ? state.milestones.filter((milestone): milestone is RuntimeMilestone => isRecord(milestone))
-    : [];
 }
 
 async function readPriorPhaseHistory(priorExecutionId: string, runRoot: string): Promise<AttemptMemoryPhaseEvent[]> {
@@ -270,7 +247,7 @@ export async function buildAttemptMemory(options: {
   priorAttempt?: RuntimeNodeAttempt;
   recoveryEnvelope: SupervisorRecoveryEnvelope;
 }): Promise<AttemptMemory> {
-  const priorMilestones = await readPriorMilestones(options.recoveryEnvelope.prior_execution_id, options.runRoot);
+  const priorMilestones = await readExecutionMilestones(options.runRoot, options.recoveryEnvelope.prior_execution_id) ?? [];
   const phaseHistory = await readPriorPhaseHistory(options.recoveryEnvelope.prior_execution_id, options.runRoot);
   const unfinishedMilestones = [
     ...milestoneLabels(priorMilestones, "active"),

@@ -78,7 +78,8 @@ function renderReadFirst(lines: string[], materials: ContextPacketMaterializedIt
   lines.push("| Name | Kind | Pointer | Why first |");
   lines.push("| --- | --- | --- | --- |");
   for (const item of materials) {
-    lines.push(`| \`${item.key}\` | \`${sourceKind(item)}\` | \`${formatContextManifestPointerPath(item.pointer_path)}\` | ${item.priority_reason ?? sourceWhy(item) ?? sourceWhat(item)} |`);
+    const reason = item.priority_reason ?? sourceWhy(item) ?? sourceWhat(item);
+    lines.push(`| \`${item.key}\` | \`${sourceKind(item)}\` | \`${formatContextManifestPointerPath(item.pointer_path)}\` | ${reason.replaceAll("|", "&#124;")} |`);
   }
   lines.push("");
 }

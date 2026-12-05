@@ -190,6 +190,10 @@ Completed nodes can keep their original results on resume even if a context file
 
 Use `--dry-run` before resuming a complicated run. It reports preserved nodes, restarted nodes, initially startable nodes, supervisor status, and remaining budget without reconciling artifacts, creating workspaces, or executing nodes. Use `--reset-supervisor-budget` when the previous run exhausted recovery actions and the operator has changed the graph, environment, credentials, or other blocking condition enough to justify a fresh recovery budget.
 
+When the recorded owner has exited and the run still appears active, dry-run returns `reconciliation_pending: true`. Its plan is provisional. Executing resume reconciles the recorded executions under the run lock before deciding which nodes and handoffs to use.
+
+For an unchanged agent node whose latest execution was canceled, the restart plan can include an `interrupted_attempt_id`. Its new worker receives a read-first note in the prompt and `af orient`. The note identifies open milestones, previously recorded checks, and any applicable verifier findings. Changed paths describe the earlier run's cumulative workspace capture. The worker inspects the current workspace, validates outstanding requirements and publishes the current attempt's artifacts for independent verification. A saved readiness preview or workspace patch alone gives no completion credit. If the runtime recorded outcome verification starting for the ready attempt, the note identifies that stage and links its captured worker response when available.
+
 Paused runs require explicit human input when actually executing the resume:
 
 ```bash

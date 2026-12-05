@@ -38,8 +38,7 @@ import {
   type OperatorObservation,
   type RuntimeLogEntry,
   type RuntimeMilestone,
-  type RuntimeMilestoneLogEntry,
-  type RuntimeMilestoneState
+  type RuntimeMilestoneLogEntry
 } from "./types.js";
 
 interface ArtifactInspection {
@@ -408,7 +407,8 @@ function normalizeMilestoneLog(value: unknown): RuntimeMilestoneLogEntry | undef
   const kind = hasMilestoneLogKind(hasOwnString(value, "kind"));
   const summary = hasOwnString(value, "summary");
   const logId = hasOwnString(value, "log_id");
-  if (!kind || !summary || !logId) {
+  const createdAt = hasOwnString(value, "created_at");
+  if (!kind || !summary || !logId || !createdAt || !Number.isFinite(Date.parse(createdAt))) {
     return undefined;
   }
   const evidence = hasOwnString(value, "evidence");
@@ -421,7 +421,7 @@ function normalizeMilestoneLog(value: unknown): RuntimeMilestoneLogEntry | undef
     ...(evidence ? { evidence } : {}),
     ...(command ? { command } : {}),
     ...(result ? { result } : {}),
-    created_at: hasOwnString(value, "created_at") ?? new Date().toISOString()
+    created_at: createdAt
   };
 }
 
@@ -474,29 +474,25 @@ function normalizeMilestone(value: unknown): RuntimeMilestone | undefined {
   return milestone;
 }
 
-async function readMilestones(options: BuildCompletionPacketOptions): Promise<RuntimeMilestone[]> {
-  let raw: string;
-  try {
-    raw = await readFile(milestonePath(options.runRoot, options.attempt.execution_id, options.runtimeDir), "utf8");
-  } catch {
-    return [];
-  }
+export function normalizeExecutionMilestones(value: unknown, executionId: string): RuntimeMilestone[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap(entry => {
+    const milestone = normalizeMilestone(entry);
+    return milestone?.execution_id === executionId ? [milestone] : [];
+  });
+}
+
+export async function readExecutionMilestones(runRoot: string, executionId: string, runtimeDir?: string): Promise<RuntimeMilestone[] | undefined> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(await readFile(milestonePath(runRoot, executionId, runtimeDir), "utf8"));
   } catch {
-    return [];
+    return undefined;
   }
-  if (!isRecord(parsed) || parsed.version !== "1" || parsed.execution_id !== options.attempt.execution_id) {
-    return [];
+  if (!isRecord(parsed) || parsed.version !== "1" || parsed.execution_id !== executionId) {
+    return undefined;
   }
-  const state = parsed as Partial<RuntimeMilestoneState>;
-  return Array.isArray(state.milestones)
-    ? state.milestones.flatMap((entry) => {
-        const normalized = normalizeMilestone(entry);
-        return normalized ? [normalized] : [];
-      })
-    : [];
+  return normalizeExecutionMilestones(parsed.milestones, executionId);
 }
 
 async function orientationSummary(options: BuildCompletionPacketOptions): Promise<CompletionOrientationSummary> {
@@ -1106,7 +1102,7 @@ export async function buildCompletionPacket(options: BuildCompletionPacketOption
 
   const logs = await readRuntimeLogs(options.runRoot, options.attempt.execution_id, options.runtimeDir);
   const orientation = await orientationSummary(options);
-  const milestones = milestoneSummary(await readMilestones(options));
+  const milestones = milestoneSummary(await readExecutionMilestones(options.runRoot, options.attempt.execution_id, options.runtimeDir) ?? []);
   const activeBlockers = logs.filter((log) =>
     log.type === "finding" &&
     (log.finding_kind === "blocker" || log.blocking === true)

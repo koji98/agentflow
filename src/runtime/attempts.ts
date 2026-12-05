@@ -81,6 +81,20 @@ export function buildExecutionId(
   return `${base}__repeat_${options.repeat_scope_id}__iter_${options.iteration_index}`;
 }
 
+export function reserveAttemptIndexes(
+  registry: AttemptRegistry,
+  attempt: Pick<RuntimeNodeAttempt, "compiled_id" | "attempt_index" | "iteration_index" | "iteration_attempt_index">
+): void {
+  const { compiled_id, attempt_index, iteration_index } = attempt;
+  const global = registry.next_attempt_index_by_compiled_id;
+  global.set(compiled_id, Math.max(global.get(compiled_id) ?? 0, attempt_index));
+  if (iteration_index !== undefined) {
+    const key = iterationAttemptKey(compiled_id, iteration_index);
+    const local = registry.next_iteration_attempt_index_by_key;
+    local.set(key, Math.max(local.get(key) ?? 0, attempt.iteration_attempt_index ?? attempt_index));
+  }
+}
+
 export function openNodeAttempt(
   registry: AttemptRegistry,
   node: CompiledExecutableNode,
@@ -92,29 +106,11 @@ export function openNodeAttempt(
     iteration_attempt_index?: number;
   } = {}
 ): RuntimeNodeAttempt {
-  const attempt_index =
-    options.attempt_index
-    ?? (registry.next_attempt_index_by_compiled_id.get(node.compiled_id) ?? 0) + 1;
-  registry.next_attempt_index_by_compiled_id.set(
-    node.compiled_id,
-    Math.max(registry.next_attempt_index_by_compiled_id.get(node.compiled_id) ?? 0, attempt_index)
-  );
-
-  const iteration_attempt_index =
-    options.iteration_index === undefined
-      ? undefined
-      : options.iteration_attempt_index
-        ?? (registry.next_iteration_attempt_index_by_key.get(
-          iterationAttemptKey(node.compiled_id, options.iteration_index)
-        ) ?? 0) + 1;
-
-  if (options.iteration_index !== undefined && iteration_attempt_index !== undefined) {
-    const key = iterationAttemptKey(node.compiled_id, options.iteration_index);
-    registry.next_iteration_attempt_index_by_key.set(
-      key,
-      Math.max(registry.next_iteration_attempt_index_by_key.get(key) ?? 0, iteration_attempt_index)
-    );
-  }
+  const next = peekNextAttemptIndexes(registry, node.compiled_id, options);
+  const attempt_index = options.attempt_index ?? next.attempt_index;
+  const iteration_attempt_index = options.iteration_index === undefined
+    ? undefined
+    : options.iteration_attempt_index ?? next.iteration_attempt_index;
 
   const attempt: RuntimeNodeAttempt = {
     execution_id: buildExecutionId(node.compiled_id, attempt_index, options),
@@ -133,6 +129,7 @@ export function openNodeAttempt(
     metadata: {}
   };
 
+  reserveAttemptIndexes(registry, attempt);
   const attempts = registry.by_compiled_id.get(node.compiled_id) ?? [];
   attempts.push(attempt);
   registry.by_compiled_id.set(node.compiled_id, attempts);

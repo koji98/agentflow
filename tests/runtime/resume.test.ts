@@ -6,19 +6,22 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import type { AuthoredGraphDocument } from "../../src/graph/authored.js";
+import { executeCli } from "../../src/cli/index.js";
 import { compileAuthoredGraph } from "../../src/graph/compile.js";
 import { getHarnessCapabilities } from "../../src/graph/harness_capabilities.js";
 import { normalizeAuthoredGraphDocument } from "../../src/graph/normalize.js";
 import { resolveLaunchConfig } from "../../src/graph/profiles.js";
-import { readExecutionManifest } from "../../src/artifacts/reader.js";
+import { readExecutionManifest, readRunExecutionAttempts } from "../../src/artifacts/reader.js";
+import { peekNextAttemptIndexes } from "../../src/runtime/attempts.js";
 import { resolveExecutionArtifactsDirectory } from "../../src/artifacts/paths.js";
 import { resumeCompiledGraph, runCompiledGraph } from "../../src/runtime/core/engine.js";
-import type { AgentInvocation, HarnessAdapter } from "../../src/runtime/harness/types.js";
+import { renderHarnessPrompt, type AgentInvocation, type HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { createResumedRuntimeSession } from "../../src/runtime/resume.js";
 import { initializeWorktreeWorkspace } from "../../src/runtime/workspace/worktree.js";
 import { resumeWorkspaceFromManifest } from "../../src/runtime/workspace/resume.js";
 import { markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
 import { createPassingDeliveryHarness } from "../helpers/delivery-curation.js";
+import { recoveryEnvelope } from "../helpers/recovery-envelope.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
 const execFileAsync = promisify(execFile);
 async function initGitRepo(repoDir: string): Promise<void> {
@@ -184,6 +187,9 @@ function createWorkListResumeHarness(): HarnessAdapter {
 async function createResumeFixture(options: {
     document: AuthoredGraphDocument;
     setupRepo?: (repoDir: string) => Promise<void>;
+    interruptWorker?: HarnessAdapter["run"];
+    interruptVerifier?: HarnessAdapter["run"];
+    signal?: AbortSignal;
 }): Promise<{
     tempRoot: string;
     repoDir: string;
@@ -199,9 +205,18 @@ async function createResumeFixture(options: {
     await initGitRepo(repoDir);
     await options.setupRepo?.(repoDir);
     const graph = compileGraph(options.document);
+    const graphPath = join(repoDir, "graph.json");
+    if (options.interruptWorker) {
+        await writeFile(graphPath, JSON.stringify(withNodeIntentDefaults({
+            intent: { goal: `Resume ${options.document.graph_id}.`, acceptance_criteria: ["Resume preserves only compatible completed work."] },
+            ...options.document
+        })));
+    }
     const deliveryHarness = createPassingDeliveryHarness("codex-cli");
     const result = await runCompiledGraph({
         run_root: runRoot,
+        ...(options.interruptWorker ? { graph_path: graphPath } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
         compiled_graph: graph,
         repo_sources: {
             main: repoDir
@@ -236,6 +251,7 @@ async function createResumeFixture(options: {
                     }
 
                     if (invocation.promptKind === "outcome_verification") {
+                        if (options.interruptVerifier) return options.interruptVerifier(invocation);
                         return {
                             status: "passed",
                             exitCode: 0,
@@ -253,6 +269,7 @@ async function createResumeFixture(options: {
                             }
                         };
                     }
+                    if (options.interruptWorker) return options.interruptWorker(invocation);
                     const result = {
                         status: "passed",
                         exitCode: 0,
@@ -380,7 +397,7 @@ async function createResumeFixture(options: {
             } satisfies HarnessAdapter
         }
     });
-    expect(result.outcome).toBe("passed");
+    expect(result.outcome).toBe(options.signal?.aborted ? "canceled" : "passed");
     const manifest = await readExecutionManifest(runRoot);
     return {
         tempRoot,
@@ -404,6 +421,462 @@ async function buildResumedSession(fixture: Awaited<ReturnType<typeof createResu
     });
 }
 describe("runtime resume", () => {
+    it.each([true, false])("runs a changed node contract without its old recovery action, preserving unrelated recovery and budget (chain persisted: %s)", async (chainPersisted) => {
+        const fixture = await createResumeFixture({ document: {
+            version: "1", graph_id: "resume-updated-recovery", repos: { main: { path: "." } },
+            defaults: { launch_profile: "default", workspace_backend: "inplace" }, profiles: { default: { harness: "codex-cli" } },
+            graph: { type: "sequence", id: "root", steps: [
+                { type: "parallel", id: "inputs", steps: [
+                    { type: "agent", id: "producer", runtime: { repo: "main" } },
+                    { type: "agent", id: "unrelated", runtime: { repo: "main" } }
+                ] },
+                { type: "agent", id: "worker", runtime: { repo: "main" } }
+            ] }
+        } });
+        try {
+            const worker = fixture.graph.nodes.find(node => node.authored_id === "worker")!;
+            const producer = fixture.graph.nodes.find(node => node.authored_id === "producer")!;
+            const unrelated = fixture.graph.nodes.find(node => node.authored_id === "unrelated")!;
+            const state = fixture.result.state.supervisor;
+            for (const node of [worker, producer, unrelated]) {
+                const prior = fixture.result.attempts.find(attempt => attempt.compiled_id === node.compiled_id)!;
+                const envelope = recoveryEnvelope(prior.execution_id);
+                Object.assign(envelope, { compiled_id: node.compiled_id, authored_id: node.authored_id });
+                envelope.required_next_action = "Apply the previously requested code change.";
+                state.active_recovery_envelopes[node.compiled_id] = envelope;
+                state.failure_fingerprints[node.compiled_id] = {
+                    fingerprint: "old-defect", count: 2, last_execution_id: prior.execution_id, last_seen_at: prior.started_at
+                };
+            }
+            const symptom = fixture.result.attempts.find(attempt => attempt.compiled_id === worker.compiled_id)!;
+            const symptomIdentity = { symptom_compiled_id: worker.compiled_id, symptom_authored_id: worker.authored_id, symptom_execution_id: symptom.execution_id };
+            Object.assign(state.active_recovery_envelopes[producer.compiled_id]!, symptomIdentity);
+            // retry_scheduled persists the envelope before the upstream repair chain is installed.
+            if (chainPersisted) state.active_recovery_chains[producer.compiled_id] = {
+                chain_id: "chain", intervention_id: "intervention", decision_id: "decision", status: "recovering",
+                ...symptomIdentity,
+                target_compiled_id: producer.compiled_id, target_authored_id: producer.authored_id, operation: "repair_upstream_node",
+                resume_ready_node: { compiled_id: worker.compiled_id, deps_satisfied: worker.deps },
+                created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:01:00Z"
+            };
+            state.intervention_count = 1;
+            state.budget_remaining.max_total_interventions = 1;
+            const canceledProducer = fixture.result.attempts.find(attempt => attempt.compiled_id === producer.compiled_id)!;
+            canceledProducer.status = "canceled";
+            delete canceledProducer.outcome;
+            fixture.result.state.node_statuses[producer.compiled_id] = "canceled";
+            fixture.result.state.latest_execution_by_compiled_id[producer.compiled_id]!.status = "canceled";
+            const bindingPath = join(canceledProducer.execution_dir, "runtime", "tools", "runtime.json");
+            const binding = JSON.parse(await readFile(bindingPath, "utf8"));
+            binding.supervisor_recovery_envelope = state.active_recovery_envelopes[producer.compiled_id];
+            await writeFile(bindingPath, JSON.stringify(binding));
+            expect((await buildResumedSession(fixture)).session.interrupted_attempts?.has(producer.compiled_id)).toBe(true);
+            const original = state.active_recovery_envelopes[producer.compiled_id]!;
+            for (const mismatch of [
+                { compiled_id: unrelated.compiled_id },
+                { symptom_compiled_id: "removed-consumer" },
+                { symptom_authored_id: unrelated.authored_id },
+                ...(chainPersisted ? [{ symptom_execution_id: "different-consumer-attempt" }] : [])
+            ]) {
+                state.active_recovery_envelopes[producer.compiled_id] = { ...original, ...mismatch };
+                expect((await buildResumedSession(fixture)).session.supervisor.active_recovery_envelopes[producer.compiled_id]).toBeUndefined();
+            }
+            state.active_recovery_envelopes[producer.compiled_id] = original;
+            const revised = structuredClone(fixture.graph);
+            revised.nodes.find(node => node.compiled_id === worker.compiled_id)!.intent.goal = "Report the current saved state without editing source.";
+            const resumed = await buildResumedSession(fixture, revised);
+            const supervisor = resumed.session.supervisor;
+            expect(Object.keys(supervisor.active_recovery_envelopes)).toEqual([unrelated.compiled_id]);
+            expect(resumed.session.interrupted_attempts?.has(producer.compiled_id)).toBe(false);
+            expect(supervisor.failure_fingerprints[producer.compiled_id]).toBeUndefined();
+            expect(supervisor.active_recovery_chains).toEqual({});
+            expect(supervisor.failure_fingerprints[worker.compiled_id]).toBeUndefined();
+            expect(supervisor.failure_fingerprints[unrelated.compiled_id]).toEqual(state.failure_fingerprints[unrelated.compiled_id]);
+            expect(supervisor.budget_remaining).toEqual(state.budget_remaining);
+            expect(supervisor.intervention_count).toBe(1);
+
+            const curator = createPassingDeliveryHarness("codex-cli");
+            let prompt = "";
+            using lock = await RunWriteLock.tryAcquire(fixture.runRoot);
+            const result = await resumeCompiledGraph({
+                run_root: fixture.runRoot, compiled_graph: revised, repo_sources: { main: fixture.repoDir },
+                resumed_session: resumed.session, prior_events: fixture.result.events, previous_status: "failed",
+                workspace: await resumeWorkspaceFromManifest(fixture.manifest, fixture.runRoot),
+                preserved_node_count: resumed.preserved_node_count, restarted_node_count: resumed.restarted_node_count,
+                harnesses: { "codex-cli": { ...curator, async run(invocation) {
+                    if (invocation.promptKind === "delivery_curator") return curator.run(invocation);
+                    if (invocation.promptKind === "outcome_verification") return {
+                        status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({ passed: true, summary: "New report verified.", findings: [], blockers: [] }) }
+                    };
+                    prompt = renderHarnessPrompt(invocation);
+                    await markInvocationRuntimeReady(invocation);
+                    return { status: "passed", exitCode: 0, transcript: { last_message: "Reported the current state." } };
+                } } }
+            }, lock!);
+            expect(result.outcome).toBe("passed");
+            expect(prompt).toContain("Report the current saved state");
+            expect(prompt).not.toContain("Apply the previously requested code change.");
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
+
+    it("marks a dead owner's dry-run plan as provisional without reconciling its records", async () => {
+        const document: AuthoredGraphDocument = {
+            version: "1", graph_id: "dead-owner-preview", repos: { main: { path: "." } },
+            defaults: { launch_profile: "default", workspace_backend: "inplace" },
+            profiles: { default: { harness: "codex-cli" } },
+            graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "work", runtime: { repo: "main" } }] }
+        };
+        const fixture = await createResumeFixture({ document });
+        try {
+            const graphPath = join(fixture.repoDir, "graph.json");
+            await writeFile(graphPath, JSON.stringify(withNodeIntentDefaults({ ...document, intent: fixture.graph.intent })));
+            const attempt = fixture.result.attempts[0]!;
+            const state = fixture.result.state;
+            const paths = ["run.json", "state.json", "events.jsonl"].map(name => join(fixture.runRoot, name));
+            paths.push(join(attempt.execution_dir, "runtime", "execution.json"));
+            const run = JSON.parse(await readFile(paths[0]!, "utf8"));
+            await writeFile(paths[0]!, JSON.stringify({ ...run, graph_path: graphPath, status: "running", owner_pid: 999999999 }));
+            state.status = state.graph_status = "running";
+            state.node_statuses[attempt.compiled_id] = "running";
+            state.active_executions = { [attempt.execution_id]: {
+                execution_id: attempt.execution_id, compiled_id: attempt.compiled_id, authored_id: attempt.authored_id,
+                kind: attempt.kind, attempt_index: attempt.attempt_index, started_at: attempt.started_at, repo_alias: attempt.repo_alias
+            } };
+            delete state.latest_execution_by_compiled_id[attempt.compiled_id];
+            await writeFile(paths[1]!, JSON.stringify(state));
+            const start = fixture.result.events.find(event => event.type === "node.started")!;
+            await writeFile(paths[2]!, fixture.result.events.filter(event => event.seq <= start.seq).map(event => JSON.stringify(event)).join("\n") + "\n");
+            await writeFile(paths[3]!, JSON.stringify({ ...attempt, status: "running", outcome: undefined, ended_at: undefined }));
+            const before = await Promise.all(paths.map(path => readFile(path, "utf8")));
+            const preview = await executeCli(["resume", "--run-root", fixture.runRoot, "--dry-run"], fixture.repoDir);
+            expect(preview.exitCode).toBe(0);
+            const result = JSON.parse(preview.stdout);
+            expect(result.reconciliation_pending).toBe(true);
+            expect(result.message).toContain("provisional");
+            expect(await Promise.all(paths.map(path => readFile(path, "utf8")))).toEqual(before);
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
+    it("reserves the selected execution ID when its attempt record is missing", async () => {
+        const abort = new AbortController();
+        const fixture = await createResumeFixture({
+            signal: abort.signal,
+            document: {
+                version: "1", graph_id: "orphan-worker", repos: { main: { path: "." } },
+                profiles: { default: { harness: "codex-cli" } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" },
+                graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "work", runtime: { repo: "main" } }] }
+            },
+            async interruptWorker() {
+                abort.abort();
+                return { status: "canceled", exitCode: 1 };
+            }
+        });
+        try {
+            const prior = fixture.result.attempts[0]!;
+            await unlink(join(prior.execution_dir, "runtime", "execution.json"));
+            const records = await readRunExecutionAttempts(fixture.runRoot);
+            expect(records).toHaveLength(0);
+            const restore = async () => (await buildResumedSession(fixture, fixture.graph, records)).session;
+            const session = await restore();
+            expect(session.interrupted_attempts?.size).toBe(0);
+            expect(session.attempts.by_compiled_id.size).toBe(0);
+            expect(peekNextAttemptIndexes(session.attempts, prior.compiled_id).attempt_index).toBe(2);
+
+            const saved = fixture.result.state.latest_execution_by_compiled_id[prior.compiled_id]!;
+            Object.assign(saved, { attempt_index: 7, iteration_index: 2, iteration_attempt_index: 3 });
+            const repeated = await restore();
+            expect(peekNextAttemptIndexes(repeated.attempts, prior.compiled_id, { iteration_index: 2 }))
+                .toEqual({ attempt_index: 8, iteration_attempt_index: 4 });
+            expect(peekNextAttemptIndexes(repeated.attempts, prior.compiled_id, { iteration_index: 1 }))
+                .toEqual({ attempt_index: 8, iteration_attempt_index: 1 });
+
+            // A second crash can leave only the durable node.started event.
+            delete fixture.result.state.latest_execution_by_compiled_id[prior.compiled_id];
+            expect(peekNextAttemptIndexes((await restore()).attempts, prior.compiled_id).attempt_index).toBe(2);
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
+    it.each(["current", "missing", "stale"])("resumes using the selected worker's milestone ledger with a %s completion packet", async (snapshot) => {
+        const abort = new AbortController();
+        const document: AuthoredGraphDocument = {
+            version: "1", graph_id: "resume-interrupted-worker", repos: { main: { path: "." } },
+            defaults: { launch_profile: "default", workspace_backend: "inplace" },
+            profiles: { default: { harness: "codex-cli" } },
+            graph: { type: "sequence", id: "root", steps: [{
+                type: "agent", id: "work", runtime: { repo: "main" },
+                artifacts: { handoff: { from: "output_dir", path: "handoff.md", description: "Publish the current comparison results." } }
+            }] }
+        };
+        const af = (invocation: AgentInvocation, args: string[]) => execFileAsync(process.execPath, [
+            "--import", import.meta.resolve("tsx"), join(process.cwd(), "src/af/index.ts"), ...args
+        ], { cwd: invocation.repoPath, env: { ...process.env, ...invocation.toolEnv, AGENTFLOW_AF_BROKER_CHILD: "1" } });
+        const fixture = await createResumeFixture({
+            document, signal: abort.signal,
+            async interruptWorker(invocation) {
+                await af(invocation, ["orient"]);
+                await af(invocation, ["milestone", "add", "--title", "Check the durable change", "--goal", "Exercise the public behavior."]);
+                await af(invocation, ["milestone", "log", "m1", "--kind", "validation", "--command", "check-public | record-result", "--result", "fail", "--summary", "The initial witness failed."]);
+                await writeFile(join(invocation.repoPath, "partial.txt"), "earlier work");
+                abort.abort();
+                return { status: "canceled", exitCode: 1 };
+            }
+        });
+        try {
+            expect(fixture.result.outcome).toBe("canceled");
+            const packetPath = join(fixture.result.attempts[0]!.execution_dir, "runtime", "completion-packet.json");
+            if (snapshot === "missing") {
+                await unlink(packetPath);
+            } else if (snapshot === "stale") {
+                const packet = JSON.parse(await readFile(packetPath, "utf8"));
+                packet.milestones.milestones[0].logs = [];
+                await writeFile(packetPath, JSON.stringify(packet));
+            }
+            await writeFile(join(fixture.repoDir, "partial.txt"), "subsequent operator edit");
+            const statePath = join(fixture.runRoot, "state.json");
+            const stateBefore = await readFile(statePath, "utf8");
+            const preview = await executeCli(["resume", "--run-root", fixture.runRoot, "--dry-run"], fixture.repoDir);
+            expect(preview.exitCode).toBe(0);
+            expect(JSON.parse(preview.stdout).resume_plan.start_nodes[0].interrupted_attempt_id).toBe(fixture.result.attempts[0]!.execution_id);
+            expect(await readFile(statePath, "utf8")).toBe(stateBefore);
+            const resumed = await buildResumedSession(fixture);
+            const delivery = createPassingDeliveryHarness("codex-cli");
+            let observedPrompt = "";
+            let orientation = "";
+            let verifications = 0;
+            using lock = await RunWriteLock.tryAcquire(fixture.runRoot);
+            const result = await resumeCompiledGraph({
+                run_root: fixture.runRoot, compiled_graph: fixture.graph, repo_sources: { main: fixture.repoDir },
+                resumed_session: resumed.session, prior_events: fixture.result.events, previous_status: "canceled",
+                workspace: await resumeWorkspaceFromManifest(fixture.manifest, fixture.runRoot),
+                preserved_node_count: resumed.preserved_node_count, restarted_node_count: resumed.restarted_node_count,
+                harnesses: { "codex-cli": { ...delivery, async run(invocation) {
+                    if (invocation.promptKind === "delivery_curator") return delivery.run(invocation);
+                    if (invocation.promptKind === "outcome_verification") {
+                        verifications++;
+                        return { status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({
+                            passed: true, summary: "Current worker independently verified.", findings: [], blockers: []
+                        }) } };
+                    }
+                    observedPrompt = renderHarnessPrompt(invocation);
+                    orientation = (await af(invocation, ["orient"])).stdout;
+                    const currentArtifact = join(invocation.outputDir, "handoff.md");
+                    await expect(readFile(currentArtifact)).rejects.toThrow();
+                    await writeFile(currentArtifact, "Current evidence from the resumed workspace.");
+                    await markInvocationRuntimeReady(invocation);
+                    return { status: "passed", exitCode: 0, transcript: { last_message: "Verified current workspace." } };
+                } } }
+            }, lock!);
+            expect(observedPrompt).toContain("check-public");
+            expect(orientation).toContain("check-public | record-result");
+            expect(orientation).not.toContain("No recovery, blockers, or prior progress");
+            expect(result.outcome).toBe("passed");
+            expect(verifications).toBe(1);
+            expect(await readFile(join(fixture.repoDir, "partial.txt"), "utf8")).toBe("subsequent operator edit");
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
+    it("routes an incomplete interrupted repair to a new worker with its recorded checks", async () => {
+        const document: AuthoredGraphDocument = {
+            version: "1", graph_id: "interrupted-repair", repos: { main: { path: "." } },
+            defaults: { launch_profile: "default", workspace_backend: "inplace" },
+            profiles: { default: { harness: "codex-cli" } },
+            graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "work", runtime: { repo: "main" } }] }
+        };
+        const fixture = await createResumeFixture({ document });
+        try {
+            const original = fixture.result.attempts[0]!;
+            const stopped = { ...original, status: "canceled" as const, outcome: undefined };
+            const packetPath = join(stopped.execution_dir, "runtime", "completion-packet.json");
+            const ledgerPath = join(fixture.runRoot, "runtime", "milestones", `${stopped.execution_id}.json`);
+            const ledger = JSON.parse(await readFile(ledgerPath, "utf8"));
+            await unlink(ledgerPath);
+            const packet = JSON.parse(await readFile(packetPath, "utf8"));
+            Object.assign(packet, {
+                ready_for_verification: false, completion_status: "incomplete", blocking_reasons: ["The repair is unfinished."],
+                supervisor_recovery: { active: true, summary: "Verifier reproduced a wrong status." },
+                milestones: { milestones: [{
+                    run_id: fixture.result.state.run_id, compiled_id: stopped.compiled_id,
+                    id: "m1", execution_id: stopped.execution_id, title: "Repair status comparison", goal: "Validate status.", status: "active",
+                    logs: [{ log_id: "m1.l1", kind: "validation", command: "npm test -- focused", result: "fail", summary: "Old code accepted the invalid status.", created_at: "2026-06-01T09:20:00Z" }]
+                }, {
+                    run_id: fixture.result.state.run_id, compiled_id: stopped.compiled_id,
+                    id: "m2", execution_id: stopped.execution_id, title: "Earlier milestone", goal: "Check the earlier change.", status: "active",
+                    logs: [{ log_id: "m2.l1", kind: "validation", command: "earlier-check", result: "pass", summary: "Earlier evidence.", created_at: "2026-06-01T09:00:00Z" }]
+                }] }
+            });
+            await writeFile(packetPath, JSON.stringify(packet));
+            const state = fixture.result.state;
+            state.status = state.graph_status = "canceled";
+            state.node_statuses[stopped.compiled_id] = "canceled";
+            state.latest_execution_by_compiled_id[stopped.compiled_id]!.status = "canceled";
+            const resumed = await buildResumedSession(fixture, fixture.graph, [stopped]);
+            const handoff = resumed.session.interrupted_attempts?.get(stopped.compiled_id);
+            expect(handoff?.execution_id).toBe(stopped.execution_id);
+            expect(handoff?.summary).toContain("npm test -- focused");
+            expect(handoff?.markdown).toContain("Verifier reproduced a wrong status.");
+            expect(resumed.session.attempts.by_compiled_id.has(stopped.compiled_id)).toBe(false);
+
+            // A readiness preview alone does not make a canceled worker a successful execution.
+            packet.completion_status = "ready_for_verification";
+            packet.ready_for_verification = true;
+            await writeFile(packetPath, JSON.stringify(packet));
+            const ready = await buildResumedSession(fixture, fixture.graph, [stopped]);
+            expect(ready.session.interrupted_attempts?.get(stopped.compiled_id)?.execution_id).toBe(stopped.execution_id);
+            expect(ready.preserved_node_count).toBe(0);
+
+            packet.milestones.milestones[0].logs[0].result = "copied malformed result";
+            await writeFile(packetPath, JSON.stringify(packet));
+            const malformed = await buildResumedSession(fixture, fixture.graph, [stopped]);
+            expect(malformed.session.interrupted_attempts?.get(stopped.compiled_id)?.markdown).not.toContain("copied malformed result");
+
+            const changed = structuredClone(fixture.graph);
+            changed.nodes[0]!.intent.goal = "Use a different contract";
+            expect((await buildResumedSession(fixture, changed, [stopped])).session.interrupted_attempts?.size ?? 0).toBe(0);
+            packet.execution_id = "unrelated-execution";
+            await writeFile(packetPath, JSON.stringify(packet));
+            expect((await buildResumedSession(fixture, fixture.graph, [stopped])).session.interrupted_attempts?.size ?? 0).toBe(0);
+            await unlink(packetPath);
+            for (const foreign of [
+                { ...ledger, execution_id: "another-execution" },
+                { ...ledger, milestones: [{ ...ledger.milestones[0], execution_id: "another-execution" }] },
+                { ...ledger, milestones: [{ ...ledger.milestones[0], run_id: "another-run" }] },
+                { ...ledger, milestones: [{ ...ledger.milestones[0], run_id: undefined }] },
+                { ...ledger, milestones: [{ ...ledger.milestones[0], compiled_id: undefined }] }
+            ]) {
+                await writeFile(ledgerPath, JSON.stringify(foreign));
+                expect((await buildResumedSession(fixture, fixture.graph, [stopped])).session.interrupted_attempts?.size ?? 0).toBe(0);
+            }
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
+    it("identifies a prior submitted response only for the worker that reached outcome verification", async () => {
+        const abort = new AbortController();
+        const fixture = await createResumeFixture({
+            document: {
+                version: "1", graph_id: "interrupted-verification", repos: { main: { path: "." } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" }, profiles: { default: { harness: "codex-cli" } },
+                graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "worker", runtime: { repo: "main" } }] }
+            },
+            signal: abort.signal,
+            async interruptVerifier() {
+                abort.abort();
+                return { status: "canceled", exitCode: 1 };
+            }
+        });
+        try {
+            const attempt = fixture.result.attempts[0]!;
+            const responsePath = join(attempt.execution_dir, "agent", "response.md");
+            const packetPath = join(attempt.execution_dir, "runtime", "completion-packet.json");
+            const events = fixture.result.events;
+            const start = events.find(event => event.type === "verification.started" && event.execution_id === attempt.execution_id)!;
+            const withoutStart = events.filter(event => event !== start);
+            const handoff = async (projectedEvents = events) => {
+                const { session } = await buildResumedSession({ ...fixture, result: { ...fixture.result, events: projectedEvents } });
+                return session.interrupted_attempts?.get(attempt.compiled_id);
+            };
+            const stage = "The previous worker reached outcome verification.";
+            expect(attempt.status).toBe("canceled");
+            expect(start.payload).toEqual({ verifier_kind: "outcome" });
+            expect((await handoff())?.summary).toContain(stage);
+            expect((await handoff())?.markdown).toContain(responsePath);
+            for (const invalid of [{ run_id: "other-run" }, { execution_id: "other-worker" },
+                { compiled_id: "other-node" }, { payload: { verifier_kind: "check" } }]) {
+                const note = await handoff([...withoutStart, { ...start, ...invalid }]);
+                expect(note?.summary).not.toContain(stage);
+                expect(note?.markdown).not.toContain(responsePath);
+            }
+            expect((await handoff(withoutStart))?.summary).not.toContain(stage);
+            await writeFile(responsePath, "No final response was captured from the agent harness.\n");
+            expect((await handoff())?.markdown).not.toContain(responsePath);
+            await unlink(responsePath);
+            const missing = await handoff();
+            expect(missing?.summary).toContain(stage);
+            expect(missing?.markdown).not.toContain(responsePath);
+            const packet = JSON.parse(await readFile(packetPath, "utf8"));
+            await writeFile(packetPath, JSON.stringify({ ...packet, completion_status: "incomplete", ready_for_verification: false }));
+            expect((await handoff())?.summary).not.toContain(stage);
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
+    it("keeps the active recovery directive first when resuming the same interrupted repair", async () => {
+        const document: AuthoredGraphDocument = {
+            version: "1", graph_id: "interrupted-active-repair", repos: { main: { path: "." } },
+            defaults: { launch_profile: "default", workspace_backend: "inplace" },
+            profiles: { default: { harness: "codex-cli" } },
+            graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "worker", runtime: { repo: "main" } }] }
+        };
+        const abort = new AbortController();
+        const fixture = await createResumeFixture({ document, signal: abort.signal, async interruptWorker(invocation) {
+            await execFileAsync(process.execPath, ["--import", import.meta.resolve("tsx"), join(process.cwd(), "src/af/index.ts"),
+                "milestone", "add", "--title", "Check the interrupted repair", "--goal", "Check the retained workspace."],
+                { cwd: invocation.repoPath, env: { ...process.env, ...invocation.toolEnv, AGENTFLOW_AF_BROKER_CHILD: "1" } });
+            abort.abort();
+            return { status: "canceled", exitCode: 1 };
+        } });
+        try {
+            const stopped = fixture.result.attempts[0]!;
+            const state = fixture.result.state;
+            state.status = state.graph_status = "failed";
+            state.node_statuses[stopped.compiled_id] = "canceled";
+            state.latest_execution_by_compiled_id[stopped.compiled_id]!.status = "canceled";
+            const recovery = recoveryEnvelope("previous-failed-worker");
+            state.supervisor.active_recovery_envelopes[stopped.compiled_id] = recovery;
+            state.supervisor.operator_guidance = { compiled_id: stopped.compiled_id, decision_id: "decision", note: "Check the current operator constraint." };
+            const budget = structuredClone(state.supervisor.budget_remaining);
+            const bindingPath = join(stopped.execution_dir, "runtime", "tools", "runtime.json");
+            const binding = JSON.parse(await readFile(bindingPath, "utf8"));
+            binding.supervisor_recovery_envelope = recovery;
+            await writeFile(bindingPath, JSON.stringify(binding));
+            await unlink(join(stopped.execution_dir, "runtime", "completion-packet.json"));
+            const resumed = await buildResumedSession(fixture, fixture.graph, [stopped]);
+            expect(resumed.session.interrupted_attempts?.get(stopped.compiled_id)?.execution_id).toBe(stopped.execution_id);
+            expect(resumed.session.supervisor.active_recovery_envelopes[stopped.compiled_id]).toEqual(recovery);
+            expect(resumed.session.supervisor.budget_remaining).toEqual(budget);
+
+            const delivery = createPassingDeliveryHarness("codex-cli");
+            let receivedDirective;
+            let readFirst: string[] = [];
+            using lock = await RunWriteLock.tryAcquire(fixture.runRoot);
+            const run = await resumeCompiledGraph({
+                run_root: fixture.runRoot, compiled_graph: fixture.graph, repo_sources: { main: fixture.repoDir },
+                resumed_session: resumed.session, prior_events: fixture.result.events, previous_status: "failed",
+                workspace: await resumeWorkspaceFromManifest(fixture.manifest, fixture.runRoot),
+                preserved_node_count: resumed.preserved_node_count, restarted_node_count: resumed.restarted_node_count,
+                harnesses: { "codex-cli": { ...delivery, async run(invocation) {
+                    if (invocation.promptKind === "delivery_curator") return delivery.run(invocation);
+                    if (invocation.promptKind === "outcome_verification") return { status: "passed", exitCode: 0,
+                        transcript: { last_message: JSON.stringify({ passed: true, summary: "Verified.", findings: [], blockers: [] }) } };
+                    receivedDirective = invocation.supervisorRecoveryEnvelope?.required_next_action;
+                    const packet = JSON.parse(await readFile(invocation.contextPacketPath, "utf8"));
+                    readFirst = packet.materials.filter((item: { priority_bucket: string }) => item.priority_bucket === "read_first")
+                        .map((item: { key: string }) => item.key);
+                    await markInvocationRuntimeReady(invocation);
+                    return { status: "passed", exitCode: 0, transcript: { last_message: "Completed and checked the requested work." } };
+                } } }
+            }, lock!);
+            expect(run.outcome).toBe("passed");
+            expect(receivedDirective).toBe(recovery.required_next_action);
+            expect(readFirst).toEqual(["operator_guidance", "supervisor_recovery_envelope", "interrupted_attempt"]);
+            expect(run.state.supervisor.budget_remaining).toEqual(budget);
+            for (const decision of ["reset", "partial_cleanup"] as const) {
+                recovery.workspace_decision = recovery.resume_decision.workspace_decision = decision;
+                expect((await buildResumedSession(fixture, fixture.graph, [stopped])).session.interrupted_attempts?.size).toBe(0);
+            }
+            recovery.workspace_decision = recovery.resume_decision.workspace_decision = "preserve";
+            recovery.envelope_id = "different-envelope";
+            expect((await buildResumedSession(fixture, fixture.graph, [stopped])).session.interrupted_attempts?.size).toBe(0);
+        } finally {
+            await rm(fixture.tempRoot, { recursive: true, force: true });
+        }
+    });
     it("rejects a missing or redirected worktree before resuming", async () => {
         const root = await mkdtemp(join(tmpdir(), "agentflow-retained-worktree-"));
         try {

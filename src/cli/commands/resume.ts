@@ -52,9 +52,11 @@ function summarizeResumeNode(
   status: RuntimeNodeStatus;
   deps: string[];
   blocked_by: string[];
+  interrupted_attempt_id?: string;
 } {
   const status = session.node_statuses.get(node.compiled_id) ?? "pending";
   const blockedBy = node.deps.filter((dep) => session.node_statuses.get(dep) !== "passed");
+  const interrupted = session.interrupted_attempts?.get(node.compiled_id);
 
   return {
     compiled_id: node.compiled_id,
@@ -62,6 +64,7 @@ function summarizeResumeNode(
     kind: node.kind,
     status,
     deps: [...node.deps],
+    ...(interrupted ? { interrupted_attempt_id: interrupted.execution_id } : {}),
     blocked_by: blockedBy
   };
 }
@@ -599,13 +602,19 @@ export const resumeCommand = {
 
     if (dryRun) {
       const resumePlan = buildResumeDryRunPlan(compiled_graph, session);
+      // Running owners are already confirmed inactive above. A real resume reconciles under its write lock.
+      const reconciliationPending = runRecord.status === "running" ||
+        (runRecord.status === "pending" && await isRecordedRunOwnerActive(runRecord) === false);
 
       return {
         exitCode: 0,
         output: {
           command: "resume",
           status: "dry_run",
-          message: "Resume dry-run completed; no nodes were executed.",
+          ...(reconciliationPending ? { reconciliation_pending: true } : {}),
+          message: reconciliationPending
+            ? "The saved run still appears active. This plan is provisional until resume reconciles the recorded executions. Node selection and interruption handoffs may change."
+            : "Resume dry-run completed; no nodes were executed.",
           run_id: runRecord.run_id,
           run_root,
           graph_path: loaded.absolute_path,

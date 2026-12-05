@@ -19,6 +19,7 @@ import {
 } from "../artifacts/reader.js";
 import { resolveExecutionRuntimeCompletionPacketPath } from "../artifacts/paths.js";
 import type { ArtifactDefinition } from "../graph/authored.js";
+import type { ContextPacket } from "../runtime/context/packet.js";
 import type { CompiledExecutableNode, CompiledGraph, ResolvedTool } from "../graph/compiled.js";
 import type { ReasoningEffort } from "../graph/schema.js";
 import type { CredentialSpecMap } from "../auth/types.js";
@@ -1116,12 +1117,13 @@ function renderOrientationContextSummary(manifest: string): string[] {
 
 async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
   const executionDir = dirname(metadata.output_dir);
-  const [graph, state, observations, milestoneState, manifest, managedContractFailure, priorOrientation] = await Promise.all([
+  const [graph, state, observations, milestoneState, manifest, context, managedContractFailure, priorOrientation] = await Promise.all([
     readCompiledGraph(metadata.run_root).catch(() => undefined),
     readRunState(metadata.run_root).catch(() => undefined),
     readOperatorObservations(metadata.run_root),
     readMilestoneState(metadata),
     readFile(metadata.context_manifest_path, "utf8").catch(() => ""),
+    readJsonFile<ContextPacket>(metadata.context_packet_path).catch(() => undefined),
     readManagedContractFailurePacket(executionDir).catch(() => undefined),
     summarizeOrientInvocations({
       executionId: metadata.execution_id,
@@ -1142,7 +1144,13 @@ async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
   const goal = node?.intent.goal ?? `Complete node ${metadata.node_id}.`;
   const acceptanceCriteria = node?.intent.acceptance_criteria ?? [];
   const constraints = node?.intent.constraints ?? [];
-  const hasRecovery = Boolean(metadata.supervisor_recovery_envelope || attemptMemory);
+  const interrupted = context?.execution_id === metadata.execution_id && Array.isArray(context.materials)
+    ? context.materials.find(item =>
+        item?.source && typeof item.source === "object" && "from" in item.source &&
+        item.source.from === "runtime_interrupted_attempt" &&
+        typeof item.priority_reason === "string" && typeof item.pointer_path === "string")
+    : undefined;
+  const hasRecovery = Boolean(metadata.supervisor_recovery_envelope || attemptMemory || interrupted);
   const orientationMode = chooseOrientationMode({ priorOrientation, hasRecovery });
   const hasDynamicRuntimeState =
     hasRecovery ||
@@ -1185,6 +1193,7 @@ async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
     ...(constraints.length > 0 ? constraints.map((item) => `  - ${item}`) : ["  - None authored."]),
     "",
     ...renderOrientationContextSummary(manifest),
+    ...(interrupted ? [`- ${interrupted.priority_reason} Read ${interrupted.pointer_path}.`] : []),
     "",
     "## Active Runtime State",
     `- Supervisor recovery: ${metadata.supervisor_recovery_envelope ? metadata.supervisor_recovery_envelope.retry_directive.summary : "none"}`,
