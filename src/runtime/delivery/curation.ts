@@ -189,6 +189,13 @@ export class DeliveryCurationSetupError extends Error {
   }
 }
 
+export class DeliveryCuratorResponseError extends Error {
+  constructor(readonly kind: "curator_canceled" | "invalid_curator_response", message: string) {
+    super(message);
+    this.name = "DeliveryCuratorResponseError";
+  }
+}
+
 function markdownLinks(markdown: string): Array<{ label: string; target: string }> {
   const links: Array<{ label: string; target: string }> = [];
   const pattern = /\[([^\]]+)\]\(([^)]+)\)/gu;
@@ -624,7 +631,8 @@ export function parseDeliveryCuratorResponse(raw: string): DeliveryCurationOutpu
   const review = extractFencedBlock(raw, "review-brief");
   const learnings = extractFencedBlock(raw, "run-learnings");
   if (!review || !learnings) {
-    throw new Error("Delivery curator response must include fenced `review-brief` and `run-learnings` Markdown blocks.");
+    throw new DeliveryCuratorResponseError("invalid_curator_response",
+      "Delivery curator response must include fenced `review-brief` and `run-learnings` Markdown blocks.");
   }
   return {
     review_brief_markdown: review,
@@ -744,6 +752,7 @@ export function createHarnessDeliveryCurator(options: {
         }
       });
       const result: HarnessResult = await options.harness.run(invocation);
+      if (result.status === "canceled") throw new DeliveryCuratorResponseError("curator_canceled", "Delivery curation was canceled.");
       const raw = result.transcript?.last_message ?? result.stdout ?? "";
       await writeFile(options.response_path, raw, "utf8");
       if (result.status !== "passed") {

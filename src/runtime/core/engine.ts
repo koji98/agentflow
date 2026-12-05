@@ -4949,6 +4949,7 @@ async function finalizeRun(
     });
     deliveryManifest = await writeDeliveryPackage({
       run_root: writer.run_root,
+      ...(deliveryOptions.signal ? { signal: deliveryOptions.signal } : {}),
       graph: session.graph,
       state,
       attempts,

@@ -1,11 +1,11 @@
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { CompiledGraph } from "../../src/graph/compiled.js";
 import { writeDeliveryPackage, type DeliveryPackageManifest } from "../../src/runtime/delivery/package.js";
-import type { DeliveryCurator } from "../../src/runtime/delivery/curation.js";
+import { parseDeliveryCuratorResponse, type DeliveryCurator } from "../../src/runtime/delivery/curation.js";
 import type { RuntimeNodeAttempt } from "../../src/runtime/attempts.js";
 import type { RuntimeEventEnvelope } from "../../src/runtime/events.js";
 import type { RuntimeStateSnapshot } from "../../src/runtime/session.js";
@@ -277,6 +277,49 @@ function buildPassingCurator(): DeliveryCurator {
 }
 
 describe("delivery package", () => {
+    it("interrupts the curator retry delay and verifies the fallback on cancellation", async () => {
+        const run_root = await mkdtemp(join(tmpdir(), "delivery-cancel-"));
+        const controller = new AbortController();
+        let calls = 0;
+        try {
+            const manifest = await writeDeliveryPackage({
+                run_root, graph, state: baseState(), attempts: [], events: [], interventions: [],
+                signal: controller.signal,
+                curator: {
+                    async curate() {
+                        calls++;
+                        setTimeout(() => controller.abort(), 20);
+                        throw new Error("Service unavailable.");
+                    }
+                }
+            });
+            expect(calls).toBe(1);
+            expect(manifest.curation.fallback_reason).toBe("curator_canceled");
+            expect(manifest.review_ready).toBe(true);
+        } finally {
+            await rm(run_root, { recursive: true, force: true });
+        }
+    });
+
+    it("returns format feedback to the curator without waiting for service recovery", async () => {
+        const run_root = await mkdtemp(join(tmpdir(), "delivery-format-"));
+        const feedback: string[] = [];
+        try {
+            const manifest = await writeDeliveryPackage({
+                run_root, graph, state: baseState(), attempts: [], events: [], interventions: [],
+                curator: {
+                    async curate(input) {
+                        if (input.previous_verdict) feedback.push(input.previous_verdict.findings[0]!.message);
+                        return parseDeliveryCuratorResponse("No fenced sections.");
+                    }
+                }
+            });
+            expect(feedback).toEqual([expect.stringContaining("must include fenced")]);
+            expect(manifest.review_ready).toBe(true);
+        } finally {
+            await rm(run_root, { recursive: true, force: true });
+        }
+    });
     it("links the accepted report directly when a single agent delivers through its final response", async () => {
         const runRoot = await mkdtemp(join(tmpdir(), "agentflow-delivery-"));
         await writeRunScaffold(runRoot);
@@ -1021,8 +1064,7 @@ describe("delivery package", () => {
             attempts,
             events: [],
             interventions: [],
-            curator,
-            curation_retry_backoff_ms: 0
+            curator
         });
         expect(calls).toBe(2);
         expect(manifest.curation.status).toBe("passed");
@@ -1166,8 +1208,7 @@ describe("delivery package", () => {
             attempts,
             events: [],
             interventions: [],
-            curator,
-            curation_retry_backoff_ms: 0
+            curator
         });
 
         expect(calls).toBe(2);

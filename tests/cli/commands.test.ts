@@ -2635,6 +2635,9 @@ process.exit(0);
         expect(state.counts.skipped).toBeGreaterThanOrEqual(1);
         expect(runCanceledEvents).toHaveLength(1);
         expect(nodeCanceledEvents.length).toBeGreaterThanOrEqual(1);
+        const { curation, review_ready } = JSON.parse(await readFile(join(payload.run_root, "delivery", "manifest.json"), "utf8"));
+        expect(curation.fallback_reason).toBe("curator_canceled");
+        expect(review_ready).toBe(true);
         await rm(tempRoot, { recursive: true, force: true });
     });
     it("fails loudly when a repo path resolves to a file instead of a directory", async () => {
