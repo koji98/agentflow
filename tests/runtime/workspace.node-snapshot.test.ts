@@ -37,7 +37,7 @@ describe("node workspace snapshots", () => {
         }
         const before = await snapshotWorkspaceForNode(repo);
         await writeFile(file, "worker output");
-        const after = await snapshotWorkspaceForNode(repo);
+        const after = await snapshotWorkspaceForNode(repo, undefined, before);
         await persistNodeWorkspaceChanges(attemptDir, before, after, await diffNodeSnapshots(repo, before, after));
         if (drift === "working copy") await writeFile(file, "operator edit");
         if (drift === "index only") await git(repo, ["add", "outputs/report"]);
@@ -61,6 +61,36 @@ describe("node workspace snapshots", () => {
       } finally { await rm(root, { recursive: true, force: true }); }
     }
   );
+  it.each(["content drift", "Git-normalized line endings", "mode only"])(
+    "leaves a %s edit made between the after-snapshot and diff persistence intact", async drift => {
+      const root = await mkdtemp(join(tmpdir(), "agentflow-snapshot-race-"));
+      try {
+        const repo = join(root, "repo"), attempt = join(root, "attempt");
+        await mkdir(repo);
+        await git(repo, ["init"]);
+        await writeFile(join(repo, ".gitattributes"), "report text eol=lf\n");
+        const file = join(repo, "report");
+        await writeFile(file, "baseline\n");
+        await git(repo, ["add", "."]);
+        await git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "base"]);
+        const before = await snapshotWorkspaceForNode(repo);
+        await writeFile(file, "worker\n");
+        const after = await snapshotWorkspaceForNode(repo, undefined, before);
+        const content = drift === "content drift" ? "operator\n" : drift === "Git-normalized line endings" ? "worker\r\n" : "worker\n";
+        if (drift === "mode only") await chmod(file, 0o600);
+        else await writeFile(file, content);
+        const diff = await diffNodeSnapshots(repo, before, after);
+        expect(diff.diff_patch).toContain("+worker");
+        await persistNodeWorkspaceChanges(attempt, before, after, diff);
+        const result = await restoreNodeWorkspaceChangesFromSnapshot({ workspacePath: repo, attemptDir: attempt });
+        expect(result.status).toBe("partial");
+        expect(result.skipped_files).toMatchObject([{ path: "report" }]);
+        expect(await readFile(file, "utf8")).toBe(content);
+        if (drift === "mode only") expect((await lstat(file)).mode & 0o777).toBe(0o600);
+      } finally { await rm(root, { recursive: true, force: true }); }
+    }
+  );
+
   it("restores failed-attempt tracked and untracked changes from a baseline snapshot", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-workspace-restore-"));
     const repoDir = join(tempRoot, "repo");
@@ -94,7 +124,7 @@ describe("node workspace snapshots", () => {
     await writeFile(join(repoDir, "kept.txt"), "polluted\n", "utf8");
     await writeFile(join(repoDir, "noise.txt"), "failed attempt output\n", "utf8");
     await git(repoDir, ["add", "kept.txt"]);
-    const after = await snapshotWorkspaceForNode(repoDir);
+    const after = await snapshotWorkspaceForNode(repoDir, undefined, before);
     const diff = await diffNodeSnapshots(repoDir, before, after);
     expect(diff.diff_patch).toContain("old mode 100755");
     expect(diff.changed_files).toContainEqual({ path: "local.bin", change_kind: "untracked_modified" });

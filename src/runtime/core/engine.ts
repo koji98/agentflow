@@ -2067,6 +2067,7 @@ async function handleFailedNodeWithSupervisor(options: {
   const overlayApplied = await applyRuntimeOverlayBeforeRetry({
     recovery,
     attempt: options.attempt,
+    runRoot: options.session.run_root,
     workspacePath
   });
   if (!overlayApplied) {
@@ -3981,7 +3982,7 @@ async function executeNode(
       result = withSilentAgentHarnessFailureDiagnostic(node, result);
 
       if (captureSnapshots && baselineSnapshot) {
-        const afterSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath, options.run_root);
+        const afterSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath, options.run_root, baselineSnapshot);
         const diff = await diffNodeSnapshots(
           executionWorkspacePath,
           baselineSnapshot,
@@ -4377,7 +4378,7 @@ async function executeNode(
 
     if (captureSnapshots && baselineSnapshot && executionPaths) {
       try {
-        const afterSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath, options.run_root);
+        const afterSnapshot = await snapshotWorkspaceForNode(executionWorkspacePath, options.run_root, baselineSnapshot);
         const diff = await diffNodeSnapshots(
         executionWorkspacePath,
           baselineSnapshot,

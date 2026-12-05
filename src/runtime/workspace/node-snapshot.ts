@@ -24,9 +24,9 @@ function splitNulList(value: string): string[] {
   return value.split("\0").filter((entry) => entry.length > 0);
 }
 
-async function git(workspacePath: string, args: string[]): Promise<string> {
+async function git(workspacePath: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
   const result = await execFileAsync("git", args, {
-    cwd: workspacePath,
+    cwd: workspacePath, env,
     maxBuffer: gitMaxBuffer, encoding: "buffer"
   });
   return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdout);
@@ -59,7 +59,7 @@ async function tryGit(workspacePath: string, args: string[]): Promise<{ stdout: 
   }
 }
 
-export async function snapshotWorkspaceForNode(workspacePath: string, runRoot?: string): Promise<NodeWorkspaceSnapshot> {
+export async function snapshotWorkspaceForNode(workspacePath: string, runRoot?: string, baseline?: NodeWorkspaceSnapshot): Promise<NodeWorkspaceSnapshot> {
   const temp = await mkdtemp(join(tmpdir(), "agentflow-index-"));
   try {
     const [head, index, untracked, status, sparse] = await Promise.all([
@@ -77,15 +77,28 @@ export async function snapshotWorkspaceForNode(workspacePath: string, runRoot?: 
     await copyFile(index.trim(), scratchIndex);
     const opts = { cwd: workspacePath, maxBuffer: gitMaxBuffer, env: { ...process.env, GIT_INDEX_FILE: scratchIndex } };
     const indexTree = (await execFileAsync("git", ["write-tree"], opts)).stdout.trim();
-    const excluded = runRoot && resolve(runRoot).startsWith(resolve(workspacePath) + sep)
-      ? [`:(exclude,literal)${resolve(runRoot).slice(resolve(workspacePath).length + 1)}`] : [];
+    const nestedRun = runRoot && resolve(runRoot).startsWith(resolve(workspacePath) + sep) ? resolve(runRoot) : undefined;
+    const excluded = nestedRun ? [`:(exclude,literal)${nestedRun.slice(resolve(workspacePath).length + 1)}`] : [];
     // A fresh index has neither stat-cache entries nor flags such as assume-unchanged or skip-worktree.
     const captureOpts = { ...opts, env: { ...opts.env, GIT_INDEX_FILE: join(temp, "worktree-index") } };
     const config = ["-c", "core.filemode=true", "-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false"];
     await execFileAsync("git", [...config, "read-tree", indexTree], captureOpts);
+    // Capture raw bytes and modes before freezing the tree. Git clean filters can map distinct inputs to one blob.
+    const worktree_entries: Record<string, string> = Object.create(null);
+    if (baseline && !baseline.capture_error) {
+      const names = async (args: string[]) => splitNulList(await git(workspacePath, [
+        ...config, "--no-optional-locks", "diff", "--no-renames", "--name-only", "-z", ...args, "--", ".", ...excluded
+      ], captureOpts.env));
+      const [work, staged] = await Promise.all([names([baseline.tree_sha]), names(["--cached", baseline.index_sha])]);
+      for (const path of new Set([...work, ...staged, ...splitNulList(untracked)])) {
+        if (nestedRun && resolve(workspacePath, path).startsWith(nestedRun + sep)) continue;
+        const entry = await worktreeEntry(workspacePath, path);
+        if (entry !== undefined) worktree_entries[path] = entry;
+      }
+    }
     await execFileAsync("git", [...config, "add", "-A", "--", ".", ...excluded], captureOpts);
     const tree = await execFileAsync("git", ["write-tree"], captureOpts);
-    return { head_sha: head.trim(), tree_sha: tree.stdout.trim(), index_sha: indexTree, untracked_files: splitNulList(untracked), status_text: status };
+    return { head_sha: head.trim(), tree_sha: tree.stdout.trim(), index_sha: indexTree, ...(baseline ? { worktree_entries } : {}), untracked_files: splitNulList(untracked), status_text: status };
   } catch (error) {
     return { head_sha: "", tree_sha: "", index_sha: "", untracked_files: [], status_text: "", capture_error: readErrorMessage(error) };
   } finally {
@@ -154,17 +167,11 @@ export async function diffNodeSnapshots(
     }
     for (const path of splitNulList(indexNames)) if (!changes.has(path)) changes.set(path, "tracked");
     const changed = [...changes].map(([path, change_kind]) => ({ path, change_kind }));
-    const worktree_entries: Record<string, string> = Object.create(null);
-    for (const file of changed) {
-      const identity = await worktreeEntry(workspacePath, file.path);
-      if (identity !== undefined) worktree_entries[file.path] = identity;
-    }
     const deletedUntracked = changed.filter(file => file.change_kind === "untracked_deleted").map(file => file.path);
     return {
       status_text_after: after.status_text,
       diff_patch: diffPatch,
       changed_files: changed,
-      worktree_entries,
       deleted_untracked: deletedUntracked
     };
   } catch (error) {
@@ -226,7 +233,8 @@ export async function persistNodeWorkspaceChanges(
 
   await Promise.all([
     writeFile(paths.baseline_path, `${JSON.stringify(before, null, 2)}\n`, "utf8"),
-    writeFile(paths.after_path, `${JSON.stringify({ ...after, worktree_entries: diff.worktree_entries }, null, 2)}\n`, "utf8"),
+    writeFile(paths.after_path, `${JSON.stringify({ ...after, worktree_entries: Object.fromEntries(diff.changed_files.flatMap(
+      ({ path }) => after.worktree_entries?.[path] !== undefined ? [[path, after.worktree_entries[path]]] : [])) }, null, 2)}\n`, "utf8"),
     writeFile(paths.status_path, diff.status_text_after, "utf8"),
     writeFile(paths.diff_patch_path, diff.diff_patch, "utf8"),
     writeFile(paths.changed_files_path, `${JSON.stringify(diff.changed_files, null, 2)}\n`, "utf8")
@@ -262,28 +270,33 @@ function parseJson<T>(text: string, fallback: T): T {
 
 export async function restoreNodeWorkspaceChangesFromSnapshot(options: {
   workspacePath: string;
+  runRoot?: string;
   attemptDir: string;
   resultPath?: string;
 }): Promise<NodeWorkspaceRestoreResult> {
   const paths = resolveNodeWorkspaceChangePaths(options.attemptDir);
   const before = parseJson<NodeWorkspaceSnapshot | undefined>(await readFile(paths.baseline_path, "utf8").catch(() => ""), undefined);
-  const after = parseJson<(NodeWorkspaceSnapshot & { worktree_entries?: Record<string, string> }) | undefined>(
+  const after = parseJson<NodeWorkspaceSnapshot | undefined>(
     await readFile(paths.after_path, "utf8").catch(() => ""), undefined);
   const changedFiles = parseJson<NodeWorkspaceChangedFile[]>(await readFile(paths.changed_files_path, "utf8").catch(() => ""), []);
   const treeId = (value: unknown): value is string => typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value);
-  const valid = before && after && [before.tree_sha, before.index_sha, after.index_sha].every(treeId);
+  const valid = before && after && [before.tree_sha, before.index_sha, after.tree_sha, after.index_sha].every(treeId);
   const ref = before?.tree_sha;
   const indexChanges = valid ? await git(options.workspacePath, [
     "diff", "--name-only", "--no-renames", "-z", before.index_sha, after.index_sha, "--"
   ]).catch(() => undefined) : undefined;
   const indexChanged = new Set(splitNulList(indexChanges ?? ""));
+  const current = valid ? await snapshotWorkspaceForNode(options.workspacePath, options.runRoot) : undefined;
+  const changedSinceCapture = current && after && !current.capture_error
+    ? await git(options.workspacePath, ["diff", "--name-only", "--no-renames", "-z", after.tree_sha, current.tree_sha, "--"])
+        .then(names => new Set(splitNulList(names)), () => undefined) : undefined;
   const cleanedFiles: string[] = [];
   const skippedFiles: NodeWorkspaceRestoreResult["skipped_files"] = [];
   const errors: string[] = [];
 
   for (const changed of changedFiles) {
     const saved = after?.worktree_entries?.[changed.path];
-    const matchesWorkspace = typeof saved === "string" && await worktreeEntry(options.workspacePath, changed.path) === saved;
+    const matchesWorkspace = changedSinceCapture && !changedSinceCapture.has(changed.path) && typeof saved === "string" && await worktreeEntry(options.workspacePath, changed.path) === saved;
     const currentIndex = matchesWorkspace && valid && indexChanges !== undefined ? await tryGit(options.workspacePath, [
       "--literal-pathspecs", "diff", "--quiet", "--cached", after.index_sha, "--", changed.path
     ]) : undefined;

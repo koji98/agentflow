@@ -23,6 +23,7 @@ export interface NodeWorkspaceSnapshot {
   head_sha: string;
   tree_sha: string;
   index_sha: string;
+  worktree_entries?: Record<string, string>;
   untracked_files: string[];
   status_text: string;
   capture_error?: string;
@@ -36,7 +37,6 @@ export interface NodeWorkspaceChangedFile {
 export interface NodeWorkspaceDiff {
   status_text_after: string;
   diff_patch: string;
-  worktree_entries?: Record<string, string>;
   changed_files: NodeWorkspaceChangedFile[];
   deleted_untracked: string[];
   capture_error?: string;
