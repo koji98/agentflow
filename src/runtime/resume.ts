@@ -130,7 +130,8 @@ async function collectInvalidatedCompiledIds(options: {
   const repeatScopes = options.graph.scopes.filter(
     (scope): scope is CompiledRepeatScope => scope.kind === "repeat"
   );
-  const invalidated_compiled_ids = new Set<string>();
+  const invalidated_compiled_ids = new Set(Object.values(options.prior_state.workspace_change_artifacts)
+    .flatMap(capture => capture.revalidate_nodes ?? []));
   const restarted_repeat_scope_ids = new Set<string>();
   const runContractChanged =
     fingerprintGraphRunContract(options.prior_graph) !== fingerprintGraphRunContract(options.graph);
@@ -168,6 +169,7 @@ async function collectInvalidatedCompiledIds(options: {
       (compiledId) => options.prior_state.node_statuses[compiledId] !== "passed"
     );
     const changed =
+      scope.compiled_node_ids.some(id => invalidated_compiled_ids.has(id)) ||
       !priorScope ||
       fingerprintRepeatScope(priorScope) !== fingerprintRepeatScope(scope);
 
@@ -242,6 +244,7 @@ async function buildResumeAttemptRegistry(options: {
   events: RuntimeEventEnvelope[];
 }): Promise<{
   interrupted_attempts: Map<string, InterruptedAttempt>;
+  verification_candidates: Map<string, RuntimeNodeAttempt>;
   registry: AttemptRegistry;
   compatibleRecoveryTargets: Set<string>;
   preserved_compiled_ids: Set<string>;
@@ -319,6 +322,7 @@ async function buildResumeAttemptRegistry(options: {
   const preserved_compiled_ids = new Set<string>();
 
   const interrupted_attempts = new Map<string, InterruptedAttempt>();
+  const verification_candidates = new Map<string, RuntimeNodeAttempt>();
   for (const node of options.graph.nodes) {
     if (
       node.repeat_scope_id
@@ -328,6 +332,8 @@ async function buildResumeAttemptRegistry(options: {
     }
 
     if (invalidated_compiled_ids.has(node.compiled_id)) continue;
+    const witnesses = options.prior_state.repair_witnesses?.[node.compiled_id];
+    if (witnesses) registry.repair_witnesses.set(node.compiled_id, witnesses);
     const nodeAttempts = attempts_by_compiled_id.get(node.compiled_id) ?? [];
     const latest = options.prior_state.latest_execution_by_compiled_id[node.compiled_id];
     const selected = nodeAttempts.find(attempt => attempt.execution_id === latest?.execution_id);
@@ -352,6 +358,7 @@ async function buildResumeAttemptRegistry(options: {
       continue;
     }
 
+    verification_candidates.set(node.compiled_id, selected);
     const rejected = nodeAttempts.find(attempt =>
       attempt.status === "failed" && attempt.attempt_index === selected.attempt_index - 1 &&
       options.events.some(event =>
@@ -374,6 +381,7 @@ async function buildResumeAttemptRegistry(options: {
 
   return {
     interrupted_attempts,
+    verification_candidates,
     registry,
     compatibleRecoveryTargets,
     preserved_compiled_ids,
@@ -399,6 +407,7 @@ export async function createResumedRuntimeSession(options: {
 }> {
   const {
     interrupted_attempts,
+    verification_candidates,
     registry,
     compatibleRecoveryTargets,
     preserved_compiled_ids,
@@ -415,6 +424,7 @@ export async function createResumedRuntimeSession(options: {
   );
 
   session.interrupted_attempts = interrupted_attempts;
+  session.verification_candidates = verification_candidates;
   session.manifest = options.manifest;
   session.started_at = options.prior_state.started_at;
   session.delivery_status = "pending";

@@ -116,6 +116,30 @@ Minimal `agentflow.plugin.json`:
 }
 ```
 
+## Recovering an external operation
+
+For a tool that submits work to another system, declare a separate, read-only status executable in the plugin manifest. Give the status command the same credential scope and target as the submission. Both executables are pinned by plugin resolution.
+
+```json
+{
+  "executable": "tools/start-export",
+  "operation_status": "tools/read-export-status",
+  "description": "Submit an export or observe its existing job."
+}
+```
+
+The launcher supplies `AGENTFLOW_TOOL_OPERATION_ID` to both executables. Use this UUID as the remote idempotency or correlation key. The status executable takes no arguments and must look up that exact operation even if the submitter died before returning a job ID. For a remote service with its own job IDs, persist the association as part of accepting the work. If an association cannot be recovered, report `unknown`.
+
+Both programs exit zero and emit a JSON object after a valid observation. Include the runtime UUID, a `status` of `running`, `completed`, `failed`, or `unknown`, and optionally a non-secret external `handle` of up to 128 letters, digits, dots, underscores, colons or hyphens. Other result fields may carry the evidence the worker needs. Once the launcher records a handle, it passes `AGENTFLOW_TOOL_OPERATION_HANDLE` to the status executable and requires that handle in subsequent receipts.
+
+```json
+{"operation_id":"d8ea4423-6124-4841-8240-67e683ccd475","handle":"job-42","status":"completed","rows":240}
+```
+
+During recovery, `af orient` shows the observation command, such as `exports-start --agentflow-observe <operation-id>`. The wrapper returns 0 for completion, 1 for confirmed failure, and 75 for running or unknown. Observe running jobs at the service’s normal polling interval. A missing, malformed, or foreign receipt leaves the result uncertain. For an interrupted plugin without a status executable, the worker or operator can check an authorized external record and use it as evidence for the workflow. The original export stays fenced in that scope because the runtime has no way to authenticate a terminal observation for it. Merely resuming the run does not clear this condition.
+
+One unsettled operation owns the granted export within a node and repeat iteration. Even a call with changed arguments reconciles the old operation first and reports that the new request was deferred. For status-enabled tools, identical arguments from the same workspace-relative directory identify one logical request in that scope. A terminal receipt is committed locally before the wrapper returns. The original arguments or observation command replay its exact output and exit code even when the service or status executable is unavailable. A confirmed failure settles that job. Use an explicit business identifier in the tool arguments for intentionally separate jobs. A new graph run, node, or repeat iteration has its own scope. Ordinary synchronous tools keep their usual CLI output and repeat behavior after the launcher records a process exit.
+
 ## Workflow Plugins
 
 Workflow node:

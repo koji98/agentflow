@@ -17,6 +17,7 @@ export const runtimeEventTypes = [
   "supervisor.gate_rerun_scheduled",
   "supervisor.paused",
   "check.evaluated",
+  "worker.submitted",
   "verification.started",
   "verification.retry",
   "verification.completed",

@@ -179,11 +179,11 @@ async function initGitRepo(repoDir: string): Promise<void> {
   await execFileAsync("git", ["commit", "-m", "init"], { cwd: repoDir });
 }
 
-function compileGraph(document: AuthoredGraphDocument) {
+function compileGraph(document: AuthoredGraphDocument, options?: Parameters<typeof compileAuthoredGraph>[3]) {
   const normalized = normalizeAuthoredGraphDocument(withNodeIntentDefaults(document));
   expect(normalized.diagnostics).toEqual([]);
   const launch = resolveLaunchConfig(normalized.document!);
-  const compilation = compileAuthoredGraph(normalized.document!, launch, normalized.lowered_managed_nodes);
+  const compilation = compileAuthoredGraph(normalized.document!, launch, normalized.lowered_managed_nodes, options);
   expect(compilation.diagnostics).toEqual([]);
   return compilation.compiled_graph!;
 }
@@ -966,7 +966,7 @@ function buildTwoItemParentRetryHarness(state: { itemOrder: string[]; w2Attempts
   };
 }
 
-function buildDeepWorkOutcomeRetryHarness(state: { runItemsCalls: number; rejectedRunItems?: boolean }): HarnessAdapter {
+function buildDeepWorkOutcomeRetryHarness(state: { runItemsCalls: number; rejectedRunItems?: boolean; malformedWitness?: boolean }): HarnessAdapter {
   const deliveryHarness = createPassingDeliveryHarness("codex-cli");
   return {
     kind: "codex-cli",
@@ -977,7 +977,7 @@ function buildDeepWorkOutcomeRetryHarness(state: { runItemsCalls: number; reject
       }
 
       if (invocation.promptKind === "outcome_verification") {
-        const shouldRejectRunItems = state.runItemsCalls === 1 && state.rejectedRunItems !== true;
+        const shouldRejectRunItems = state.runItemsCalls === 1 && (state.malformedWitness || state.rejectedRunItems !== true);
         if (shouldRejectRunItems) {
           state.rejectedRunItems = true;
         }
@@ -996,6 +996,7 @@ function buildDeepWorkOutcomeRetryHarness(state: { runItemsCalls: number; reject
                         severity: "blocker",
                         category: "incorrect_output",
                         evidence: "w1 is marked complete but lacks the required evidence.",
+                        witness: { criterion: state.malformedWitness ? "unrelated suggestion" : "The work-list pattern retries semantic item failures before blocking downstream nodes.", input: "item w1 validation", expected: "Recorded result", observed: "Missing result" },
                         recommendation: "Retry the current work-list item and repair only the failed item evidence."
                       }
                     ]
@@ -1003,6 +1004,7 @@ function buildDeepWorkOutcomeRetryHarness(state: { runItemsCalls: number; reject
                 : {
                     passed: true,
                     summary: "Verifier accepted the repaired item evidence.",
+                    ...(invocation.rubric?.includes("## Prior failure witnesses") ? { rechecks: [{ id: "W1", input: "item w1 validation", status: "satisfied", observed: "Result recorded", evidence: "item-result.json, validation.passed" }] } : {}),
                     findings: []
                   }),
               "```"
@@ -1771,7 +1773,7 @@ describe("runtime pattern_work_list", () => {
     await rm(tempRoot, { recursive: true, force: true });
   });
 
-  it("retries the current item when item outcome verification rejects it", async () => {
+  it.each([false, true])("retries the current item only on a valid rejection (malformed witness %s)", async (malformedWitness) => {
     const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-work-list-verifier-retry-"));
     const repoDir = join(tempRoot, "repo");
     const runRoot = join(tempRoot, "run");
@@ -1833,7 +1835,7 @@ describe("runtime pattern_work_list", () => {
       }
     });
 
-    const state = { runItemsCalls: 0 };
+    const state = { runItemsCalls: 0, malformedWitness };
     const run = await runCompiledGraph({
       run_root: runRoot,
       compiled_graph: graph,
@@ -1843,6 +1845,13 @@ describe("runtime pattern_work_list", () => {
       }
     });
 
+    if (malformedWitness) {
+      expect(run.outcome).toBe("failed");
+      expect(state.runItemsCalls).toBe(1);
+      expect(run.attempts.some(attempt => attempt.metadata.failure_code === "verification_substrate_failure")).toBe(true);
+      await rm(tempRoot, { recursive: true, force: true });
+      return;
+    }
     expect(run.outcome).toBe("passed");
     expect(state.runItemsCalls).toBe(2);
     const attempts = await readRunExecutionAttempts(runRoot);
@@ -1859,6 +1868,8 @@ describe("runtime pattern_work_list", () => {
     expect(verifierPrompt).toContain("## Completion Packet");
     expect(verifierPrompt).toContain("- Ready for verification: true");
     expect(verifierPrompt).not.toContain("(no completion packet was provided)");
+    const repairVerdict = JSON.parse(await readFile(join(managedItemAttempts[1]!.execution_dir, "runtime", "verifier.json"), "utf8"));
+    expect(repairVerdict.rechecks).toMatchObject([{ id: "W1", input: "item w1 validation", status: "satisfied" }]);
     const runItemAttempts = attempts.filter((attempt) => attempt.authored_id === "deliver__managed__pattern_work_list__run_items");
     expect(runItemAttempts.map((attempt) => attempt.outcome)).toEqual(["passed"]);
 
@@ -2266,9 +2277,14 @@ describe("runtime pattern_work_list", () => {
     await mkdir(repoDir, { recursive: true });
     await initGitRepo(repoDir);
 
+    const jobScript = `#!${process.execPath}
+console.log(JSON.stringify({operation_id: process.env.AGENTFLOW_TOOL_OPERATION_ID, status: "running"}));`;
+    await writeFile(join(tempRoot, "submit.mjs"), jobScript, { mode: 0o755 });
+    await writeFile(join(tempRoot, "observe.mjs"), jobScript, { mode: 0o755 });
     const graph = compileGraph({
       version: "1",
       graph_id: "runtime-work-list-phased-deep",
+      tools: { submit: { ref: "jobs/submit" } },
       intent: {
         goal: "Exercise work-list item deep-work phase behavior.",
         acceptance_criteria: ["The work-list pattern runs item plan and execute phases, verifies criteria, and finalizes deterministically."]
@@ -2284,8 +2300,9 @@ describe("runtime pattern_work_list", () => {
       graph: {
         type: "sequence",
         id: "root",
-        steps: [
-          {
+        steps: [{
+          type: "repeat", id: "iteration", max_attempts: 1, until: { node: "done" },
+          body: { type: "sequence", id: "iteration-body", steps: [{
             type: "pattern_work_list",
             id: "deliver",
             runtime: { repo: "main", profile: "default" },
@@ -2312,6 +2329,7 @@ describe("runtime pattern_work_list", () => {
                   execute: {
                     reasoning_effort: "high",
                     support: {
+                      tools: [{ ref: "submit" }],
                       context: [
                         {
                           name: "execute_phase_context",
@@ -2355,10 +2373,14 @@ describe("runtime pattern_work_list", () => {
                 }
               }
             }
-          }
-        ]
+          }, { type: "check", id: "done", check_kind: "deterministic", command: "node", args: ["--version"] }] }
+        }]
       }
-    });
+    }, { resolved_plugins: [{
+      alias: "jobs", kind: "local", source: tempRoot, ref: "local", commit: "local", manifest_digest: "fixture", root: tempRoot,
+      manifest: { schema: "agentflow.plugin/1", id: "jobs", version: "1", credentials: {}, workflows: {},
+        tools: { submit: { description: "Start a job.", executable: "submit.mjs", operation_status: "observe.mjs" } } }
+    }] });
 
     const state = {
       agentPhases: [] as string[],
@@ -2367,16 +2389,35 @@ describe("runtime pattern_work_list", () => {
       executeReasoning: undefined as string | undefined,
       publishSandbox: undefined as string | undefined
     };
+    const harness = buildPhasedDeepWorkHarness(state);
+    let jobId = "";
+    let verifierPrompt = "";
     const run = await runCompiledGraph({
       run_root: runRoot,
       compiled_graph: graph,
       repo_sources: { main: repoDir },
       harnesses: {
-        "codex-cli": buildPhasedDeepWorkHarness(state)
+        "codex-cli": { ...harness, async run(invocation) {
+          if (isWorkListItemExecuteInvocation(invocation)) {
+            const tool = invocation.tools![0]!;
+            const command = join(invocation.toolBinDir!, tool.callable_name);
+            await expect(execFileAsync(command, [], { cwd: invocation.repoPath })).rejects.toMatchObject({ code: 75 });
+            const receipt = JSON.parse((await readFile(invocation.toolEnv!.AGENTFLOW_TOOL_INVOCATIONS!, "utf8")).trim());
+            jobId = receipt.operation_id;
+          }
+          if (jobId && invocation.promptKind === "outcome_verification" && invocation.executionId.includes("item_w1")) {
+            verifierPrompt = invocation.rubric ?? "";
+          }
+          return harness.run(invocation);
+        } }
       }
     });
 
     expect(run.outcome).toBe("passed");
+    expect(jobId).toBeTruthy();
+    expect(verifierPrompt).toContain('"unsettled_node_operations"');
+    expect(verifierPrompt).toContain(jobId);
+    expect(verifierPrompt).toContain('"source":"plugin_cli","tool":"jobs-submit","status":"running"');
     expect(state.agentPhases).toEqual(["plan", "execute"]);
     expect(state.planModel).toBe("planner-profile-model");
     expect(state.executeReasoning).toBe("high");
@@ -2398,7 +2439,7 @@ describe("runtime pattern_work_list", () => {
     const planAttempt = attempts.find((attempt) =>
       attempt.authored_id === "deliver__managed__pattern_work_list__run_items__item_w1__plan"
     );
-    expect(executeAttempt).toBeDefined();
+    expect(executeAttempt?.iteration_index).toBe(1);
     expect(planAttempt).toBeDefined();
     const planPrompt = await readFile(join(planAttempt!.execution_dir, "agent", "prompt.md"), "utf8");
     expect(planPrompt).toContain("Preserve exact task-specific names, labels, commands, and required phrases from the parent work-list and current item contract in the plan.");

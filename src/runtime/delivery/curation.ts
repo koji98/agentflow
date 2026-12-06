@@ -75,6 +75,7 @@ export interface DeliverySourcePacket {
     repo: string;
     workspace_path: string;
     files: string[];
+    patch_sha256?: string;
   }>;
   node_changed_files: Array<{
     node: string;
@@ -85,7 +86,7 @@ export interface DeliverySourcePacket {
     changed_files_path: string;
     files: Array<{
       path: string;
-      change_kind: "tracked" | "untracked_added" | "untracked_deleted";
+      change_kind: "tracked" | "untracked_added" | "untracked_modified" | "untracked_deleted";
     }>;
   }>;
   validation: {

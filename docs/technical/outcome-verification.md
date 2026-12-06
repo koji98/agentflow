@@ -24,6 +24,7 @@ The verifier receives:
 
 - Graph intent: goal, acceptance criteria, constraints.
 - Node intent: authored id, compiled id, attempt and iteration indices, goal, acceptance criteria, constraints. Runtime ledgers retain execution ids for joins, but prompt-facing verifier guidance relies on paths and attempt ordinals.
+- On a repair, the worker gets a read-first context file with the original failing cases. The fresh verifier receives these cases directly in its prompt. Each identifies the exact authored requirement, input or source location, expected result, original observation, and any references.
 - If the node has authored context, the prompt points to its context manifest. This lets the verifier open task-defining files or upstream artifacts using the same references as the worker. Recovery notes explain the prior attempt. The authored criteria define what is due.
 - Workspace path and a per-node workspace-change summary with paths to full audit artifacts (see `node-workspace-snapshots.md`).
 - Completion packet facts: status, blocking reasons, missing artifacts, and packet path.
@@ -69,25 +70,35 @@ The verifier must respond with a single fenced JSON block:
 
 ```json
 {
-  "passed": true,
-  "summary": "Short rationale.",
+  "passed": false,
+  "summary": "East includes a credit that the published total omits.",
   "findings": [
     {
-      "severity": "blocker" | "high" | "medium" | "low",
-      "category": "stable_short_label",
-      "evidence": "What was observed in the captured artifacts or diff.",
-      "recommendation": "What to change next attempt.",
-      "references": ["optional/path:lines"]
+      "severity": "blocker",
+      "category": "incorrect_output",
+      "evidence": "East rows sum to 23. The published total is 28.",
+      "recommendation": "Include credits when aggregating regional totals.",
+      "witness": {
+        "criterion": "Every regional total equals the sum of its ledger rows.",
+        "input": "ledger.json, East rows 1–3 including the -5 credit",
+        "expected": "East total 23",
+        "observed": "East total 28"
+      },
+      "references": ["ledger.json", "totals.json"]
     }
   ]
 }
 ```
 
+Every model-reported blocker needs a witness. The criterion quotes an authored acceptance criterion, constraint, or goal exactly. Non-blocking findings carry evidence and a recommendation. On rejection, the runtime adds each distinct blocker witness to the prior cases and retains the original input, expectation and first observation of each case. IDs are scoped to the node and repeat iteration or managed item. Compatible resumes retain prior cases.
+
+Only a passing verdict with outstanding cases needs a `rechecks` array. Each record gives the original `id`, the exact `input` inspected, the current `observed` result, supporting `evidence`, and a `status` of `satisfied` or `out_of_scope`. The latter requires evidence that the authored contract excludes the original expectation. The verifier can repeat a safe, read-only probe or cite an independent artifact or receipt for the same input. Witness text never launches a command. The parser checks each ID, exact input, status and evidence presence. The fresh verifier judges the substance of the cited evidence. A rejected verdict carries its findings forward and leaves every prior case open.
+
 The parser tolerates the JSON block being surrounded by an opening or closing fence and recovers from missing fences. It rejects:
 
 - Prose-only responses with no JSON.
-- JSON that does not validate against the schema (wrong types, missing required fields, invalid `severity` values).
-- Semantically inconsistent verdicts (e.g. `passed: true` while `findings` contain a `blocker`).
+- Invalid core fields, such as a non-boolean `passed`, an empty `summary` or a finding with an invalid `severity`.
+- A failed verdict without blockers, a pass with blockers, or a pass without a distinct, evidenced recheck resolving each original input. A missing, substituted or still-failing case on a pass triggers a verifier retry.
 
 After a launch failure, an unsuccessful exit, or an unreadable verdict, the runtime can call the verifier again with the same prompt. Each call has its own output directory. The runtime allows up to three calls, waiting 250 ms before the second and 1 s before the third. Each call gets the smaller of its configured timeout (capped at 600 s) and the remaining allowance. The allowance for all calls and waits is twice that capped timeout plus 250 ms. Process shutdown and file writes can take additional time. Cancellation, a typed authority request, or a harness reporting an unavailable or unsupported configuration ends local retries immediately.
 
@@ -108,7 +119,7 @@ The attempt's metadata records the verifier result as `outcome_verification` so 
 
 ## Engine Wiring
 
-After an `agent` attempt's harness exits clean, the engine builds and persists `runtime/completion-packet.json`. If the packet is `incomplete` or `blocked`, the engine records the packet on attempt metadata and routes the attempt through supervisor recovery without invoking the semantic verifier. If the packet is `ready_for_verification`, the engine emits `verification.started`, calls `runOutcomeVerification`, emits `verification.completed`, and also emits `outcome.verified` with `passed`, `findings_count`, `blockers_count`, `verifier_harness`, `parse_status`, `duration_ms`, and the on-disk `verify_outcome_path`.
+After an `agent` attempt's harness exits clean, the engine builds and persists `runtime/completion-packet.json`. If the packet is `incomplete` or `blocked`, the engine records the packet on attempt metadata and routes the attempt through supervisor recovery without invoking the semantic verifier. When the packet is `ready_for_verification`, a bindable submission is written to `runtime/submission.json` and committed in the run journal with `worker.submitted`. It records the submitted worker, prepared verifier prompt and evidence fingerprint before independent review. The engine emits `verification.started`, calls `runOutcomeVerification`, emits `verification.completed`, and also emits `outcome.verified` with `passed`, `findings_count`, `blockers_count`, `verifier_harness`, `parse_status`, `duration_ms`, and the on-disk `verify_outcome_path`.
 
 If completion is incomplete, the classifier treats it as `completion_contract_failure` and retries the responsible node with concrete missing evidence. A `blocked` completion packet is valid only when it carries trusted typed `AuthorityRequest` entries; otherwise blockers remain `incomplete` and recover or fail contractually. If the verifier rejects a mechanically ready packet, the engine sets `result.outcome = "failed"`, attaches the verifier payload to `result.result.outcome_verification`, and falls through to the supervisor recovery path. The classifier treats ordinary verifier rejections as `semantic_misalignment`; structured verifier categories can route specific cases such as `missing_dependency_docs`, `unprovable_requirement`, `graph_contract_gap`, `workspace_pollution`, `policy_or_scope_risk`, and `non_recoverable_contract`. Verifier summaries and prose remain evidence only. The recovery loop writes a case file, gathers semantic/local/external evidence as needed, merges a recovery plan, writes attempt memory, and injects a `SupervisorRecoveryEnvelope` into the next attempt while preserving the original node contract.
 
@@ -122,7 +133,7 @@ If the relevant supervisor action budget is exhausted, the run fails with the re
 
 ## Resume Safety
 
-Resume uses persisted node state to preserve completed work. The verdict under the attempt directory records what the verifier observed. An attempt interrupted before completion or selected for a manual retry can run its worker again. Inspect its output and any external effects before resuming.
+On a compatible canceled primitive agent, resume checks the runtime-authored submission against its journal commit and recomputes the current graph, input, workspace, and artifact fingerprints. It can verify the original worker's submission in a distinct execution. A completed semantic verdict can be adopted only when its digest matches the submission-bound `verification.completed` journal entry. A missing or edited verdict requires fresh verification. Changed work, missing evidence, operator guidance, managed execution, and a restarting repeat scope use the worker restart path. An unavailable workspace fingerprint permits ordinary fresh verification. Each verifier-only execution records its own admission. An interruption before that admission commits leaves the next resume on the worker path.
 
 ## What This Replaces
 

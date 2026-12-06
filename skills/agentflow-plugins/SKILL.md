@@ -12,6 +12,7 @@ Plugins package reusable team workflows and CLI tools for supervised Agentflow r
 - Prefer native repo/device CLIs for simple one-tool work that agents can discover with `--help`.
 - Prefer a plugin when the capability composes multiple CLIs, normalizes fragile sequences, needs credential isolation, needs stable JSON I/O, or should be reused across graphs.
 - Tool `--help` is the agent-facing API contract.
+- For tools that submit external jobs, declare a read-only `operation_status` executable and correlate the job with `AGENTFLOW_TOOL_OPERATION_ID` before acknowledging it. Both executables return matching status receipts. See [recovering an external job](references/plugin-workflows.md#recovering-an-external-job).
 - Tool implementation can be shell-native or language-backed; choose based on complexity, parsing needs, tests, dependencies, and portability.
 - Name plugins by domain/capability, and name exports narrowly enough to avoid collisions with native CLIs, reserved runtime commands, and other plugin tools.
 - Secrets belong in plugin credential scopes and `agentflow auth`, never inline graph config.

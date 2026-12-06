@@ -21,7 +21,9 @@ export interface WorkspaceBackendOptions {
 
 export interface NodeWorkspaceSnapshot {
   head_sha: string;
-  stash_sha: string;
+  tree_sha: string;
+  index_sha: string;
+  worktree_entries?: Record<string, string>;
   untracked_files: string[];
   status_text: string;
   capture_error?: string;
@@ -29,7 +31,7 @@ export interface NodeWorkspaceSnapshot {
 
 export interface NodeWorkspaceChangedFile {
   path: string;
-  change_kind: "tracked" | "untracked_added" | "untracked_deleted";
+  change_kind: "tracked" | "untracked_added" | "untracked_modified" | "untracked_deleted";
 }
 
 export interface NodeWorkspaceDiff {
@@ -41,6 +43,8 @@ export interface NodeWorkspaceDiff {
 }
 
 export interface NodeWorkspaceChangeArtifacts {
+  baseline_tree?: string;
+  after_tree?: string;
   baseline_path: string;
   after_path: string;
   status_path: string;

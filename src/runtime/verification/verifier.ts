@@ -18,6 +18,7 @@ import type { AgentInvocation, HarnessAdapter } from "../harness/types.js";
 import { writePromptDiagnostics } from "../harness/prompt_diagnostics.js";
 import type { CompletionPacket } from "../completion/index.js";
 import type { NodeWorkspaceChangeArtifacts } from "../workspace/types.js";
+import { operationScope, pendingOperations } from "../tools/operations.js";
 import { buildToolReceiptEvidence, type NativeToolReceipts } from "./tool_receipts.js";
 import {
   parseOutcomeVerificationResponse,
@@ -33,7 +34,8 @@ import {
 } from "./prompt.js";
 import type {
   OutcomeVerificationFinding,
-  OutcomeVerificationResult
+  OutcomeVerificationResult,
+  RepairWitness
 } from "./types.js";
 
 const verifierExecutionIdSuffix = "__verifier";
@@ -43,7 +45,25 @@ const verifierTimeoutSec = 600;
 const retryDelaysMs = [250, 1000] as const;
 const maxDecisionLogEntries = 40;
 
+export interface PreparedVerification {
+  prompt: string;
+  priorWitnesses: RepairWitness[];
+  truncatedArtifacts: string[];
+  workspaceDiffStatus: OutcomeVerificationResult["verifier_metadata"]["workspace_diff_status"];
+  decisionLogCount: number;
+}
+
+export interface VerificationToolAttempt {
+  node: CompiledAgentNode;
+  attempt: RuntimeNodeAttempt;
+  native?: NativeToolReceipts | undefined;
+}
+
 export interface RunOutcomeVerificationOptions {
+  toolAttempts?: VerificationToolAttempt[];
+  priorWitnesses?: RepairWitness[];
+  prepared?: PreparedVerification;
+  onPrepared?: (prepared: PreparedVerification) => Promise<void>;
   toolReceipts?: NativeToolReceipts | undefined;
   graph: CompiledGraph;
   node: CompiledAgentNode;
@@ -249,7 +269,7 @@ function readEvidenceSummaries(value: unknown): string[] {
   });
 }
 
-async function readDecisionLogEntries(options: {
+export async function readDecisionLogEntries(options: {
   runtimeDir?: string;
   executionId: string;
 }): Promise<OutcomeVerificationPromptDecisionLogEntry[]> {
@@ -324,6 +344,10 @@ function renderResultMarkdown(result: OutcomeVerificationResult, node: CompiledA
     result.summary
   ];
 
+  if (result.rechecks?.length) {
+    lines.push("", "## Prior witness checks", "");
+    for (const check of result.rechecks) lines.push(`- ${check.id} (${check.status}) — ${check.observed}. ${check.evidence}`);
+  }
   if (result.findings.length === 0) {
     lines.push("", "## Findings", "", "No findings reported.");
     return lines.join("\n");
@@ -333,6 +357,7 @@ function renderResultMarkdown(result: OutcomeVerificationResult, node: CompiledA
   for (const finding of result.findings) {
     lines.push(`- **${finding.severity}** [${finding.category}]: ${finding.evidence}`);
     lines.push(`  - Recommendation: ${finding.recommendation}`);
+    if (finding.witness) lines.push(`  - Witness: ${JSON.stringify(finding.witness)}`);
     if (finding.references && finding.references.length > 0) {
       lines.push(`  - References: ${finding.references.join(", ")}`);
     }
@@ -341,14 +366,14 @@ function renderResultMarkdown(result: OutcomeVerificationResult, node: CompiledA
   return lines.join("\n");
 }
 
-async function persistResult(options: {
+export async function persistVerificationResult(options: {
   attempt: RuntimeNodeAttempt;
   result: OutcomeVerificationResult;
   node: CompiledAgentNode;
 }): Promise<{ jsonPath: string; markdownPath: string }> {
   const jsonPath = resolveExecutionRuntimeVerifierPath(options.attempt.execution_dir);
   const markdownPath = join(resolveExecutionHumanDebugVerifierDirectory(options.attempt.execution_dir), "verdict.md");
-  await mkdir(dirname(jsonPath), { recursive: true });
+  await Promise.all([mkdir(dirname(jsonPath), { recursive: true }), mkdir(dirname(markdownPath), { recursive: true })]);
   await writeFile(jsonPath, `${JSON.stringify(options.result, null, 2)}\n`, "utf8");
   await writeFile(markdownPath, `${renderResultMarkdown(options.result, options.node)}\n`, "utf8");
   return { jsonPath, markdownPath };
@@ -544,11 +569,7 @@ function buildPromptCompletionPacket(packet: CompletionPacket): OutcomeVerificat
   };
 }
 
-export async function runOutcomeVerification(
-  options: RunOutcomeVerificationOptions
-): Promise<OutcomeVerificationResult> {
-  await mkdir(buildVerifierOutputDir(options.attempt), { recursive: true });
-
+async function prepareVerification(options: RunOutcomeVerificationOptions): Promise<PreparedVerification> {
   const agentResponseSnippet = await buildArtifactSnippet(
     "agent_response",
     options.agentResponseArtifactPath,
@@ -569,23 +590,29 @@ export async function runOutcomeVerification(
 
   const workspaceDiffSnippet = await buildWorkspaceDiffSnippet(options.workspaceChangeArtifacts);
   const executionEvidence = await buildExecutionEvidenceSnippet(options.attempt);
-  const toolEvidence = await buildToolReceiptEvidence({
-    runId: options.runId,
-    executionId: options.attempt.execution_id,
-    executionDir: options.attempt.execution_dir,
-    pluginTools: options.node.tools.map(tool => tool.callable_name),
-    claims: [agentResponseSnippet, ...declaredArtifactSnippets].map(snippet => snippet.content).join("\n"),
-    native: options.toolReceipts
-  });
+  const toolAttempts = options.toolAttempts ?? [{ node: options.node, attempt: options.attempt, native: options.toolReceipts }];
+  const claims = [agentResponseSnippet, ...declaredArtifactSnippets].map(snippet => snippet.content).join("\n");
+  const toolEvidence = (await Promise.all(toolAttempts.map(async ({ node, attempt, native }) => {
+    const evidence = await buildToolReceiptEvidence({
+      runId: options.runId,
+      executionId: attempt.execution_id,
+      executionDir: attempt.execution_dir,
+      pluginTools: node.tools.map(tool => tool.callable_name),
+      ...(options.runtimeDir ? { pending: await pendingOperations(options.runtimeDir,
+        operationScope(options.runId, node.compiled_id, attempt.iteration_index), node.tools) } : {}),
+      claims, native
+    });
+    if (!evidence) return "";
+    return toolAttempts.length === 1 ? evidence : `Execution ${attempt.execution_id}\n${evidence}`;
+  }))).filter(Boolean).join("\n");
   const decisionLogEntries = await readDecisionLogEntries({
     executionId: options.attempt.execution_id,
     ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {})
   });
   const truncatedArtifacts = collectTruncatedArtifactNames([agentResponseSnippet, ...declaredArtifactSnippets]);
-  const promptPath = buildPromptPath(options.attempt);
-  const responsePath = buildResponsePath(options.attempt);
 
   const prompt = renderOutcomeVerificationPrompt({
+    ...(options.priorWitnesses?.length ? { prior_witnesses: options.priorWitnesses } : {}),
     graph_goal: options.graph.intent.goal ?? "",
     graph_acceptance_criteria: options.graph.intent.acceptance_criteria ?? [],
     graph_constraints: options.graph.intent.constraints ?? [],
@@ -612,6 +639,17 @@ export async function runOutcomeVerification(
     }
   });
 
+  return { prompt, priorWitnesses: options.priorWitnesses ?? [], truncatedArtifacts,
+    workspaceDiffStatus: workspaceDiffSnippet.status, decisionLogCount: decisionLogEntries.length };
+}
+
+export async function runOutcomeVerification(options: RunOutcomeVerificationOptions): Promise<OutcomeVerificationResult> {
+  const prepared = options.prepared ?? await prepareVerification(options);
+  await options.onPrepared?.(prepared);
+  const { prompt, truncatedArtifacts } = prepared;
+  const promptPath = buildPromptPath(options.attempt);
+  const responsePath = buildResponsePath(options.attempt);
+  await mkdir(buildVerifierOutputDir(options.attempt), { recursive: true });
   await mkdir(dirname(promptPath), { recursive: true });
   await writeFile(promptPath, prompt, "utf8");
   const invocation = buildVerifierInvocation({
@@ -652,8 +690,8 @@ export async function runOutcomeVerification(
     prompt_path: promptPath,
     response_path: responsePath,
     truncated_artifacts: truncatedArtifacts,
-    workspace_diff_status: workspaceDiffSnippet.status,
-    decision_log_count: decisionLogEntries.length
+    workspace_diff_status: prepared.workspaceDiffStatus,
+    decision_log_count: prepared.decisionLogCount
   };
 
   let attemptCount = 0;
@@ -707,7 +745,10 @@ export async function runOutcomeVerification(
       return result;
     }
 
-    const parsed: OutcomeVerificationParseResult = parseOutcomeVerificationResponse(raw);
+    const requirements = new Set([options.node.intent, options.graph.intent].flatMap(intent => [
+      intent.goal, ...(intent.acceptance_criteria ?? []), ...(intent.constraints ?? [])
+    ]).filter((text): text is string => !!text));
+    const parsed: OutcomeVerificationParseResult = parseOutcomeVerificationResponse(raw, requirements, prepared.priorWitnesses);
     if (!parsed.ok) return failure(parsed.error, raw);
 
     return {
@@ -716,7 +757,7 @@ export async function runOutcomeVerification(
         ...metadataBase,
         duration_ms: elapsed(),
         attempt_count: attemptCount,
-        parse_status: parsed.mode === "ok" ? "ok" : "recovered"
+        parse_status: parsed.mode
       }
     };
   };
@@ -735,7 +776,7 @@ export async function runOutcomeVerification(
     if (remainingMs() <= 0) break;
     result = await verify();
   }
-  await persistResult({ attempt: options.attempt, result, node: options.node });
+  await persistVerificationResult({ attempt: options.attempt, result, node: options.node });
   return result;
 }
 

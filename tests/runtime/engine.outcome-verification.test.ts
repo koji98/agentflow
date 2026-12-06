@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import type { AuthoredGraphDocument } from "../../src/graph/authored.js";
@@ -51,12 +51,19 @@ function compileGraph(document: AuthoredGraphDocument) {
 function fencedJson(payload: Record<string, unknown>): string {
     return ["```json", JSON.stringify(payload, null, 2), "```"].join("\n");
 }
-function passingVerification(summary = "Verifier accepts."): string {
+const workerCriterion = "The implementation actually does the work.";
+function witness(input: string, expected: string, observed: string) {
+    return { criterion: workerCriterion, input, expected, observed };
+}
+function recheck(id: string, input: string) {
+    return { id, input, status: "satisfied", observed: "Expected result reproduced", evidence: "Focused fixture assertion passed." };
+}
+function passingVerification(summary = "Verifier accepts.", rechecks?: ReturnType<typeof recheck>[]): string {
     return fencedJson({
         passed: true,
         summary,
         findings: [],
-        blockers: []
+        ...(rechecks ? { rechecks } : {})
     });
 }
 function failingVerification(category: string, summary: string): string {
@@ -67,6 +74,7 @@ function failingVerification(category: string, summary: string): string {
             {
                 severity: "blocker",
                 category,
+                witness: witness("task output", "requested result", "incomplete result"),
                 evidence: "Captured agent response does not satisfy the acceptance criteria.",
                 recommendation: "Address the blocker and re-run the node."
             }
@@ -461,7 +469,7 @@ describe("runtime engine outcome verification", () => {
             const graph = makeAgentGraph("successive-repairs");
             graph.supervision.max_total_interventions = 2;
             const blocker = (evidence: string, recommendation: string) => ({
-                severity: "blocker", category: "incorrect_output", evidence, recommendation
+                severity: "blocker", category: "incorrect_output", evidence, recommendation, witness: witness(evidence, "distinct rendering", "colliding rendering")
             });
             const earlier = "Failure details lose repeated spaces.";
             const latest = [
@@ -471,7 +479,7 @@ describe("runtime engine outcome verification", () => {
             const verdicts = [
                 fencedJson({ passed: false, summary: earlier, findings: [blocker(earlier, "Check whitespace rendering.")] }),
                 fencedJson({ passed: false, summary: "Labels and details lose information.", findings: latest }),
-                passingVerification()
+                passingVerification("All three examples pass.", [recheck("W1", earlier), ...latest.map((b, i) => recheck(`W${i + 2}`, b.witness.input))])
             ];
             const helperRounds: number[] = [];
             const advice = {
@@ -564,7 +572,7 @@ describe("runtime engine outcome verification", () => {
         const blockers = [
             { severity: "blocker", category: "incorrect_output", evidence: "A failed task persisted a partial result.", recommendation: "Isolate runner results and repeat the failed task." },
             { severity: "blocker", category: mixed ? "ambiguous_configuration_mismatch" : "incorrect_output", evidence: "The report hides task identifiers.", recommendation: "Escape identifiers and check the rendered report." }
-        ].slice(0, count);
+        ].slice(0, count).map(b => ({ ...b, witness: witness(b.evidence, "correct output", "incorrect output") }));
         let verifierCalls = 0;
         const harness = buildHarness(async (invocation) => {
             if (invocation.promptKind === "delivery_curator") {
@@ -574,7 +582,7 @@ describe("runtime engine outcome verification", () => {
                 verifierCalls += 1;
                 return harnessOk(invocation, verifierCalls === 1
                     ? fencedJson({ passed: false, summary: "Agent claimed success but the work is wrong.", findings: blockers })
-                    : passingVerification("Verifier accepts the corrected attempt."));
+                    : passingVerification("Verifier accepts the corrected attempt.", blockers.map((b, i) => recheck(`W${i + 1}`, b.witness.input))));
             }
             if (invocation.promptKind === "supervisor_evidence") {
                 helperCalls++;
@@ -749,6 +757,105 @@ describe("runtime engine outcome verification", () => {
             });
             expect(timeouts).toEqual([4, 3]);
             expect(result.verifier_metadata.attempt_count).toBe(2);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+    it("keeps old and new witnesses for the next repair when a rejection misquotes a prior input", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-rejected-repair-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = makeAgentGraph("rejected-repair");
+            graph.supervision.max_total_interventions = 2;
+            const inputs = ["plain label", String.raw`a\b`, "repeated  spaces"];
+            const blockers = inputs.map(input => ({
+                severity: "blocker", category: "incorrect_output", evidence: `Label ${input} changed in the output.`,
+                recommendation: "Preserve the original label.", witness: witness(input, input, "changed label")
+            }));
+            const checks = inputs.map((input, i) => recheck(`W${i + 1}`, input));
+            let workers = 0;
+            let verifiers = 0;
+            let handoff: unknown;
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "supervisor_evidence") {
+                    return { status: "passed", exitCode: 0, outputJson: { confidence: "high", authority_findings: [] } };
+                }
+                if (invocation.promptKind === "outcome_verification") {
+                    verifiers++;
+                    if (workers === 1) return harnessOk(invocation, fencedJson({
+                        passed: false, summary: "Two labels changed.", findings: blockers.slice(0, 2)
+                    }));
+                    if (workers === 2) return harnessOk(invocation, fencedJson({
+                        passed: false, summary: "Repeated spaces collapse.", findings: [blockers[2]],
+                        rechecks: [checks[0], recheck("W2", String.raw`a\\b`)]
+                    }));
+                    return harnessOk(invocation, passingVerification("All three labels are preserved.", checks));
+                }
+                workers++;
+                if (workers === 3) {
+                    handoff = JSON.parse(await readFile(join(dirname(invocation.contextManifestPath!), "repair-witnesses.json"), "utf8"));
+                }
+                return harnessOk(invocation);
+            });
+            const run = await runCompiledGraph({ run_root: join(root, "run"), compiled_graph: graph,
+                repo_sources: { main: repo }, harnesses: { "codex-cli": harness } });
+            expect(run.outcome).toBe("passed");
+            expect([workers, verifiers]).toEqual([3, 3]);
+            expect(handoff).toEqual({ current_node: blockers.map((b, i) => ({ ...b.witness, id: `W${i + 1}` })) });
+            const rejection = run.attempts[1]!.metadata.outcome_verification;
+            expect(rejection).toMatchObject({ passed: false, blockers: [blockers[2]],
+                verifier_metadata: { parse_status: "ok", attempt_count: 1 } });
+            expect(rejection).not.toHaveProperty("rechecks");
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+    it("fails closed when a repair verifier tests only a neighboring input, and preserves the original across resume", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-witness-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = makeAgentGraph("original-witness");
+            graph.supervision.max_total_interventions = 1;
+            const original = witness("--from --help", "select literal label", "usage error");
+            const blocker = { severity: "blocker", category: "incorrect_output", evidence: "Literal label fails.",
+                recommendation: "Support unambiguous label selection.", witness: original };
+            let workers = 0;
+            let verifiers = 0;
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "outcome_verification") {
+                    verifiers++;
+                    if (verifiers === 1) return harnessOk(invocation, fencedJson({ passed: false, summary: "Literal fails.", findings: [blocker] }));
+                    expect(invocation.rubric).toContain(JSON.stringify(original.input));
+                    return harnessOk(invocation, passingVerification("Equals spelling works.", [recheck("W1", "--from=--help")]));
+                }
+                workers++;
+                if (workers === 2) {
+                    const handoff = JSON.parse(await readFile(join(dirname(invocation.contextManifestPath!), "repair-witnesses.json"), "utf8"));
+                    expect(handoff).toEqual({ current_node: [{ ...original, id: "W1" }] });
+                }
+                return harnessOk(invocation);
+            });
+            const runRoot = join(root, "run");
+            const run = await runCompiledGraph({ run_root: runRoot, compiled_graph: graph,
+                repo_sources: { main: repo }, harnesses: { "codex-cli": harness } });
+            expect(run.outcome).toBe("failed");
+            expect(workers).toBe(2);
+            expect(verifiers).toBe(4);
+            const attempt = run.attempts.at(-1)!;
+            expect(attempt.metadata.outcome_verification).toMatchObject({ passed: false, verifier_metadata: {
+                failure_code: "verification_substrate_failure", parse_error: expect.stringContaining("exact input") } });
+            const resume = { run_root: runRoot, prior_graph: graph, graph, manifest: await readExecutionManifest(runRoot),
+                prior_state: run.state, attempts: run.attempts, events: run.events };
+            const restored = await createResumedRuntimeSession(resume);
+            expect(restored.session.attempts.repair_witnesses.get(attempt.compiled_id)?.witnesses).toEqual([{ ...original, id: "W1" }]);
+            const changed = structuredClone(graph);
+            changed.nodes[0]!.intent.acceptance_criteria = ["Use the new filter syntax."];
+            const replaced = await createResumedRuntimeSession({ ...resume, graph: changed });
+            expect(replaced.session.attempts.repair_witnesses.has(attempt.compiled_id)).toBe(false);
         } finally {
             await rm(root, { recursive: true, force: true });
         }

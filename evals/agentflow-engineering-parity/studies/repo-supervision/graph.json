@@ -1,0 +1,113 @@
+{
+  "version": "1",
+  "graph_id": "repo-study-coverage",
+  "intent": {
+    "goal": "Implement the work in WORK_ORDER.md, including the requested regression tests and documentation. Run bash .bench-public.sh and report the validation result and any remaining limitations. Use the supplied checkout and its local dependencies. Keep WORK_ORDER.md and .bench-public.sh intact.",
+    "acceptance_criteria": [
+      "The implementation satisfies the public behavior, integration, tests and documentation requested in WORK_ORDER.md.",
+      "The supplied public validation command passes."
+    ]
+  },
+  "repos": {
+    "main": {
+      "path": "./repo"
+    }
+  },
+  "defaults": {
+    "launch_profile": "worker",
+    "workspace_backend": "inplace"
+  },
+  "profiles": {
+    "worker": {
+      "harness": "codex-cli",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "harness_config": {
+        "isolation": "isolated",
+        "codex": {
+          "config": {
+            "permissions.agentflow_judge_permissions.network.enabled": false
+          }
+        }
+      },
+      "sandbox": "workspace-write"
+    },
+    "judge": {
+      "harness": "codex-cli",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "harness_config": {
+        "isolation": "isolated",
+        "codex": {
+          "config": {
+            "permissions.agentflow_judge_permissions.network.enabled": false
+          }
+        }
+      },
+      "sandbox": "read-only"
+    }
+  },
+  "supervision": {
+    "profile": "judge",
+    "max_total_interventions": 4
+  },
+  "graph": {
+    "type": "sequence",
+    "id": "root",
+    "steps": [
+      {
+        "type": "agent",
+        "id": "implement",
+        "runtime": {
+          "repo": "main"
+        },
+        "intent": {
+          "goal": "Implement the work in WORK_ORDER.md, including the requested regression tests and documentation. Run bash .bench-public.sh and report the validation result and any remaining limitations. Use the supplied checkout and its local dependencies. Keep WORK_ORDER.md and .bench-public.sh intact.",
+          "acceptance_criteria": [
+            "The implementation satisfies the public behavior, integration, tests and documentation requested in WORK_ORDER.md.",
+            "The supplied public validation command passes."
+          ]
+        },
+        "support": {
+          "context": [
+            {
+              "kind": "workspace_file",
+              "name": "request",
+              "path": "WORK_ORDER.md",
+              "what": "The work order supplied for this task.",
+              "why": "Defines the requested behavior and acceptance criteria."
+            }
+          ]
+        },
+        "artifacts": {
+          "implementation": {
+            "from": "workspace",
+            "path": "packages/istanbul-lib-coverage/lib/coverage-map.js",
+            "description": "Public implementation surface for the requested change."
+          }
+        }
+      },
+      {
+        "type": "check",
+        "id": "compatibility",
+        "runtime": {
+          "repo": "main"
+        },
+        "intent": {
+          "goal": "Run the supplied public validation.",
+          "acceptance_criteria": [
+            "Exit status zero."
+          ]
+        },
+        "check_kind": "deterministic",
+        "command": "bash",
+        "args": [
+          ".bench-public.sh"
+        ],
+        "pass_if": {
+          "exit_code": 0
+        }
+      }
+    ]
+  }
+}

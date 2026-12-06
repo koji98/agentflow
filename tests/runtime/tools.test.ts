@@ -80,8 +80,8 @@ function buildPluginFixture(pluginRoot: string, pluginToolPath: string, toolOver
                 poll: {
                     executable: pluginToolPath,
                     description: "Poll a PR.",
-                    config_schema: toolOverrides.config_schema ?? {},
-                    ...(toolOverrides.credentials ? { credentials: toolOverrides.credentials } : {})
+                    config_schema: {},
+                    ...toolOverrides
                 }
             }
         }
@@ -143,7 +143,8 @@ describe("plugin tool compilation", () => {
         const draft = findAgentNode(compilation.compiled_graph!.nodes, "draft");
         expect(draft.tools).toEqual([]);
     });
-    it("namespaces plugin tools and exposes node-granted registry entries via plugin_root", () => {
+    it("namespaces plugin tools and exposes the granted executable and its observer", () => {
+        resolvedPlugins = [buildPluginFixture(pluginRoot, pluginToolPath, { operation_status: "scripts/observe.sh" })];
         const document: AuthoredGraphDocument = {
             version: "1",
             graph_id: "tools-plugin-graph-scope",
@@ -180,6 +181,7 @@ describe("plugin tool compilation", () => {
         const pollTool = watch.tools.find((tool: ResolvedTool) => tool.source.kind === "plugin");
         expect(pollTool?.callable_name).toBe("babysit-poll");
         expect(pollTool?.executable_path).toBe(pluginAbsoluteToolPath);
+        expect(pollTool?.operation_status_path).toBe(join(pluginRoot, "scripts/observe.sh"));
         if (pollTool?.source.kind !== "plugin") {
             throw new Error("expected plugin source");
         }
@@ -654,7 +656,7 @@ describe("prepareAgentTools", () => {
         expect(wrapperSource.startsWith("#!/usr/bin/env bash\n")).toBe(true);
         expect(wrapperSource).toContain("Managed plugin tool wrapper");
         expect(wrapperSource).not.toContain("Agentflow plugin tool wrapper");
-        expect(wrapperSource).toContain("launcher.mjs");
+        expect(wrapperSource).toContain("launcher.ts");
         expect(wrapperSource).toContain("babysit-poll");
         const afSource = await readFile(join(setup.bin_dir, "af"), "utf8");
         expect(afSource).toContain("Task runtime CLI wrapper");

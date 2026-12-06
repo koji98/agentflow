@@ -192,7 +192,9 @@ Use `--dry-run` before resuming a complicated run. It reports preserved nodes, r
 
 When the recorded owner has exited and the run still appears active, dry-run returns `reconciliation_pending: true`. Its plan is provisional. Executing resume reconciles the recorded executions under the run lock before deciding which nodes and handoffs to use.
 
-For an unchanged agent node whose latest execution was canceled, the restart plan can include an `interrupted_attempt_id`. Its new worker receives a read-first note in the prompt and `af orient`. The note identifies open milestones, previously recorded checks, and any applicable verifier findings. Changed paths describe the earlier run's cumulative workspace capture. The worker inspects the current workspace, validates outstanding requirements and publishes the current attempt's artifacts for independent verification. A saved readiness preview or workspace patch alone gives no completion credit. If the runtime recorded outcome verification starting for the ready attempt, the note identifies that stage and links its captured worker response when available.
+A canceled agent can continue from its submitted work. The dry-run plan shows `submitted_execution_id` and `resume_stage: "verify_submission"` when the current workspace, artifacts, graph, and relevant inputs still match. A fresh verifier reads the original worker's evidence. If its completed verdict also matches the recorded submission, `resume_stage: "use_verified_submission"` settles that verdict. Execution checks the evidence again at dispatch.
+
+When the submission changed or the worker stopped before submitting, `interrupted_attempt_id` can link a new worker to historical milestones, checks, and prior findings. The worker inspects the retained workspace, preserves intervening edits, and submits current evidence for independent verification. Managed nodes and restarted repeat scopes follow their own restart rules.
 
 Paused runs require explicit human input when actually executing the resume:
 
@@ -286,7 +288,11 @@ When a worktree run produced changes that should be moved into another checkout:
 agentflow apply --run-root <run-root> --repo main --target /path/to/checkout
 ```
 
-Use `--allow-dirty` only when the target checkout's existing changes are intentional. Use `--commit-message` to commit the captured paths. Those paths must be clean before applying. Unrelated staged files stay in the index.
+Delivery records the SHA-256 of each cumulative Git patch in its change map. Agentflow generates the patch from a captured tree and checks that the verified work and its saved artifacts still account for the delivery. If those bytes change before capture, inspect the repository’s `capture-error.txt`. Resume preserves the workspace and revalidates the affected node and its dependents.
+
+`apply` checks the captured digest and feeds those exact bytes to Git. It refuses a replaced, truncated, or unbound patch before changing the target.
+
+Point `--target` at the Git worktree root. Use `--allow-dirty` only when the target checkout's existing changes are intentional. Use `--commit-message` to commit the captured paths. Those paths must be clean before applying. Unrelated staged files stay in the index.
 
 ## Local Validation Before Merge
 

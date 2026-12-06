@@ -208,12 +208,17 @@ function resolveToolDeclaration(
   }
 
   let executablePath: string;
+  let operationStatusPath: string | undefined;
   try {
     executablePath = resolveSubpathWithinRoot(
       plugin.root,
       exported.executable,
       "Plugin tool executable path"
     );
+    if (exported.operation_status) {
+      operationStatusPath = resolveSubpathWithinRoot(plugin.root, exported.operation_status, "Plugin tool operation_status path");
+      if (operationStatusPath === executablePath) throw new Error("Use a separate observation executable.");
+    }
   } catch (error) {
     options.diagnostics.push({
       path: options.declaration_path,
@@ -238,6 +243,7 @@ function resolveToolDeclaration(
     callable_name: callable,
     ...(exported.description ? { description: exported.description } : {}),
     executable_path: executablePath,
+    ...(operationStatusPath ? { operation_status_path: operationStatusPath } : {}),
     config: { ...(declaration.config ?? {}) },
     ...(exported.config_schema ? { config_schema: exported.config_schema } : {}),
     ...(exported.credentials && exported.credentials.length > 0 ? { credentials: [...exported.credentials] } : {}),

@@ -41,8 +41,9 @@ import {
 import { renderHarnessPrompt, type AgentInvocation, type HarnessAdapter, type HarnessResult } from "../harness/types.js";
 import { readOperatorObservations } from "../observations/index.js";
 import { prepareAgentTools } from "../tools/setup.js";
-import type { OutcomeVerificationResult } from "../verification/types.js";
-import { runOutcomeVerification } from "../verification/verifier.js";
+import type { OutcomeVerificationResult, RepairWitness } from "../verification/types.js";
+import { mergeFailureWitnesses, type ItemRepairWitnesses } from "../verification/witnesses.js";
+import { runOutcomeVerification, type VerificationToolAttempt } from "../verification/verifier.js";
 import type { RuntimeNodeExecutionResult, RuntimeNodeExecutorContext } from "../core/engine.js";
 
 async function readContextManifestContent(path: string): Promise<string> {
@@ -109,6 +110,7 @@ interface ManagedWorkListItemScorecard {
 
 interface ManagedWorkListPriorProgress {
   accepted_results: ManagedWorkListItemResult[];
+  repair_witnesses?: ItemRepairWitnesses;
 }
 
 interface ManagedWorkListPhaseTemplate {
@@ -758,6 +760,8 @@ function buildManagedItemAttempt(options: {
     repo_alias: options.itemNode.repo,
     execution_dir: options.executionDir,
     attempt_index: options.cycle,
+    ...(options.context.attempt.iteration_index !== undefined ? { iteration_index: options.context.attempt.iteration_index } : {}),
+    ...(options.context.attempt.repeat_scope_id ? { repeat_scope_id: options.context.attempt.repeat_scope_id } : {}),
     status: "running",
     started_at: new Date().toISOString(),
     artifacts: {},
@@ -883,8 +887,13 @@ async function writeManagedItemContext(options: {
   await mkdir(runtimeDir, { recursive: true });
   await mkdir(agentDir, { recursive: true });
   await writeFile(currentItemPath, `${JSON.stringify(options.item, null, 2)}\n`, "utf8");
+  const repair = options.parentContext.attempt.managed_items?.repair_witnesses;
+  const witnessPath = join(agentDir, "repair-witnesses.json");
+  if (repair?.item_id === options.item.id) await writeJson(witnessPath, { current_node: repair.witnesses });
 
   const rows = [
+    ...(repair?.item_id === options.item.id ? [contextRow("repair_witnesses", "runtime_verification", witnessPath,
+      "Original failing examples from independent verification.", "Check each exact case within the item's authority.", "read_first")] : []),
     {
       name: "current_item",
       kind: "runtime_work_list_item",
@@ -1537,18 +1546,18 @@ async function loadPriorManagedWorkListProgress(options: {
 
   for (const attempt of previousAttempts) {
     if (attempt.managed_items?.contract_hash !== options.contractHash) break;
+    const repair = attempt.managed_items.repair_witnesses;
     try {
       const aggregateProgress = await loadPriorManagedWorkListProgressFromAggregate({ attempt, frozen: options.frozen });
       if (aggregateProgress) {
-        return aggregateProgress;
+        return { ...aggregateProgress, ...(repair ? { repair_witnesses: repair } : {}) };
       }
 
       const ledgerProgress = await loadPriorManagedWorkListProgressFromLedger({ attempt, frozen: options.frozen });
-      if (ledgerProgress) {
-        return ledgerProgress;
-      }
+      if (ledgerProgress || repair) return { accepted_results: ledgerProgress?.accepted_results ?? [], ...(repair ? { repair_witnesses: repair } : {}) };
     } catch {
-      // Stale or malformed prior attempts are audit evidence, not reusable progress.
+      // A missing aggregate or ledger cannot erase this matching parent's recorded failures.
+      if (repair) return { accepted_results: [], repair_witnesses: repair };
     }
   }
 
@@ -1581,6 +1590,7 @@ async function runManagedWorkListItemAgent(options: {
     run_id: options.context.run_id,
     graph_id: options.context.graph_id,
     execution_id: options.executionId,
+    iteration_index: options.context.attempt.iteration_index,
     repo_alias: options.itemNode.repo,
     ...(options.itemNode.effective_policy.harness ? { harness: options.itemNode.effective_policy.harness } : {}),
     ...(options.itemNode.effective_policy.model ? { model: options.itemNode.effective_policy.model } : {}),
@@ -1669,6 +1679,8 @@ async function buildManagedWorkListItemCompletionPacket(options: {
 }
 
 async function verifyManagedWorkListItemAttempt(options: {
+  toolAttempts: VerificationToolAttempt[];
+  priorWitnesses: RepairWitness[];
   context: RuntimeNodeExecutorContext<CompiledAgentNode>;
   harnesses: Partial<Record<HarnessName, HarnessAdapter>>;
   itemNode: CompiledAgentNode;
@@ -1707,6 +1719,8 @@ async function verifyManagedWorkListItemAttempt(options: {
   };
 
   return runOutcomeVerification({
+    toolAttempts: options.toolAttempts,
+    priorWitnesses: options.priorWitnesses,
     graph,
     node: options.itemNode,
     attempt: options.itemAttempt,
@@ -2011,6 +2025,7 @@ async function runManagedWorkListDeepWorkItemCycle(options: {
   maxConcurrency?: number;
 }): Promise<{
   completedItemAttempt?: RuntimeNodeAttempt;
+  toolAttempts?: VerificationToolAttempt[];
   itemArtifacts?: Awaited<ReturnType<typeof readManagedItemArtifacts>>;
   scorecardPath?: string;
   cycles?: unknown[];
@@ -2227,6 +2242,10 @@ async function runManagedWorkListDeepWorkItemCycle(options: {
 
   return {
     completedItemAttempt,
+    toolAttempts: [
+      { node: planNode, attempt: planRun.attempt, native: planRun.result.toolReceipts },
+      { node: executeNode, attempt: executeRun.attempt, native: executeRun.result.toolReceipts }
+    ],
     itemArtifacts,
     scorecardPath: scorecard.scorecardPath,
     cycles
@@ -2255,9 +2274,12 @@ export async function runManagedWorkListItems(
 
   const contractHash = sha256({ graph_intent: context.graph_intent, node: context.node, frozen });
   const acceptedItemPaths: string[] = [];
-  context.attempt.managed_items = { contract_hash: contractHash, accepted_attempt_paths: acceptedItemPaths };
-  await writeJson(resolveExecutionRecordPath(context.execution_dir), context.attempt);
   const priorProgress = await loadPriorManagedWorkListProgress({ context, frozen, contractHash });
+  context.attempt.managed_items = {
+    contract_hash: contractHash, accepted_attempt_paths: acceptedItemPaths,
+    ...(priorProgress.repair_witnesses ? { repair_witnesses: priorProgress.repair_witnesses } : {})
+  };
+  await writeJson(resolveExecutionRecordPath(context.execution_dir), context.attempt);
   const acceptedResults: ManagedWorkListItemResult[] = [...priorProgress.accepted_results];
   acceptedItemPaths.push(...acceptedResults.flatMap(result => result.accepted_attempt_path ?? []));
   let ledger = {
@@ -2311,6 +2333,7 @@ export async function runManagedWorkListItems(
       ? config.item_worker.completion.max_cycles
       : 1;
     let accepted: ManagedWorkListItemResult | undefined;
+    let witnesses = priorProgress.repair_witnesses?.item_id === item.id ? priorProgress.repair_witnesses.witnesses : [];
     let lastScorecardPath: string | undefined;
     let lastContractFailurePath: string | undefined;
     let lastContractFailureSummary: string | undefined;
@@ -2351,6 +2374,7 @@ export async function runManagedWorkListItems(
       }
       let itemArtifacts: Awaited<ReturnType<typeof readManagedItemArtifacts>>;
       let completedItemAttempt: RuntimeNodeAttempt;
+      let toolAttempts: VerificationToolAttempt[];
       let scorecardPath: string | undefined;
       let cycles: unknown[] | undefined;
       let verificationContextPacketPath: string;
@@ -2379,7 +2403,7 @@ export async function runManagedWorkListItems(
           ...(config.criteria_concurrency !== undefined ? { maxConcurrency: config.criteria_concurrency } : {})
         });
 
-        if (!deepWorkResult.completedItemAttempt || !deepWorkResult.itemArtifacts) {
+        if (!deepWorkResult.completedItemAttempt || !deepWorkResult.toolAttempts || !deepWorkResult.itemArtifacts) {
           lastFailure = deepWorkResult.lastFailure ?? `Item ${item.id} deep-work item attempt failed.`;
           if (deepWorkResult.scorecardPath) {
             lastScorecardPath = deepWorkResult.scorecardPath;
@@ -2409,6 +2433,7 @@ export async function runManagedWorkListItems(
         }
 
         completedItemAttempt = deepWorkResult.completedItemAttempt;
+        toolAttempts = deepWorkResult.toolAttempts;
         itemArtifacts = deepWorkResult.itemArtifacts;
         scorecardPath = deepWorkResult.scorecardPath;
         lastScorecardPath = deepWorkResult.scorecardPath;
@@ -2492,6 +2517,7 @@ export async function runManagedWorkListItems(
             item_result: itemArtifacts.resultPath
           }
         });
+        toolAttempts = [{ node: itemNode, attempt: completedItemAttempt, native: harnessResult.toolReceipts }];
         verificationContextPacketPath = itemContext.packetPath;
         verificationContextManifestPath = itemContext.manifestPath;
         verificationContextManifest = contextManifest;
@@ -2527,6 +2553,8 @@ export async function runManagedWorkListItems(
         continue;
       }
       const itemVerification = await verifyManagedWorkListItemAttempt({
+        toolAttempts,
+        priorWitnesses: witnesses,
         context,
         harnesses,
         itemNode,
@@ -2537,6 +2565,16 @@ export async function runManagedWorkListItems(
         contextManifestPath: verificationContextManifestPath,
         contextManifest: verificationContextManifest
       });
+      const { canceled, failure_code, authority_requests } = itemVerification.verifier_metadata;
+      if (canceled || failure_code) {
+        return {
+          status: canceled ? "canceled" : "failed",
+          ...(canceled ? {} : { outcome: "failed" }),
+          result: { failed_item_id: item.id, outcome_verification: itemVerification },
+          stdout: undefined, stderr: itemVerification.summary,
+          metadata: { failure_code, authority_requests, outcome_verification: itemVerification }
+        };
+      }
       await context.emit_managed_progress?.({
         phase: "run_item",
         status: itemVerification.passed ? "item_verified" : "item_retrying",
@@ -2546,9 +2584,15 @@ export async function runManagedWorkListItems(
         summary: itemVerification.summary
       });
       if (!itemVerification.passed) {
+        witnesses = mergeFailureWitnesses(witnesses, itemVerification);
+        if (witnesses.length) {
+          context.attempt.managed_items.repair_witnesses = { item_id: item.id, witnesses };
+          await writeJson(resolveExecutionRecordPath(context.execution_dir), context.attempt);
+        }
         lastFailure = itemVerification.summary;
         continue;
       }
+      delete context.attempt.managed_items.repair_witnesses;
 
       accepted = {
         ...itemArtifacts.result,

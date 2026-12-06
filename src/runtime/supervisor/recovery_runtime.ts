@@ -187,6 +187,7 @@ export async function applyRuntimeOverlayBeforeRetry(options: {
   recovery: SupervisorRecoveryCycleResult;
   attempt: RuntimeNodeAttempt;
   workspacePath: string;
+  runRoot: string;
 }): Promise<boolean> {
   const overlay = options.recovery.recovery_plan.runtime_overlay;
   if (!overlay) {
@@ -200,6 +201,7 @@ export async function applyRuntimeOverlayBeforeRetry(options: {
     }
     const result = await restoreNodeWorkspaceChangesFromSnapshot({
       workspacePath: options.workspacePath,
+      runRoot: options.runRoot,
       attemptDir: options.attempt.execution_dir,
       ...(patch.result_path ? { resultPath: patch.result_path } : {})
     });

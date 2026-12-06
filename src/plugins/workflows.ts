@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
@@ -77,6 +78,7 @@ export interface PluginWorkflowExport {
 
 export interface PluginToolExport {
   executable: string;
+  operation_status?: string;
   description?: string;
   config_schema?: Record<string, unknown>;
   credentials?: string[];
@@ -123,6 +125,22 @@ function digestText(value: string): string {
 
 async function digestFile(path: string): Promise<string> {
   return `sha256:${createHash("sha256").update(await readFile(path)).digest("hex")}`;
+}
+
+async function digestTool(root: string, tool: PluginToolExport, name: string): Promise<string> {
+  const executable = resolvePluginSubpath(root, tool.executable, `Plugin tool "${name}" executable`);
+  const digest = await digestFile(executable);
+  if (!tool.operation_status) return digest;
+  const observer = resolvePluginSubpath(root, tool.operation_status, `Plugin tool "${name}" operation_status`);
+  const [rootPath, observerPath, observerStat, executableStat] = await Promise.all([
+    realpath(root), realpath(observer), stat(observer), stat(executable)
+  ]);
+  resolveSubpathWithinRoot(rootPath, relative(rootPath, observerPath), "Plugin tool operation_status");
+  if (!observerStat.isFile() || (observerStat.dev === executableStat.dev && observerStat.ino === executableStat.ino)) {
+    throw new Error("Use a separate regular observation executable.");
+  }
+  await access(observer, constants.X_OK);
+  return digestText(JSON.stringify([digest, await digestFile(observer)]));
 }
 
 async function readJsonFile(path: string): Promise<unknown> {
@@ -479,6 +497,11 @@ function normalizeManifest(value: unknown, path: string, diagnostics: GraphDiagn
     }
 
     const executable = readStringField(toolRecord, "executable", `${path}.tools.${toolName}`, diagnostics);
+    const operationStatus = toolRecord.operation_status === undefined ? undefined
+      : readStringField(toolRecord, "operation_status", `${path}.tools.${toolName}`, diagnostics);
+    if (operationStatus && operationStatus === executable) {
+      diagnostics.push({ path: `${path}.tools.${toolName}.operation_status`, message: "Use a separate observation executable." });
+    }
     const description =
       typeof toolRecord.description === "string" && toolRecord.description.trim().length > 0
         ? toolRecord.description
@@ -518,6 +541,7 @@ function normalizeManifest(value: unknown, path: string, diagnostics: GraphDiagn
     if (executable) {
       tools[toolName] = {
         executable,
+        ...(operationStatus ? { operation_status: operationStatus } : {}),
         ...(description ? { description } : {}),
         ...(config_schema ? { config_schema } : {}),
         ...(credentialScopes && credentialScopes.length > 0 ? { credentials: credentialScopes } : {})
@@ -645,12 +669,7 @@ export async function resolvePluginsForGraph(
         if (manifestForDigest) {
           for (const [toolName, tool] of Object.entries(manifestForDigest.tools)) {
             try {
-              const toolPath = resolvePluginSubpath(
-                pluginRoot,
-                tool.executable,
-                `Plugin tool "${alias}/${toolName}" executable`
-              );
-              toolDigests[toolName] = await digestFile(toolPath);
+              toolDigests[toolName] = await digestTool(pluginRoot, tool, `${alias}/${toolName}`);
             } catch (toolError) {
               diagnostics.push({
                 path: `$.plugins.${alias}.tools.${toolName}`,
@@ -697,12 +716,7 @@ export async function resolvePluginsForGraph(
       if (manifestForDigest) {
         for (const [toolName, tool] of Object.entries(manifestForDigest.tools)) {
           try {
-            const toolPath = resolvePluginSubpath(
-              finalRoot,
-              tool.executable,
-              `Plugin tool "${alias}/${toolName}" executable`
-            );
-            toolDigests[toolName] = await digestFile(toolPath);
+            toolDigests[toolName] = await digestTool(finalRoot, tool, `${alias}/${toolName}`);
           } catch (toolError) {
             diagnostics.push({
               path: `$.plugins.${alias}.tools.${toolName}`,
@@ -865,12 +879,7 @@ async function loadResolvedPlugins(
         }
 
         try {
-          const toolPath = resolvePluginSubpath(
-            pluginRoot,
-            tool.executable,
-            `Plugin tool "${alias}/${toolName}" executable`
-          );
-          const actual = await digestFile(toolPath);
+          const actual = await digestTool(pluginRoot, tool, `${alias}/${toolName}`);
           if (actual !== expected) {
             diagnostics.push({
               path: `$.plugins.${alias}.tools.${toolName}`,

@@ -36,7 +36,9 @@ export function buildAttemptEvidenceBundleFromAttempt(
     recovery_plan_path?: string;
   } = {}
 ): AttemptEvidenceBundle {
-  const harnessDir = resolveExecutionHumanDebugHarnessDirectory(attempt.execution_dir);
+  const workerDir = typeof attempt.metadata.submitted_execution_dir === "string"
+    ? attempt.metadata.submitted_execution_dir : attempt.execution_dir;
+  const harnessDir = resolveExecutionHumanDebugHarnessDirectory(workerDir);
   const verifierDir = resolveExecutionHumanDebugVerifierDirectory(attempt.execution_dir);
   return {
     identity: {
@@ -46,11 +48,11 @@ export function buildAttemptEvidenceBundleFromAttempt(
     },
     agent_paths: {
       attempt_root: attempt.execution_dir,
-      response_path: resolveExecutionAgentResponsePath(attempt.execution_dir),
-      artifacts_dir: resolveExecutionArtifactsDirectory(attempt.execution_dir),
+      response_path: resolveExecutionAgentResponsePath(workerDir),
+      artifacts_dir: resolveExecutionArtifactsDirectory(workerDir),
       artifact_paths: attempt.artifacts,
-      attempt_memory_path: resolveExecutionAgentAttemptMemoryPath(attempt.execution_dir),
-      supervisor_recovery_path: resolveExecutionAgentRecoveryBriefPath(attempt.execution_dir)
+      attempt_memory_path: resolveExecutionAgentAttemptMemoryPath(workerDir),
+      supervisor_recovery_path: resolveExecutionAgentRecoveryBriefPath(workerDir)
     },
     audit_paths: {
       ...(attempt.prompt_path ? { prompt_path: attempt.prompt_path } : {}),
@@ -58,7 +60,7 @@ export function buildAttemptEvidenceBundleFromAttempt(
       ...(attempt.result_path ? { result_path: attempt.result_path } : {
         result_path: resolveExecutionRuntimeResultPath(attempt.execution_dir)
       }),
-      completion_packet_path: resolveExecutionRuntimeCompletionPacketPath(attempt.execution_dir),
+      completion_packet_path: resolveExecutionRuntimeCompletionPacketPath(workerDir),
       verifier_json_path: resolveExecutionRuntimeVerifierPath(attempt.execution_dir),
       verifier_verdict_path: join(verifierDir, "verdict.md"),
       ...(attempt.stdout_log_path ? { stdout_path: attempt.stdout_log_path } : {

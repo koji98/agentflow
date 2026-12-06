@@ -34,6 +34,7 @@ export type ContextPacketSource =
   | ContextItem
   | { name: "operator_guidance"; from: "runtime_operator_resume"; decision_id: string }
   | { name: "interrupted_attempt"; from: "runtime_interrupted_attempt"; execution_id: string }
+  | { name: "repair_witnesses"; from: "runtime_verification" }
   | RuntimeRepeatHistoryContext
   | RuntimeSupervisorRecoveryContext
   | RuntimeSupervisorContextRepairContext;

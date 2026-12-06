@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import { parseOutcomeVerificationResponse } from "../../../src/runtime/verification/parser.js";
 
+const criterion = "Negative inputs return zero.";
+const witness = { criterion, input: "f(-2)", expected: "0", observed: "-1" };
+const requirements = new Set([criterion]);
+const parse = (raw: string) => parseOutcomeVerificationResponse(raw, requirements);
+
 const passingFenced = "```json\n{\"passed\":true,\"summary\":\"Looks correct.\",\"findings\":[]}\n```";
 const failingFenced = "```json\n" + JSON.stringify({
   passed: false,
@@ -10,6 +15,7 @@ const failingFenced = "```json\n" + JSON.stringify({
     {
       severity: "blocker",
       category: "incorrect_output",
+      witness,
       evidence: "agent-response.md says positive but code returns -1.",
       recommendation: "Return 0 for negative inputs."
     }
@@ -18,7 +24,7 @@ const failingFenced = "```json\n" + JSON.stringify({
 
 describe("parseOutcomeVerificationResponse", () => {
   it("parses a strict fenced JSON pass response", () => {
-    const result = parseOutcomeVerificationResponse(passingFenced);
+    const result = parse(passingFenced);
     if (!result.ok) {
       throw new Error(`Expected ok, got error: ${result.error}`);
     }
@@ -29,7 +35,7 @@ describe("parseOutcomeVerificationResponse", () => {
   });
 
   it("parses a fenced JSON failure with blocker findings", () => {
-    const result = parseOutcomeVerificationResponse(failingFenced);
+    const result = parse(failingFenced);
     if (!result.ok) {
       throw new Error(`Expected ok, got error: ${result.error}`);
     }
@@ -41,7 +47,7 @@ describe("parseOutcomeVerificationResponse", () => {
 
   it("recovers when the model omits the fence but emits a top-level JSON object", () => {
     const raw = JSON.stringify({
-      passed: false,
+      passed: true,
       summary: "Recovered",
       findings: [
         {
@@ -52,17 +58,17 @@ describe("parseOutcomeVerificationResponse", () => {
         }
       ]
     });
-    const result = parseOutcomeVerificationResponse(raw);
+    const result = parse(raw);
     if (!result.ok) {
       throw new Error(`Expected ok, got error: ${result.error}`);
     }
     expect(result.mode).toBe("recovered");
-    expect(result.data.passed).toBe(false);
+    expect(result.data.passed).toBe(true);
     expect(result.data.findings[0]?.severity).toBe("high");
   });
 
   it("rejects prose-only responses", () => {
-    const result = parseOutcomeVerificationResponse("Looks good to me.");
+    const result = parse("Looks good to me.");
     expect(result.ok).toBe(false);
     if (result.ok) {
       throw new Error("expected failure");
@@ -72,7 +78,7 @@ describe("parseOutcomeVerificationResponse", () => {
 
   it("rejects payload missing passed boolean", () => {
     const raw = "```json\n{\"summary\":\"x\",\"findings\":[]}\n```";
-    const result = parseOutcomeVerificationResponse(raw);
+    const result = parse(raw);
     expect(result.ok).toBe(false);
     if (result.ok) {
       throw new Error("expected failure");
@@ -86,7 +92,7 @@ describe("parseOutcomeVerificationResponse", () => {
       summary: "bad",
       findings: [{ severity: "blocker" }]
     }) + "\n```";
-    const result = parseOutcomeVerificationResponse(raw);
+    const result = parse(raw);
     expect(result.ok).toBe(false);
     if (result.ok) {
       throw new Error("expected failure");
@@ -105,7 +111,7 @@ describe("parseOutcomeVerificationResponse", () => {
         recommendation: "z"
       }]
     }) + "\n```";
-    const result = parseOutcomeVerificationResponse(raw);
+    const result = parse(raw);
     expect(result.ok).toBe(false);
     if (result.ok) {
       throw new Error("expected failure");
@@ -124,13 +130,92 @@ describe("parseOutcomeVerificationResponse", () => {
         recommendation: "z"
       }]
     }) + "\n```";
-    const result = parseOutcomeVerificationResponse(raw);
+    const result = parse(raw);
     expect(result.ok).toBe(false);
   });
 
   it("ignores commentary outside the fence", () => {
     const raw = `Here is my verdict.\n${passingFenced}\nThanks.`;
-    const result = parseOutcomeVerificationResponse(raw);
+    const result = parse(raw);
     expect(result.ok).toBe(true);
+  });
+});
+
+describe("original failure witnesses", () => {
+  const original = { ...witness, id: "W1", input: "--from --help" };
+  const check = { id: "W1", input: original.input, status: "satisfied", observed: "literal selected", evidence: "cli.test.ts case 9" };
+  const retry = (rechecks: unknown) => parseOutcomeVerificationResponse(
+    JSON.stringify({ passed: true, summary: "Repair tested.", findings: [], rechecks }), requirements, [original]
+  );
+  const blocker = { severity: "blocker", category: "incorrect_output", evidence: "f(-2) returned -1.",
+    recommendation: "Return zero for negative inputs.", witness };
+  const rejection = { passed: false, summary: "Negative input still fails.", findings: [blocker] };
+
+  it("records rejection findings independently of any reported rechecks", () => {
+    const second = { ...original, id: "W2", input: String.raw`foo\bar` };
+    const mistyped = { ...check, id: second.id, input: String.raw`foo\\bar` };
+    for (const rechecks of [[check], [check, mistyped], [check, check], { W1: check }]) {
+      const raw = ["```json", JSON.stringify({ ...rejection, rechecks }), "```"].join("\n");
+      expect(parseOutcomeVerificationResponse(raw, requirements, [original, second])).toEqual({
+        ok: true, mode: "ok", data: { ...rejection, blockers: [blocker] }
+      });
+    }
+  });
+
+  it("retains a blocker when an advisory finding includes an extraneous witness", () => {
+    const advisory = { severity: "low", category: "missing_test", evidence: "The zero case lacks a test.",
+      recommendation: "Add a zero-input test." };
+    for (const extra of [witness, { input: "f(0)" }]) {
+      const raw = JSON.stringify({ ...rejection, findings: [blocker, { ...advisory, witness: extra }] });
+      const result = parse(raw);
+      if (!result.ok) throw new Error(result.error);
+      expect(result.data).toEqual({ ...rejection, blockers: [blocker], findings: [blocker, advisory] });
+    }
+  });
+
+  it("requires a consistent verdict and valid findings even when rechecks are malformed", () => {
+    for (const verdict of [
+      { ...rejection, findings: [] }, { ...rejection, findings: [blocker, { ...blocker, evidence: "" }] },
+      { ...rejection, findings: [{ ...blocker, witness: { ...witness, criterion: "New rule." } }] },
+      { ...rejection, passed: true }
+    ]) {
+      const raw = JSON.stringify({ ...verdict, rechecks: "invalid" });
+      expect(parseOutcomeVerificationResponse(raw, requirements, [original]).ok).toBe(false);
+    }
+  });
+
+  it("requires a concrete blocker tied to an existing requirement", () => {
+    for (const bad of [undefined, { ...witness, criterion: "A newly suggested improvement." }, { ...witness, observed: "" }]) {
+      expect(parse(JSON.stringify({ passed: false, summary: "Rejected", findings: [{
+        severity: "blocker", category: "incorrect_output", evidence: "probe", recommendation: "repair", witness: bad
+      }] })).ok).toBe(false);
+    }
+    expect(parse(JSON.stringify({ passed: false, summary: "Rejected", findings: [] })).ok).toBe(false);
+  });
+
+  it("preserves literal delimiters and whitespace inside an exact input", () => {
+    const input = "  \n```csv\n0,0\n```  ";
+    const verdict = { passed: true, summary: "Whitespace preserved.", findings: [], rechecks: [{ ...check, input }] };
+    const raw = ["```json", JSON.stringify(verdict, null, 2), "```"].join("\r\n");
+    expect(parseOutcomeVerificationResponse(raw, requirements, [{ ...original, input }]))
+      .toMatchObject({ ok: true, data: { rechecks: [{ input }] } });
+  });
+
+  it("rejects a missing, duplicated, substituted or unsupported recheck", () => {
+    for (const invalid of [undefined, [check, check], [{ ...check, id: "W2" }], [{ ...check, status: "still_failing" }],
+      [{ ...check, input: "--from=--help" }], [{ ...check, input: original.input + " " }], [{ ...check, evidence: " " }]]) {
+      expect(retry(invalid).ok).toBe(false);
+    }
+  });
+
+  it("rejects a passing recheck when there are no outstanding witnesses", () => {
+    const verdict = { passed: true, summary: "Verified.", findings: [] };
+    expect(parse(JSON.stringify({ ...verdict, rechecks: [check] })).ok).toBe(false);
+  });
+
+  it("persists an exact recheck or a sourced correction of an invalid expectation", () => {
+    expect(retry([check])).toMatchObject({ ok: true, data: { rechecks: [check] } });
+    const correction = { ...check, status: "out_of_scope", observed: "literal rejected", evidence: "The public grammar in api.md:19 excludes option-like literals." };
+    expect(retry([correction])).toMatchObject({ ok: true, data: { rechecks: [correction] } });
   });
 });

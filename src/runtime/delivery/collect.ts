@@ -8,7 +8,7 @@ import {
   resolveRunArtifactPaths
 } from "../../artifacts/paths.js";
 import type { CompiledGraph } from "../../graph/compiled.js";
-import type { RuntimeNodeAttempt } from "../attempts.js";
+import { finalAttemptIds, type RuntimeNodeAttempt } from "../attempts.js";
 import type { RuntimeEventEnvelope, VerificationRecordedPayload } from "../events.js";
 import type { RuntimeStateSnapshot, WorkspaceChangeArtifacts } from "../session.js";
 import type { SupervisorDecision, SupervisorInterventionRecord } from "../../supervisor/types.js";
@@ -256,8 +256,18 @@ export async function collectDeliveryEvidence(options: {
   interventions: SupervisorInterventionRecord[];
 }): Promise<DeliveryEvidence> {
   const runPaths = resolveRunArtifactPaths(options.run_root);
+  // Verifier-only attempts point back to the same worker files. Attribute those
+  // files to their final verification once, keeping every attempt in the audit trail.
+  const finalIds = finalAttemptIds(options.attempts, options.state.latest_execution_by_compiled_id);
+  const adopted = new Map(options.attempts.flatMap(attempt =>
+    finalIds.has(attempt.execution_id) && typeof attempt.metadata.submitted_execution_id === "string"
+      ? [[attempt.metadata.submitted_execution_id, attempt.execution_id] as const] : []));
+  const submissions = options.attempts.filter(attempt => {
+    const source = attempt.metadata.submitted_execution_id ?? attempt.execution_id;
+    return typeof source !== "string" || !adopted.has(source) || adopted.get(source) === attempt.execution_id;
+  });
   const agentResponses = await Promise.all(
-    options.attempts
+    submissions
       .filter((attempt) => attempt.artifacts.agent_response)
       .map(async (attempt) => ({
         authored_id: attempt.authored_id,
@@ -269,7 +279,7 @@ export async function collectDeliveryEvidence(options: {
   const nodesByCompiledId = new Map(options.graph.nodes.map((node) => [node.compiled_id, node]));
   const declaredArtifacts = (
     await Promise.all(
-      options.attempts.flatMap((attempt) => {
+      submissions.flatMap((attempt) => {
         const node = nodesByCompiledId.get(attempt.compiled_id);
         if (!node) {
           return [];
@@ -360,7 +370,7 @@ export async function collectDeliveryEvidence(options: {
 
   const nodeWorkspaceChanges = (
     await Promise.all(
-      options.attempts.map(async (attempt) => {
+      submissions.map(async (attempt) => {
         const artifacts = readNodeWorkspaceChanges(attempt);
         if (!artifacts) {
           return undefined;

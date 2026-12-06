@@ -3,6 +3,7 @@ import type { WorkspaceBackendBinding } from "./workspace/types.js";
 import type { CompiledExecutableNode, CompiledGraph, CompiledRepeatScope } from "../graph/compiled.js";
 import type { WorkspaceBackend } from "../graph/schema.js";
 import type { AttemptRegistry, RuntimeNodeAttempt } from "./attempts.js";
+import type { NodeRepairWitnesses } from "./verification/witnesses.js";
 import type { VerificationRecordedPayload } from "./events.js";
 import type { SupervisorBudgetRemaining } from "../supervisor/policy.js";
 import type {
@@ -32,6 +33,8 @@ export interface WorkspaceChangeArtifacts {
   workspace_path: string;
   status_file: string;
   diff_file: string;
+  patch_sha256?: string;
+  revalidate_nodes?: string[];
   changed_files_file: string;
   changed_files: string[];
   capture_error_file?: string;
@@ -145,6 +148,7 @@ export interface RuntimeSupervisorState {
 }
 
 export interface RuntimeStateSnapshot {
+  repair_witnesses?: Record<string, NodeRepairWitnesses>;
   run_id: string;
   graph_id: string;
   snapshot_seq: number;
@@ -170,6 +174,7 @@ export interface RuntimeStateSnapshot {
 
 export interface RuntimeSession {
   interrupted_attempts?: Map<string, InterruptedAttempt>;
+  verification_candidates?: Map<string, RuntimeNodeAttempt>;
   run_id: string;
   run_root: string;
   graph_path?: string;
@@ -438,6 +443,7 @@ export function buildRuntimeStateSnapshot(session: RuntimeSession): RuntimeState
     workspace_backend: session.manifest.workspace_backend,
     repo_workspaces: session.manifest.repo_workspaces,
     workspace_change_artifacts: session.workspace_change_artifacts,
+    ...(session.attempts.repair_witnesses.size ? { repair_witnesses: Object.fromEntries(session.attempts.repair_witnesses) } : {}),
     counts: createCounts(session.node_statuses.values()),
     soft_verification_counts: softVerificationSummary.soft_verification_counts,
     failed_soft_verifications: softVerificationSummary.failed_soft_verifications,

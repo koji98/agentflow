@@ -2,6 +2,7 @@ import { basename, dirname } from "node:path";
 
 import type { GraphOutcome } from "../graph/schema.js";
 import type { CompiledExecutableNode } from "../graph/compiled.js";
+import type { ItemRepairWitnesses, NodeRepairWitnesses } from "./verification/witnesses.js";
 
 export interface RuntimeNodeAttempt {
   execution_id: string;
@@ -29,7 +30,7 @@ export interface RuntimeNodeAttempt {
   context_provenance_path?: string;
   artifacts: Record<string, string>;
   metadata: Record<string, unknown>;
-  managed_items?: { contract_hash: string; accepted_attempt_paths: string[] };
+  managed_items?: { contract_hash: string; accepted_attempt_paths: string[]; repair_witnesses?: ItemRepairWitnesses };
 }
 
 export type AttemptSelector =
@@ -40,6 +41,7 @@ export type AttemptSelector =
   | number;
 
 export interface AttemptRegistry {
+  repair_witnesses: Map<string, NodeRepairWitnesses>;
   by_compiled_id: Map<string, RuntimeNodeAttempt[]>;
   active_by_execution_id: Map<string, RuntimeNodeAttempt>;
   next_attempt_index_by_compiled_id: Map<string, number>;
@@ -48,6 +50,7 @@ export interface AttemptRegistry {
 
 export function createAttemptRegistry(): AttemptRegistry {
   return {
+    repair_witnesses: new Map(),
     by_compiled_id: new Map(),
     active_by_execution_id: new Map(),
     next_attempt_index_by_compiled_id: new Map(),

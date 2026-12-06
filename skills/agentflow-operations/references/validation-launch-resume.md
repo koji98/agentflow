@@ -43,6 +43,7 @@ agentflow resume --run-root "$run_root" --dry-run > resume-plan.json
 Read the JSON plan for preserved, restarted, and initially startable nodes. If it reports `reconciliation_pending: true`, its selections are provisional until actual resume reconciles the run.
 
 - Graph intent, supervision, and compiled node contracts affect what survives. Changed nodes and dependent work can restart, including an affected repeat scope. Keep retained worktrees and the run root while recovery is possible.
+- A `submitted_execution_id` identifies the worker that already returned. A `resume_stage` of `verify_submission` starts a fresh verifier. `use_verified_submission` settles a matching completed verdict. Keep the run root and the submitted workspace available.
 - An `interrupted_attempt_id` links a fresh worker to historical milestones and checks. If outcome verification started, the note can also link the captured worker response. The new worker sees the note in its prompt and `af orient`, checks the current workspace, and supplies current completion evidence for verification.
 - For an authority pause, obtain the operator's decision and use an action listed by the pause with `--human-action`. The `add_context` action requires `--human-note`. Dry-run needs no action.
 - Use `--reset-supervisor-budget` after resolving a blocker when the previous run exhausted its recovery budget.

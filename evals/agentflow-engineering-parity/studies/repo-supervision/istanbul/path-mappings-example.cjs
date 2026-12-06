@@ -1,0 +1,10 @@
+const assert = require('assert').strict;
+const coverage = require('./packages/istanbul-lib-coverage');
+const example = '/old/worker/src/a.js';
+const mapped = '/project/src/a.js';
+const raw = coverage.createFileCoverage(example).toJSON();
+const map = coverage.createCoverageMap({ [example]: raw });
+const normalized = map.remapPaths([{ from: '/old/worker', to: '/project' }]);
+assert.deepEqual(normalized.files(), [mapped]);
+assert.equal(normalized.fileCoverageFor(mapped).path, mapped);
+assert.deepEqual(map.files(), [example]);

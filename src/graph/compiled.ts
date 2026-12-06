@@ -60,6 +60,7 @@ export interface ResolvedTool {
   callable_name: string;
   description?: string;
   executable_path: string;
+  operation_status_path?: string;
   config: Record<string, string>;
   config_schema?: Record<string, unknown>;
   credentials?: string[];

@@ -4,12 +4,33 @@ import type { RuntimeFailureCode } from "../failure.js";
 export const outcomeVerificationFindingSeverities = ["blocker", "high", "medium", "low"] as const;
 export type OutcomeVerificationFindingSeverity = (typeof outcomeVerificationFindingSeverities)[number];
 
+export interface FailureWitness {
+  criterion: string;
+  input: string;
+  expected: string;
+  observed: string;
+}
+
+export interface RepairWitness extends FailureWitness {
+  id: string;
+  references?: string[];
+}
+
+export interface WitnessRecheck {
+  id: string;
+  input: string;
+  status: "satisfied" | "out_of_scope";
+  observed: string;
+  evidence: string;
+}
+
 export interface OutcomeVerificationFinding {
   severity: OutcomeVerificationFindingSeverity;
   category: string;
   evidence: string;
   recommendation: string;
   references?: string[];
+  witness?: FailureWitness;
 }
 
 export interface OutcomeVerificationVerifierMetadata {
@@ -35,5 +56,6 @@ export interface OutcomeVerificationResult {
   summary: string;
   findings: OutcomeVerificationFinding[];
   blockers: OutcomeVerificationFinding[];
+  rechecks?: WitnessRecheck[];
   verifier_metadata: OutcomeVerificationVerifierMetadata;
 }
