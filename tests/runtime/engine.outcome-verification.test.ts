@@ -806,7 +806,7 @@ describe("runtime engine outcome verification", () => {
             expect(handoff).toEqual({ current_node: blockers.map((b, i) => ({ ...b.witness, id: `W${i + 1}` })) });
             const rejection = run.attempts[1]!.metadata.outcome_verification;
             expect(rejection).toMatchObject({ passed: false, blockers: [blockers[2]],
-                verifier_metadata: { parse_status: "recovered", attempt_count: 1 } });
+                verifier_metadata: { parse_status: "ok", attempt_count: 1 } });
             expect(rejection).not.toHaveProperty("rechecks");
         } finally {
             await rm(root, { recursive: true, force: true });

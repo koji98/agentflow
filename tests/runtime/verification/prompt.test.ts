@@ -251,7 +251,8 @@ describe("renderOutcomeVerificationPrompt", () => {
     const input = buildInput();
     const first = renderOutcomeVerificationPrompt(input);
     const retry = renderOutcomeVerificationPrompt({
-      ...input, attempt: { ...input.attempt, attempt_index: 2 }
+      ...input, attempt: { ...input.attempt, attempt_index: 2 },
+      prior_witnesses: [{ id: "W1", criterion: input.node_goal, input: "widget()", expected: "42", observed: "0" }]
     });
     for (const prompt of [first, retry]) {
       for (const criterion of input.node_acceptance_criteria) expect(prompt).toContain(criterion);
@@ -259,6 +260,8 @@ describe("renderOutcomeVerificationPrompt", () => {
     }
     expect(first).not.toContain("Check any requested repair");
     expect(retry).toContain("Check any requested repair and reassess the other required outcomes");
+    expect(first).not.toContain('"rechecks"');
+    expect(retry).toContain('"status": "satisfied" | "out_of_scope"');
   });
 
   it("omits absent context, decision logs and transcripts", () => {

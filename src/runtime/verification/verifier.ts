@@ -757,7 +757,7 @@ export async function runOutcomeVerification(options: RunOutcomeVerificationOpti
         ...metadataBase,
         duration_ms: elapsed(),
         attempt_count: attemptCount,
-        parse_status: parsed.mode === "ok" ? "ok" : "recovered"
+        parse_status: parsed.mode
       }
     };
   };

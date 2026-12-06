@@ -19,7 +19,7 @@ export interface RepairWitness extends FailureWitness {
 export interface WitnessRecheck {
   id: string;
   input: string;
-  status: "satisfied" | "still_failing" | "out_of_scope";
+  status: "satisfied" | "out_of_scope";
   observed: string;
   evidence: string;
 }

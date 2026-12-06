@@ -151,23 +151,26 @@ describe("original failure witnesses", () => {
     recommendation: "Return zero for negative inputs.", witness };
   const rejection = { passed: false, summary: "Negative input still fails.", findings: [blocker] };
 
-  it("recovers a witnessed rejection while dropping the entire invalid recheck batch", () => {
+  it("records rejection findings independently of any reported rechecks", () => {
     const second = { ...original, id: "W2", input: String.raw`foo\bar` };
     const mistyped = { ...check, id: second.id, input: String.raw`foo\\bar` };
-    for (const rechecks of [[check, mistyped], [check, check], { W1: check }]) {
+    for (const rechecks of [[check], [check, mistyped], [check, check], { W1: check }]) {
       const raw = ["```json", JSON.stringify({ ...rejection, rechecks }), "```"].join("\n");
       expect(parseOutcomeVerificationResponse(raw, requirements, [original, second])).toEqual({
-        ok: true, mode: "recovered", data: { ...rejection, blockers: [blocker] }
+        ok: true, mode: "ok", data: { ...rejection, blockers: [blocker] }
       });
     }
   });
 
-  it("keeps valid optional rechecks on a witnessed rejection", () => {
-    const second = { ...original, id: "W2", input: "--from x" };
-    const failedCheck = { ...check, status: "still_failing", observed: "usage error", evidence: "CLI exited with status 2." };
-    const raw = ["```json", JSON.stringify({ ...rejection, rechecks: [failedCheck] }), "```"].join("\n");
-    expect(parseOutcomeVerificationResponse(raw, requirements, [original, second]))
-      .toMatchObject({ ok: true, mode: "ok", data: { ...rejection, rechecks: [failedCheck] } });
+  it("retains a blocker when an advisory finding includes an extraneous witness", () => {
+    const advisory = { severity: "low", category: "missing_test", evidence: "The zero case lacks a test.",
+      recommendation: "Add a zero-input test." };
+    for (const extra of [witness, { input: "f(0)" }]) {
+      const raw = JSON.stringify({ ...rejection, findings: [blocker, { ...advisory, witness: extra }] });
+      const result = parse(raw);
+      if (!result.ok) throw new Error(result.error);
+      expect(result.data).toEqual({ ...rejection, blockers: [blocker], findings: [blocker, advisory] });
+    }
   });
 
   it("requires a consistent verdict and valid findings even when rechecks are malformed", () => {
@@ -203,6 +206,11 @@ describe("original failure witnesses", () => {
       [{ ...check, input: "--from=--help" }], [{ ...check, input: original.input + " " }], [{ ...check, evidence: " " }]]) {
       expect(retry(invalid).ok).toBe(false);
     }
+  });
+
+  it("rejects a passing recheck when there are no outstanding witnesses", () => {
+    const verdict = { passed: true, summary: "Verified.", findings: [] };
+    expect(parse(JSON.stringify({ ...verdict, rechecks: [check] })).ok).toBe(false);
   });
 
   it("persists an exact recheck or a sourced correction of an invalid expectation", () => {
