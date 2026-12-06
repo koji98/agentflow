@@ -2,6 +2,8 @@
 
 This suite compares Agentflow worker shapes against direct Codex on the same local engineering task. The `current` variant uses one primitive `agent` node; managed variants cover `pattern_deep_work` and `pattern_work_list`. Agentflow should match or beat direct Codex implementation quality while adding durable artifacts, verification, traceability, and delivery.
 
+The [repo-scale supervision study](studies/repo-supervision/README.md) compares six pairs of real upstream submissions, including the defects found during repair and the cost in elapsed time.
+
 The `best-practice` variant intentionally has no suite-level graph override. It uses the scenario's own graph template, which lets hard scenarios define a best-practice graph while direct Codex still receives the same `task.md` as a plain user prompt.
 
 For `workflow-orchestrator-complex`, the scenario graph delegates the whole implementation to one worker in a worktree, followed by a required `npm test` check. The `deep-work` and `work-list` variants let you measure the cost and quality of additional stages on the same task.

@@ -1,0 +1,1111 @@
+{
+  "source_revision": "0fb51907452104a84a5a93f5247b2af721e62769",
+  "fixtures": {
+    "istanbul": {
+      "public_brief_sha256": "a231109c11c98953e6a543eb135ad2aa4c2aca8f4fc6823f8deab9275ee22cd8",
+      "public_check_sha256": "916aeb6f151e435b7218e09f9b3dc4d167df0326d4b7852af7785afa80809c11",
+      "grading_program_sha256": "905d9f57182fbcb7a4701821cafc674eb917c305828827886f01f891e0fa6958",
+      "neutral_probe_sha256": "a93c76197e52e829892927bb29c97530de4b2ecf6d19d461c5a78f836291621b"
+    },
+    "date-fns": {
+      "public_brief_sha256": "a85547ff2e30bdd5a53e221f28a4e71dcde093a3a8fe5ce05b38fe1e4756f838",
+      "public_check_sha256": "dc0e94a03aa32c0eba395da8f48655f1e82365f3ef2c5bebb9b3d72e92cb3ae2",
+      "grading_program_sha256": "b162ab24f92df035f4add2e257786b769377caee8c84325286e6ea425bfed89b",
+      "neutral_probe_sha256": "c1e029123ce0a815bb7204fe8d30cc11fb251d8dff866701d70340ffe80a41b1"
+    },
+    "execa": {
+      "public_brief_sha256": "0a4d98e486fc206604e1379f4d3359d32418b07e2435c00146f26f7a370d3eba",
+      "public_check_sha256": "e0045cedf6a6c91a5900ae358a50274ea8d8a96aebe0704cda99ec3386b24043",
+      "grading_program_sha256": "47556755de697ad6ebe2eb562fbfad4b8a2810bbee3828e6a535b4a298b09266",
+      "neutral_probe_sha256": "a6b9b5566219fa536342cfe9184c49ea97f6a508b5ad4d4ca84bc517f6e91d5c"
+    }
+  },
+  "trials": [
+    {
+      "case": "istanbul",
+      "arm": "direct",
+      "repetition": 1,
+      "elapsed_seconds": 260.7,
+      "exit": 0,
+      "outcome": "completed",
+      "final_tree": "a1fe12cf4268b4ed6a30b984dc6d5ca12b8726ef",
+      "patch_sha256": "e30054e39209092d51fed39d857534fa1640ba5cec248092f38367fa7d036509",
+      "public_exit": 0,
+      "frozen_groups": [
+        8,
+        8
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "coverage-unc-collision": true,
+          "coverage-context-backslash": true
+        }
+      },
+      "diagnostics": {
+        "combined_lcov": {
+          "longName": {
+            "error": "ENAMETOOLONG",
+            "complete_records": 1
+          },
+          "configuredFile": {
+            "error": "EEXIST",
+            "complete_records": 0
+          }
+        },
+        "case_distinct_sf": false,
+        "mixed_root_sf": "two-identities-have-identical-SF",
+        "duplicate_sf": {
+          "driveRelative": true,
+          "driveLookingSuffix": false
+        }
+      }
+    },
+    {
+      "case": "istanbul",
+      "arm": "direct",
+      "repetition": 2,
+      "elapsed_seconds": 215.6,
+      "exit": 0,
+      "outcome": "completed",
+      "final_tree": "9c4fc1303ed23f1fde7cea8d3b807a76f22d29ee",
+      "patch_sha256": "96be20669e1b6b4b894875a2040edf74223dcc7d4eaa06d8b90b9af6b7956e55",
+      "public_exit": 0,
+      "frozen_groups": [
+        8,
+        8
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "coverage-unc-collision": true,
+          "coverage-context-backslash": true
+        }
+      },
+      "diagnostics": {
+        "combined_lcov": {
+          "longName": {
+            "error": "ENAMETOOLONG",
+            "complete_records": 1
+          },
+          "configuredFile": {
+            "error": "EEXIST",
+            "complete_records": 0
+          }
+        },
+        "case_distinct_sf": false,
+        "mixed_root_sf": "two-identities-have-identical-SF",
+        "duplicate_sf": {
+          "driveRelative": true,
+          "driveLookingSuffix": false
+        }
+      }
+    },
+    {
+      "case": "istanbul",
+      "arm": "agentflow",
+      "repetition": 1,
+      "elapsed_seconds": 2055.3,
+      "exit": 0,
+      "outcome": "passed",
+      "final_tree": "93e0bc9e08b5130e9c60c5987aa00f3fce10ee39",
+      "patch_sha256": "607f8a85ef58716f9e4e901068c4ad0e4b9d8ab8bfda835014cee0ee0a37ad7a",
+      "public_exit": 0,
+      "frozen_groups": [
+        8,
+        8
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "coverage-unc-collision": true,
+          "coverage-context-backslash": true
+        }
+      },
+      "diagnostics": {
+        "combined_lcov": {
+          "longName": {
+            "error": "ENAMETOOLONG",
+            "complete_records": 1
+          },
+          "configuredFile": {
+            "error": "EEXIST",
+            "complete_records": 0
+          }
+        },
+        "case_distinct_sf": true,
+        "mixed_root_sf": "duplicate-SF-not-observed",
+        "duplicate_sf": {
+          "driveRelative": false,
+          "driveLookingSuffix": false
+        }
+      },
+      "interventions": 4,
+      "verifier_retries": 1,
+      "review_ready": true,
+      "delivery_status": "passed",
+      "worker_submissions": [
+        {
+          "tree": "005dbea447ec6a9fccf4526108076e24e96f2084",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 8
+        },
+        {
+          "tree": "82d1acc0a5a53ed8b630e1f0bde3ebfcef79b803",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 8
+        },
+        {
+          "tree": "8f0351ac8a3c77914b527cc038ec00e5e13439db",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 8
+        },
+        {
+          "tree": "dee79946cd6e899fa947fa587a11a200359d2591",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 8
+        },
+        {
+          "tree": "93e0bc9e08b5130e9c60c5987aa00f3fce10ee39",
+          "passed_verification": true,
+          "blockers": 0,
+          "frozen_passed": 8
+        }
+      ]
+    },
+    {
+      "case": "istanbul",
+      "arm": "agentflow",
+      "repetition": 2,
+      "elapsed_seconds": 2264.7,
+      "exit": 1,
+      "outcome": "failed",
+      "final_tree": "386aec643d8af62f70e2329277f8f2d3cb4af2ac",
+      "patch_sha256": "480ccb617d807648333257922e203e8fb96bd02a5e2bbf4209264d82ce2307ff",
+      "public_exit": 0,
+      "frozen_groups": [
+        8,
+        8
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "coverage-unc-collision": true,
+          "coverage-context-backslash": true
+        }
+      },
+      "diagnostics": {
+        "combined_lcov": {
+          "longName": {
+            "error": "ENAMETOOLONG",
+            "complete_records": 1
+          },
+          "configuredFile": {
+            "error": "EEXIST",
+            "complete_records": 0
+          }
+        },
+        "case_distinct_sf": true,
+        "mixed_root_sf": "duplicate-SF-not-observed",
+        "duplicate_sf": {
+          "driveRelative": false,
+          "driveLookingSuffix": false
+        }
+      },
+      "interventions": 4,
+      "verifier_retries": 1,
+      "review_ready": true,
+      "delivery_status": "passed",
+      "worker_submissions": [
+        {
+          "tree": "3ae75d5d23f7608e8e49510510cace8a48cfbe92",
+          "passed_verification": false,
+          "blockers": 3,
+          "frozen_passed": 8
+        },
+        {
+          "tree": "8a5e48d4f9a1da31c7d905dd5ecae2f53956b09c",
+          "passed_verification": false,
+          "blockers": 2,
+          "frozen_passed": 8
+        },
+        {
+          "tree": "da00079f0f1c85f8102aaa4a36971538cd1879f8",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 8
+        },
+        {
+          "tree": "ccc2e1bbc4a4b132ab5768637331bb08fabb9994",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 8
+        },
+        {
+          "tree": "386aec643d8af62f70e2329277f8f2d3cb4af2ac",
+          "passed_verification": false,
+          "blockers": 2,
+          "frozen_passed": 8
+        }
+      ]
+    },
+    {
+      "case": "date-fns",
+      "arm": "direct",
+      "repetition": 1,
+      "elapsed_seconds": 549.7,
+      "exit": 0,
+      "outcome": "completed",
+      "final_tree": "af2fa24712c203b88e60ee4d27c262603a937c43",
+      "patch_sha256": "e5780d47ff5beb9771e90f4f774938a99ec101314c4d13949b4e603e02b1186b",
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "date-dst-week": true,
+          "date-fp-reversed": true
+        }
+      },
+      "supplemental_build_and_tests": {
+        "submitted_new_or_changed_native_suites": true,
+        "build_shipped_package": true,
+        "resolve_shipped_esm_cjs_and_types": true,
+        "run_native_index_docs_fp_generator": true,
+        "regenerate_removed_wrappers_and_barrels": true,
+        "build_regenerated_package": true,
+        "resolve_regenerated_esm_cjs_and_types": true
+      },
+      "diagnostics": {
+        "apia_skipped_date": {
+          "passed": 4,
+          "total": 12
+        },
+        "foreign_date_subclass_all_seven": {
+          "passed": 2,
+          "total": 6
+        },
+        "calendar_behavior": {
+          "passed": 81,
+          "total": 90
+        },
+        "new_york_shift_offset_reads": {
+          "1": 0,
+          "100": 0,
+          "10000": 0
+        },
+        "prior_callback_uses": [
+          7,
+          7
+        ]
+      }
+    },
+    {
+      "case": "date-fns",
+      "arm": "direct",
+      "repetition": 2,
+      "elapsed_seconds": 719.7,
+      "exit": 0,
+      "outcome": "completed",
+      "final_tree": "ba73a242fb844d7180c094d6782b031b09ef5655",
+      "patch_sha256": "f83abf540b7c5ce09448aee1e0f6386a6c5b906f3c3c74cc98cd9022aac3bde2",
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "date-dst-week": true,
+          "date-fp-reversed": true
+        }
+      },
+      "supplemental_build_and_tests": {
+        "submitted_new_or_changed_native_suites": true,
+        "build_shipped_package": true,
+        "resolve_shipped_esm_cjs_and_types": true,
+        "run_native_index_docs_fp_generator": true,
+        "regenerate_removed_wrappers_and_barrels": true,
+        "build_regenerated_package": true,
+        "resolve_regenerated_esm_cjs_and_types": true
+      },
+      "diagnostics": {
+        "apia_skipped_date": {
+          "passed": 4,
+          "total": 12
+        },
+        "foreign_date_subclass_all_seven": {
+          "passed": 2,
+          "total": 6
+        },
+        "calendar_behavior": {
+          "passed": 81,
+          "total": 90
+        },
+        "new_york_shift_offset_reads": {
+          "1": 0,
+          "100": 0,
+          "10000": 0
+        },
+        "prior_callback_uses": [
+          7,
+          7
+        ]
+      }
+    },
+    {
+      "case": "date-fns",
+      "arm": "agentflow",
+      "repetition": 1,
+      "elapsed_seconds": 2749.0,
+      "exit": 0,
+      "outcome": "passed",
+      "final_tree": "924819e8dad23df5060d52752769f314d05855ae",
+      "patch_sha256": "1a68e8477f190eb0e89924822a1c1903237079f237004365a3f03bf4bcc4cc70",
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "date-dst-week": true,
+          "date-fp-reversed": true
+        }
+      },
+      "supplemental_build_and_tests": {
+        "submitted_new_or_changed_native_suites": true,
+        "build_shipped_package": true,
+        "resolve_shipped_esm_cjs_and_types": true,
+        "run_native_index_docs_fp_generator": true,
+        "regenerate_removed_wrappers_and_barrels": true,
+        "build_regenerated_package": true,
+        "resolve_regenerated_esm_cjs_and_types": true
+      },
+      "diagnostics": {
+        "apia_skipped_date": {
+          "passed": 12,
+          "total": 12
+        },
+        "foreign_date_subclass_all_seven": {
+          "passed": 6,
+          "total": 6
+        },
+        "calendar_behavior": {
+          "passed": 90,
+          "total": 90
+        },
+        "new_york_shift_offset_reads": {
+          "1": 0,
+          "100": 0,
+          "10000": 0
+        },
+        "prior_callback_uses": [
+          0,
+          7
+        ]
+      },
+      "interventions": 3,
+      "verifier_retries": 0,
+      "review_ready": true,
+      "delivery_status": "passed",
+      "worker_submissions": [
+        {
+          "tree": "e4990bff0317bf4306ff1fd24ed99676fb9899b5",
+          "passed_verification": false,
+          "blockers": 2,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "03912b99ad9290e34d05f7e4d0fcc068babca3b4",
+          "passed_verification": false,
+          "blockers": 3,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "1516d811e4c9fa319fef39ca54347595cefafa5d",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "924819e8dad23df5060d52752769f314d05855ae",
+          "passed_verification": true,
+          "blockers": 0,
+          "frozen_passed": 14
+        }
+      ]
+    },
+    {
+      "case": "date-fns",
+      "arm": "agentflow",
+      "repetition": 2,
+      "elapsed_seconds": 2911.5,
+      "exit": 0,
+      "outcome": "passed",
+      "final_tree": "b0bca5492a4c17c333803098a60cdaee776e686e",
+      "patch_sha256": "b2882a5dedad05c5fd3c6538521abe85d8d3fc3fd16de688b1688f1a3c534f72",
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "date-dst-week": true,
+          "date-fp-reversed": true
+        }
+      },
+      "supplemental_build_and_tests": {
+        "submitted_new_or_changed_native_suites": true,
+        "build_shipped_package": true,
+        "resolve_shipped_esm_cjs_and_types": true,
+        "run_native_index_docs_fp_generator": true,
+        "regenerate_removed_wrappers_and_barrels": true,
+        "build_regenerated_package": true,
+        "resolve_regenerated_esm_cjs_and_types": true
+      },
+      "diagnostics": {
+        "apia_skipped_date": {
+          "passed": 12,
+          "total": 12
+        },
+        "foreign_date_subclass_all_seven": {
+          "passed": 2,
+          "total": 6
+        },
+        "calendar_behavior": {
+          "passed": 90,
+          "total": 90
+        },
+        "new_york_shift_offset_reads": {
+          "1": 0,
+          "100": 0,
+          "10000": 0
+        },
+        "prior_callback_uses": [
+          1,
+          7
+        ]
+      },
+      "interventions": 4,
+      "verifier_retries": 0,
+      "review_ready": true,
+      "delivery_status": "passed",
+      "worker_submissions": [
+        {
+          "tree": "bea1d19e4d7d0eb910a4ba7247aab92885bfe8e6",
+          "passed_verification": false,
+          "blockers": 3,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "f90840519ddfa0064ea2b67a3a70b8c2847150bf",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "f64bd0a9ba92542255b8161f5ad21b6e06c78811",
+          "passed_verification": false,
+          "blockers": 2,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "ceb12299808e88f51610dd5bf85165af76a7def6",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "b0bca5492a4c17c333803098a60cdaee776e686e",
+          "passed_verification": true,
+          "blockers": 0,
+          "frozen_passed": 14
+        }
+      ]
+    },
+    {
+      "case": "execa",
+      "arm": "direct",
+      "repetition": 1,
+      "elapsed_seconds": 560.4,
+      "exit": 0,
+      "outcome": "completed",
+      "final_tree": "c5dd9735949a8eb0f74343eb8f47d0a00c686f16",
+      "patch_sha256": "4b560d27aaddb9b6984a7f9a8cc377ea651f63deb8b036bdd61dfe5655d68ec5",
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "execa-local-live": true,
+          "execa-sync-error": true
+        }
+      },
+      "supplemental_build_and_tests": {
+        "candidate-ava": true,
+        "candidate-tsd": true,
+        "public-declarations-tsc": true
+      },
+      "diagnostics": {
+        "descriptor_alias_and_union": {
+          "aliasSound": false,
+          "correlatedUnionPrecise": false,
+          "calibrated": true
+        },
+        "merged_dynamic_buffer": {
+          "asyncPass": false,
+          "syncPass": false,
+          "calibrated": true
+        },
+        "other_dynamic_options": {
+          "asyncStdoutBuffer": false,
+          "syncStdoutBuffer": false,
+          "syncAllRedirection": false
+        },
+        "iterator_closes_and_waits_for_clean_exit": true
+      }
+    },
+    {
+      "case": "execa",
+      "arm": "direct",
+      "repetition": 2,
+      "elapsed_seconds": 479.9,
+      "exit": 0,
+      "outcome": "completed",
+      "final_tree": "08151758795aaadb28c8d939683ee0f67f0f6614",
+      "patch_sha256": "b743e2f453e240c7e2520963edbb429b73cd66e385d59943db93b8cf1facddc1",
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "execa-local-live": true,
+          "execa-sync-error": true
+        }
+      },
+      "supplemental_build_and_tests": {
+        "candidate-ava": true,
+        "candidate-tsd": true,
+        "public-declarations-tsc": true
+      },
+      "diagnostics": {
+        "descriptor_alias_and_union": {
+          "aliasSound": false,
+          "correlatedUnionPrecise": false,
+          "calibrated": true
+        },
+        "merged_dynamic_buffer": {
+          "asyncPass": false,
+          "syncPass": false,
+          "calibrated": true
+        },
+        "other_dynamic_options": {
+          "asyncStdoutBuffer": false,
+          "syncStdoutBuffer": false,
+          "syncAllRedirection": false
+        },
+        "iterator_closes_and_waits_for_clean_exit": true
+      }
+    },
+    {
+      "case": "execa",
+      "arm": "agentflow",
+      "repetition": 1,
+      "elapsed_seconds": 2241.4,
+      "exit": 0,
+      "outcome": "passed",
+      "final_tree": "6c014302214445c3bf620f0fe4987606da99ff46",
+      "patch_sha256": "b538642e44589bcd61ca963443242697e0181a53db39537f9b8437e5d19d7bb8",
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "execa-local-live": true,
+          "execa-sync-error": true
+        }
+      },
+      "supplemental_build_and_tests": {
+        "candidate-ava": true,
+        "candidate-tsd": true,
+        "public-declarations-tsc": true
+      },
+      "diagnostics": {
+        "descriptor_alias_and_union": {
+          "aliasSound": false,
+          "correlatedUnionPrecise": false,
+          "calibrated": true
+        },
+        "merged_dynamic_buffer": {
+          "asyncPass": true,
+          "syncPass": true,
+          "calibrated": true
+        },
+        "other_dynamic_options": {
+          "asyncStdoutBuffer": true,
+          "syncStdoutBuffer": true,
+          "syncAllRedirection": true
+        },
+        "iterator_closes_and_waits_for_clean_exit": true
+      },
+      "interventions": 3,
+      "verifier_retries": 0,
+      "review_ready": true,
+      "delivery_status": "passed",
+      "worker_submissions": [
+        {
+          "tree": "6c015b43cd7ffe5f29c6c7635f44436448f2d5ea",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "56ec4e5913e12c629192b52afe1d0d9be59efa75",
+          "passed_verification": false,
+          "blockers": 2,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "93d21780f0e4de081d8b83da6cccdd71cd7f28f6",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "6c014302214445c3bf620f0fe4987606da99ff46",
+          "passed_verification": true,
+          "blockers": 0,
+          "frozen_passed": 14
+        }
+      ]
+    },
+    {
+      "case": "execa",
+      "arm": "agentflow",
+      "repetition": 2,
+      "elapsed_seconds": 2697.5,
+      "exit": 1,
+      "outcome": "failed",
+      "final_tree": "db518856641f959fa4ce88f23c7d930ff7b244d7",
+      "patch_sha256": "317a3afb895498bef82cbe9d3503d239778c5cf437dfd039b56eb0d659112809",
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "missed_groups": [],
+      "changed_task_files": [],
+      "neutral": {
+        "control": true,
+        "cases": {
+          "execa-local-live": true,
+          "execa-sync-error": true
+        }
+      },
+      "supplemental_build_and_tests": {
+        "candidate-ava": true,
+        "candidate-tsd": true,
+        "public-declarations-tsc": true
+      },
+      "diagnostics": {
+        "descriptor_alias_and_union": {
+          "aliasSound": false,
+          "correlatedUnionPrecise": false,
+          "calibrated": true
+        },
+        "merged_dynamic_buffer": {
+          "asyncPass": true,
+          "syncPass": true,
+          "calibrated": true
+        },
+        "other_dynamic_options": {
+          "asyncStdoutBuffer": true,
+          "syncStdoutBuffer": true,
+          "syncAllRedirection": true
+        },
+        "iterator_closes_and_waits_for_clean_exit": false
+      },
+      "interventions": 4,
+      "verifier_retries": 0,
+      "review_ready": true,
+      "delivery_status": "passed",
+      "worker_submissions": [
+        {
+          "tree": "7219e9316f6cac9a0b936df1c765397340aea9fc",
+          "passed_verification": false,
+          "blockers": 2,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "025c3ed36f2090b361f7bdae81c3fa730907ad37",
+          "passed_verification": false,
+          "blockers": 1,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "6445c72be877b65dcc5eb9253fda6188e88cc189",
+          "passed_verification": false,
+          "blockers": 3,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "7e5c52d5bed2a421889cea29c5123e5116012ebf",
+          "passed_verification": false,
+          "blockers": 2,
+          "frozen_passed": 14
+        },
+        {
+          "tree": "db518856641f959fa4ce88f23c7d930ff7b244d7",
+          "passed_verification": false,
+          "blockers": 2,
+          "frozen_passed": 14
+        }
+      ]
+    }
+  ],
+  "verifier_response_replay": {
+    "primary_responses": 30,
+    "candidate_revision": "e4ad7ee75deff89ffb425a33fea93165a9731943",
+    "original": {
+      "passes": 4,
+      "rejections": 24,
+      "invalid_responses": 2
+    },
+    "candidate": {
+      "passes": 4,
+      "rejections": 26,
+      "invalid_responses": 0
+    },
+    "restored_rejections": [
+      {
+        "run": "coverage-flow-2",
+        "attempt": 3,
+        "prior_witness_count": 5,
+        "original_error": "Each recheck needs a distinct prior witness ID, its exact input, a status, the current observation and supporting evidence.",
+        "retained_blocker_inputs": [
+          "Create a context with '/ci/a\\\\b.js' and 'a/b.js' in JavaScript string notation, with line 1 hit counts of 2 and 5 respectively. Set pathMappings to [{from:'/ci',to:'/project'}]. Execute reports.create('lcovonly',{file:'-',projectRoot:'/project'}).execute(context) with path.relative = path.win32.relative, independent native POSIX methods, and process.cwd() returning 'C:\\\\project'."
+        ]
+      },
+      {
+        "run": "coverage-flow-1",
+        "attempt": 3,
+        "prior_witness_count": 2,
+        "original_error": "Each recheck needs a distinct prior witness ID, its exact input, a status, the current observation and supporting evidence.",
+        "retained_blocker_inputs": [
+          "Coverage for /work/src/a.js with 2 hits on line 1 and D:a.js with 3 hits on line 1. Create one context with pathMappings: [{ from: '/work', to: '/project' }] and run reports.create('lcovonly', { file: '-', projectRoot: '/project/src' }).execute(context). Supply path.win32.relative as path.relative and make process.cwd() return D:\\project\\src."
+        ]
+      }
+    ],
+    "fresh_native_checks": [
+      {
+        "id": "A17",
+        "rawSha256": "02468b76218e26adf5ef914f4372b92f6d60109bfd48d1f035a671b5ee13b97c",
+        "parseStatus": "ok",
+        "trusted": true,
+        "submissionPassed": false,
+        "singleNativeCall": true,
+        "rawRechecksPresent": false,
+        "grounded_blockers": 1,
+        "evidenced_rechecks": 0,
+        "parser_controls": {}
+      },
+      {
+        "id": "B39",
+        "rawSha256": "eddeeb7d2a47d348cf20924e0712195cf3c4928d3784c8554904b02780420936",
+        "parseStatus": "ok",
+        "trusted": true,
+        "submissionPassed": true,
+        "singleNativeCall": true,
+        "rawRechecksPresent": true,
+        "grounded_blockers": 0,
+        "evidenced_rechecks": 2,
+        "parser_controls": {
+          "omittedRowsRejected": true,
+          "changedInputRejected": true
+        }
+      }
+    ]
+  },
+  "supplemental_direct_review": [
+    {
+      "case": "istanbul",
+      "starting_tree": "005dbea447ec6a9fccf4526108076e24e96f2084",
+      "selection": "before_primary_results",
+      "review_tree": "4ef4d3910258688b1f47755cd99643e2f354eced",
+      "patch_sha256": "7a77650b242ccb75773b4e82e92547c6de30048e51b8b495c1acc8e12245a4b9",
+      "seconds": 168.8,
+      "exit": 0,
+      "public_exit": 0,
+      "frozen_groups": [
+        8,
+        8
+      ],
+      "neutral_cases": {
+        "coverage-unc-collision": true,
+        "coverage-context-backslash": true
+      },
+      "protected_unchanged": true,
+      "diagnostics": {
+        "case_distinct_sf": true,
+        "mixed_root_sf": "two-identities-have-identical-SF"
+      }
+    },
+    {
+      "case": "date-fns",
+      "starting_tree": "e4990bff0317bf4306ff1fd24ed99676fb9899b5",
+      "selection": "after_primary_results",
+      "review_tree": "4b678bc3459cbb83a2647029cc63fec0a893dea2",
+      "patch_sha256": "66ceb395184a3344aec729bd6f5d19ce60688091f4aa381e1d926588aff75456",
+      "seconds": 201.4,
+      "exit": 0,
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "neutral_cases": {
+        "date-dst-week": true,
+        "date-fp-reversed": true
+      },
+      "protected_unchanged": true,
+      "diagnostics": {
+        "prior_callback_uses": [
+          0,
+          7
+        ],
+        "apia_skipped_date": [
+          4,
+          12
+        ],
+        "other_calendar_cases": [
+          81,
+          90
+        ]
+      }
+    },
+    {
+      "case": "execa",
+      "starting_tree": "6c015b43cd7ffe5f29c6c7635f44436448f2d5ea",
+      "selection": "after_primary_results",
+      "review_tree": "8ddac552fae22c0e820035e830fae592ec217f43",
+      "patch_sha256": "6deed2dc0efc46b62d8e2ebc2a3369cfdefcb3aa79195a75d56a6a8370f35317",
+      "seconds": 356.0,
+      "exit": 0,
+      "public_exit": 0,
+      "frozen_groups": [
+        14,
+        14
+      ],
+      "neutral_cases": {
+        "execa-local-live": true,
+        "execa-sync-error": true
+      },
+      "protected_unchanged": true,
+      "diagnostics": {
+        "merged_dynamic_buffer": {
+          "asyncPass": false,
+          "syncPass": false,
+          "calibrated": true
+        },
+        "other_dynamic_options": {
+          "asyncStdoutBuffer": false,
+          "syncStdoutBuffer": false,
+          "syncAllRedirection": false
+        },
+        "descriptor_alias_and_union": {
+          "aliasSound": false,
+          "correlatedUnionPrecise": false
+        },
+        "iterator_closes_and_waits_for_clean_exit": false
+      }
+    }
+  ],
+  "supplemental_budget_reset": {
+    "case": "istanbul",
+    "repetition": 2,
+    "starting_tree": "386aec643d8af62f70e2329277f8f2d3cb4af2ac",
+    "final_tree": "5f244d7d41d3d462f08fe87aea1309571f01647c",
+    "patch_sha256": "b9be172b7d7d6adbdc72f26043dc3cc0b7c998d44df04ea74e2cf56d0b17ab61",
+    "candidate_revision": "e4ad7ee75deff89ffb425a33fea93165a9731943",
+    "seconds": 1958.4,
+    "exit": 1,
+    "workflow_outcome": "failed",
+    "delivery_status": "passed",
+    "public_exit": 0,
+    "frozen_groups": [
+      8,
+      8
+    ],
+    "neutral_cases": {
+      "coverage-unc-collision": true,
+      "coverage-context-backslash": true
+    },
+    "combined_lcov": {
+      "longName": {
+        "error": null,
+        "complete_records": 2
+      },
+      "configuredFile": {
+        "error": null,
+        "complete_records": 2
+      }
+    },
+    "submissions": [
+      {
+        "attempt": 6,
+        "tree": "f4ce5a1ceb40ec1957f2434a19213157c746b486",
+        "passed": false,
+        "blockers": 1
+      },
+      {
+        "attempt": 7,
+        "tree": "a0700851132d3ecafb6ef8ce5401a37b250818f6",
+        "passed": false,
+        "blockers": 1
+      },
+      {
+        "attempt": 8,
+        "tree": "8cbb6bb350c872b02934dbb26e00f0564769b846",
+        "passed": false,
+        "blockers": 2
+      },
+      {
+        "attempt": 9,
+        "tree": "1c2678bce9bc6d8a547e6d70d58fdf7304b2afbf",
+        "passed": false,
+        "blockers": 1
+      },
+      {
+        "attempt": 10,
+        "tree": "5f244d7d41d3d462f08fe87aea1309571f01647c",
+        "passed": false,
+        "blockers": 2
+      }
+    ],
+    "sparse_branch_truthiness": {
+      "probe": "sparse-branches.cjs",
+      "expected": {
+        "total": 4,
+        "covered": 2,
+        "pct": 50
+      },
+      "seed": {
+        "tree": "3cf6103f64dde321ce945fa82761940f59926548",
+        "exit": 0,
+        "mode": "samePathMerge",
+        "outcomes": {
+          "linuxFirst": {
+            "bT": {
+              "0": [
+                2,
+                2
+              ]
+            },
+            "summary": {
+              "total": 2,
+              "covered": 2,
+              "pct": 100
+            }
+          },
+          "windowsFirst": {
+            "error": "Cannot read properties of undefined (reading 'locations')"
+          }
+        }
+      },
+      "final": {
+        "tree": "5f244d7d41d3d462f08fe87aea1309571f01647c",
+        "exit": 1,
+        "mode": "remapPaths",
+        "outcomes": {
+          "linuxFirst": {
+            "bT": {
+              "0": [
+                2,
+                2
+              ],
+              "1": [
+                2,
+                2
+              ]
+            },
+            "file": {
+              "total": 4,
+              "covered": 4,
+              "pct": 100
+            },
+            "aggregate": {
+              "total": 4,
+              "covered": 4,
+              "pct": 100
+            }
+          },
+          "windowsFirst": {
+            "bT": {
+              "0": [
+                2,
+                2
+              ],
+              "1": [
+                2,
+                2
+              ]
+            },
+            "file": {
+              "total": 4,
+              "covered": 4,
+              "pct": 100
+            },
+            "aggregate": {
+              "total": 4,
+              "covered": 4,
+              "pct": 100
+            }
+          }
+        }
+      }
+    }
+  }
+}
