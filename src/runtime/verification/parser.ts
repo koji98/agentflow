@@ -204,10 +204,8 @@ export function parseOutcomeVerificationResponse(
   }
 
   let findings: OutcomeVerificationFinding[];
-  let rechecks: WitnessRecheck[];
   try {
     findings = rawFindings.map((entry, index) => parseFinding(entry, index, requirements));
-    rechecks = parseRechecks(parsed.rechecks, priorWitnesses, parsed.passed);
   } catch (error) {
     return {
       ok: false,
@@ -226,9 +224,25 @@ export function parseOutcomeVerificationResponse(
     };
   }
 
+  let rechecks: WitnessRecheck[] = [];
+  let mode = candidate.mode;
+  try {
+    rechecks = parseRechecks(parsed.rechecks, priorWitnesses, parsed.passed);
+  } catch (error) {
+    if (parsed.passed) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+        raw_excerpt: buildRawExcerpt(rawResponse)
+      };
+    }
+    // The validated blockers establish rejection independently of these optional rechecks.
+    mode = "recovered";
+  }
+
   return {
     ok: true,
-    mode: candidate.mode,
+    mode,
     data: {
       passed: parsed.passed,
       summary: parsed.summary.trim(),

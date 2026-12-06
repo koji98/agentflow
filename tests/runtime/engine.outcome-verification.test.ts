@@ -761,6 +761,57 @@ describe("runtime engine outcome verification", () => {
             await rm(root, { recursive: true, force: true });
         }
     });
+    it("keeps old and new witnesses for the next repair when a rejection misquotes a prior input", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-rejected-repair-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = makeAgentGraph("rejected-repair");
+            graph.supervision.max_total_interventions = 2;
+            const inputs = ["plain label", String.raw`a\b`, "repeated  spaces"];
+            const blockers = inputs.map(input => ({
+                severity: "blocker", category: "incorrect_output", evidence: `Label ${input} changed in the output.`,
+                recommendation: "Preserve the original label.", witness: witness(input, input, "changed label")
+            }));
+            const checks = inputs.map((input, i) => recheck(`W${i + 1}`, input));
+            let workers = 0;
+            let verifiers = 0;
+            let handoff: unknown;
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "supervisor_evidence") {
+                    return { status: "passed", exitCode: 0, outputJson: { confidence: "high", authority_findings: [] } };
+                }
+                if (invocation.promptKind === "outcome_verification") {
+                    verifiers++;
+                    if (workers === 1) return harnessOk(invocation, fencedJson({
+                        passed: false, summary: "Two labels changed.", findings: blockers.slice(0, 2)
+                    }));
+                    if (workers === 2) return harnessOk(invocation, fencedJson({
+                        passed: false, summary: "Repeated spaces collapse.", findings: [blockers[2]],
+                        rechecks: [checks[0], recheck("W2", String.raw`a\\b`)]
+                    }));
+                    return harnessOk(invocation, passingVerification("All three labels are preserved.", checks));
+                }
+                workers++;
+                if (workers === 3) {
+                    handoff = JSON.parse(await readFile(join(dirname(invocation.contextManifestPath!), "repair-witnesses.json"), "utf8"));
+                }
+                return harnessOk(invocation);
+            });
+            const run = await runCompiledGraph({ run_root: join(root, "run"), compiled_graph: graph,
+                repo_sources: { main: repo }, harnesses: { "codex-cli": harness } });
+            expect(run.outcome).toBe("passed");
+            expect([workers, verifiers]).toEqual([3, 3]);
+            expect(handoff).toEqual({ current_node: blockers.map((b, i) => ({ ...b.witness, id: `W${i + 1}` })) });
+            const rejection = run.attempts[1]!.metadata.outcome_verification;
+            expect(rejection).toMatchObject({ passed: false, blockers: [blockers[2]],
+                verifier_metadata: { parse_status: "recovered", attempt_count: 1 } });
+            expect(rejection).not.toHaveProperty("rechecks");
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
     it("fails closed when a repair verifier tests only a neighboring input, and preserves the original across resume", async () => {
         const root = await mkdtemp(join(tmpdir(), "agentflow-witness-"));
         try {

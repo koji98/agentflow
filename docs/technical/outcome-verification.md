@@ -94,11 +94,13 @@ Every model-reported blocker needs a witness. The criterion quotes an authored a
 
 A passing repair also returns a `rechecks` array. Each record gives the original `id`, the `input` actually inspected, a `status`, the current `observed` result, and supporting `evidence`. A case can be `satisfied`, `still_failing`, or `out_of_scope`. The last requires evidence that the authored contract excludes the original expectation. The verifier can repeat a safe, read-only probe or inspect an independent artifact or receipt covering that same input. Witness text never launches a command. The parser checks identity, exact input, evidence presence and consistency. The fresh verifier judges the substance of the cited evidence. First-attempt passes require only `passed`, `summary` and `findings`.
 
+On a rejection, rechecks are optional. The runtime carries every prior witness and each distinct new blocker witness into the next repair. It records valid rechecks as evidence for that attempt. If any supplied recheck is invalid, the parser discards the entire recheck array and records `parse_status: recovered` for the otherwise valid rejection. The worker receives the blocker findings from that verifier call.
+
 The parser tolerates the JSON block being surrounded by an opening or closing fence and recovers from missing fences. It rejects:
 
 - Prose-only responses with no JSON.
-- JSON that does not validate against the schema (wrong types, missing required fields, invalid `severity` values).
-- A failed verdict without blockers, a pass with blockers, or a pass without a distinct, evidenced recheck of each original input. A missing recheck or a replacement input triggers a verifier retry.
+- Invalid core fields, such as a non-boolean `passed`, an empty `summary` or a finding with an invalid `severity`.
+- A failed verdict without blockers, a pass with blockers, or a pass without a distinct, evidenced recheck resolving each original input. A missing, substituted or still-failing case on a pass triggers a verifier retry.
 
 After a launch failure, an unsuccessful exit, or an unreadable verdict, the runtime can call the verifier again with the same prompt. Each call has its own output directory. The runtime allows up to three calls, waiting 250 ms before the second and 1 s before the third. Each call gets the smaller of its configured timeout (capped at 600 s) and the remaining allowance. The allowance for all calls and waits is twice that capped timeout plus 250 ms. Process shutdown and file writes can take additional time. Cancellation, a typed authority request, or a harness reporting an unavailable or unsupported configuration ends local retries immediately.
 

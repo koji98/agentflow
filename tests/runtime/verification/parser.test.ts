@@ -147,6 +147,39 @@ describe("original failure witnesses", () => {
   const retry = (rechecks: unknown) => parseOutcomeVerificationResponse(
     JSON.stringify({ passed: true, summary: "Repair tested.", findings: [], rechecks }), requirements, [original]
   );
+  const blocker = { severity: "blocker", category: "incorrect_output", evidence: "f(-2) returned -1.",
+    recommendation: "Return zero for negative inputs.", witness };
+  const rejection = { passed: false, summary: "Negative input still fails.", findings: [blocker] };
+
+  it("recovers a witnessed rejection while dropping the entire invalid recheck batch", () => {
+    const second = { ...original, id: "W2", input: String.raw`foo\bar` };
+    const mistyped = { ...check, id: second.id, input: String.raw`foo\\bar` };
+    for (const rechecks of [[check, mistyped], [check, check], { W1: check }]) {
+      const raw = ["```json", JSON.stringify({ ...rejection, rechecks }), "```"].join("\n");
+      expect(parseOutcomeVerificationResponse(raw, requirements, [original, second])).toEqual({
+        ok: true, mode: "recovered", data: { ...rejection, blockers: [blocker] }
+      });
+    }
+  });
+
+  it("keeps valid optional rechecks on a witnessed rejection", () => {
+    const second = { ...original, id: "W2", input: "--from x" };
+    const failedCheck = { ...check, status: "still_failing", observed: "usage error", evidence: "CLI exited with status 2." };
+    const raw = ["```json", JSON.stringify({ ...rejection, rechecks: [failedCheck] }), "```"].join("\n");
+    expect(parseOutcomeVerificationResponse(raw, requirements, [original, second]))
+      .toMatchObject({ ok: true, mode: "ok", data: { ...rejection, rechecks: [failedCheck] } });
+  });
+
+  it("requires a consistent verdict and valid findings even when rechecks are malformed", () => {
+    for (const verdict of [
+      { ...rejection, findings: [] }, { ...rejection, findings: [blocker, { ...blocker, evidence: "" }] },
+      { ...rejection, findings: [{ ...blocker, witness: { ...witness, criterion: "New rule." } }] },
+      { ...rejection, passed: true }
+    ]) {
+      const raw = JSON.stringify({ ...verdict, rechecks: "invalid" });
+      expect(parseOutcomeVerificationResponse(raw, requirements, [original]).ok).toBe(false);
+    }
+  });
 
   it("requires a concrete blocker tied to an existing requirement", () => {
     for (const bad of [undefined, { ...witness, criterion: "A newly suggested improvement." }, { ...witness, observed: "" }]) {
