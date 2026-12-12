@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import type { AuthoredGraphDocument } from "../../src/graph/authored.js";
@@ -40,7 +40,7 @@ function harnessOk(invocation: AgentInvocation, lastMessage = "agent done"): Awa
         transcript: { last_message: lastMessage }
     };
 }
-function buildHarness(): HarnessAdapter {
+function buildHarness(override?: (invocation: AgentInvocation) => Promise<Awaited<ReturnType<HarnessAdapter["run"]>> | undefined>): HarnessAdapter {
     const deliveryHarness = createPassingDeliveryHarness("codex-cli");
     return {
         kind: "codex-cli",
@@ -58,6 +58,8 @@ function buildHarness(): HarnessAdapter {
                     confidence: "high"
                 }));
             }
+            const resultOverride = await override?.(invocation);
+            if (resultOverride) return resultOverride;
             if (invocation.promptKind === "outcome_verification") {
                 return harnessOk(invocation, [
                     "```json",
@@ -262,6 +264,106 @@ describe("managed supervision monitoring", () => {
                 phase?: string;
             }).phase === "repeat_exhausted")).toBe(false);
         await rm(tempRoot, { recursive: true, force: true });
+    });
+    it.each([
+        { scenario: "a repeated input with rewritten findings", recurring: true, gateRetries: false },
+        { scenario: "distinct inputs under the same requirement", recurring: false, gateRetries: false },
+        { scenario: "a scorecard failure after the worker passed verification", recurring: false, gateRetries: true }
+    ])("carries failed Deep Work cases forward with $scenario", async ({ recurring, gateRetries }) => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-managed-verifier-stall-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const requirement = "The report retains all fields in each exported row.";
+            const graph = compileGraph({
+                version: "1", graph_id: "managed-verifier-stall",
+                intent: { goal: "Export a complete report.", acceptance_criteria: [requirement] },
+                repos: { main: { path: "." } },
+                defaults: { launch_profile: "default", workspace_backend: "inplace" },
+                profiles: {
+                    default: { harness: "codex-cli", sandbox: "workspace-write" },
+                    supervisor: { harness: "codex-cli", sandbox: "read-only" }
+                },
+                supervision: { profile: "supervisor", max_total_interventions: 3 },
+                graph: { type: "sequence", id: "root", steps: [{
+                    type: "pattern_deep_work", id: "export_report", runtime: { repo: "main" },
+                    completion: { max_cycles: 4, pass_threshold: 1, criteria: [
+                        { id: "smoke", kind: "command", command: gateRetries ? "test -f report-ready" : "exit 0", required: true, weight: 1 }
+                    ] }
+                }] }
+            });
+            const cases = [
+                { input: "Export a row with an empty middle field.", evidence: "The formatter dropped the blank column." },
+                { input: "Export a row with an empty first field.", evidence: "The row lost its leading cell." },
+                { input: "Export a row with an empty final field.", evidence: "The trailing cell is missing from the output." }
+            ];
+            const rewrittenObservations = [
+                "The formatter dropped the blank column.",
+                "The blank cell in the middle disappeared.",
+                "The exported row skipped its empty second field."
+            ];
+            const replayedCases: string[][] = [];
+            let verdictCount = 0;
+            const harness = buildHarness(async invocation => {
+                if (invocation.managedPrompt?.phase === "execute") {
+                    const path = join(dirname(invocation.contextManifestPath!), "repair-witnesses.json");
+                    const handoff = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+                        if (error.code !== "ENOENT") throw error;
+                        return undefined;
+                    });
+                    replayedCases.push(handoff ? JSON.parse(handoff).current_node.map((row: { input: string }) => row.input) : []);
+                    if (gateRetries && verdictCount === 2) await writeFile(join(repo, "report-ready"), "ready\n");
+                }
+                if (invocation.promptKind !== "outcome_verification" || !invocation.executionId.includes("__generate_validate__")) return;
+                const round = verdictCount++;
+                if (!recurring && round >= (gateRetries ? 1 : 2)) {
+                    return harnessOk(invocation, JSON.stringify({
+                        passed: true,
+                        summary: "The recorded export cases pass.",
+                        findings: [],
+                        rechecks: cases.slice(0, gateRetries ? 1 : 2).map((item, index) => ({
+                            id: `W${index + 1}`, input: item.input, status: "satisfied",
+                            observed: "The expected report content is present.", evidence: "The export fixture passed."
+                        }))
+                    }));
+                }
+                const example = cases[round % cases.length]!;
+                const evidence = recurring ? rewrittenObservations[round % rewrittenObservations.length]! : example.evidence;
+                return harnessOk(invocation, JSON.stringify({
+                    passed: false,
+                    summary: evidence,
+                    findings: [{
+                        severity: "blocker",
+                        category: recurring && round % 2 ? "formatting_error" : "incorrect_output",
+                        evidence,
+                        recommendation: "Preserve empty fields in the exported row.",
+                        witness: {
+                            criterion: requirement, input: recurring ? cases[0]!.input : example.input,
+                            expected: "Every field remains in its original position.",
+                            observed: evidence
+                        }
+                    }]
+                }));
+            });
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness }
+            });
+            expect(run.outcome).toBe(recurring ? "failed" : "passed");
+            expect(run.events.filter(event => event.type === "repeat.iteration.started")).toHaveLength(recurring ? 2 : 3);
+            expect(run.events.filter(event => event.type === "supervisor.retry_scheduled")).toHaveLength(recurring ? 1 : 0);
+            const priorInputs = cases.slice(0, recurring || gateRetries ? 1 : 2).map(example => example.input);
+            expect(replayedCases).toEqual([[], [cases[0]!.input], priorInputs]);
+            if (!recurring) expect(run.state.repair_witnesses).toBeUndefined();
+            const verdictPrompt = await readFile(join(
+                run.attempts.filter(attempt => attempt.authored_id.endsWith("__generate_validate")).at(-1)!.execution_dir,
+                "human-debug", "verifier", "prompt.md"
+            ), "utf8");
+            for (const input of priorInputs) expect(verdictPrompt).toContain(input);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
     });
     it("emits managed completion evidence and invokes supervisor when a deep-work loop exhausts", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-managed-supervision-"));
