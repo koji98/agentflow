@@ -21,11 +21,9 @@ import {
 import { writePromptDiagnostics } from "./prompt_diagnostics.js";
 import {
   buildHarnessSpawnEnv,
-  collectMissingHarnessBinaryDiagnostics,
-  normalizeHarnessLaunchError,
+  commandAvailable,
   renderHarnessPrompt,
   deriveHarnessExecutionRoot,
-  resolveCliBinary,
   type AgentInvocation,
   type HarnessAdapter,
   type HarnessResult
@@ -33,6 +31,10 @@ import {
 
 export interface CodexCliHarnessOptions {
   binary?: string;
+}
+
+export function resolveCodexBinary(environment: NodeJS.ProcessEnv = process.env): string {
+  return environment.AGENTFLOW_CODEX_CLI_BIN?.trim() || "codex";
 }
 
 function parseJsonRecord(value: string | undefined): Record<string, unknown> | undefined {
@@ -409,17 +411,14 @@ export function createCodexCliHarness(
   options: CodexCliHarnessOptions = {}
 ): HarnessAdapter {
   const activeProcesses = new Map<string, AbortController>();
-  const binary = resolveCliBinary(options.binary, "AGENTFLOW_CODEX_CLI_BIN", "codex");
+  const binary = options.binary?.trim() || resolveCodexBinary();
+  const missingBinary = `codex-cli harness binary "${binary}" is unavailable. Install it on PATH or set AGENTFLOW_CODEX_CLI_BIN.`;
 
   return {
     kind: "codex-cli",
     capabilities: getHarnessCapabilities("codex-cli")!,
     checkReadiness() {
-      return collectMissingHarnessBinaryDiagnostics(
-        "codex-cli",
-        binary,
-        "AGENTFLOW_CODEX_CLI_BIN"
-      );
+      return commandAvailable(binary) ? [] : [missingBinary];
     },
     async run(invocation: AgentInvocation): Promise<HarnessResult> {
       await mkdir(invocation.outputDir, { recursive: true });
@@ -491,7 +490,7 @@ export function createCodexCliHarness(
         child.stdin.on("error", error => diagnostics.write(Buffer.from(`\n[codex-cli stdin error] ${error.message}\n`)));
         try {
           const code = await new Promise<number | null>((resolve, reject) => {
-            child.once("error", error => reject(normalizeHarnessLaunchError(error, "codex-cli", binary, "AGENTFLOW_CODEX_CLI_BIN")));
+            child.once("error", (error: NodeJS.ErrnoException) => reject(error.code === "ENOENT" ? new Error(missingBinary) : error));
             child.once("close", resolve);
             child.stdin.end(threadId ? continuationPrompt : prompt);
           });

@@ -510,88 +510,26 @@ describe("graph validation", () => {
             })
         ]));
     });
-    it("rejects harness-specific config that does not match the effective harness", async () => {
+    it("rejects unsupported harnesses and config sections even when the launch profile is valid", async () => {
         const diagnostics = await validateGraph({
             version: "1",
-            graph_id: "wrong-harness-config",
+            graph_id: "unsupported-profiles",
             intent: TEST_INTENT,
-            repos: {
-                main: {
-                    path: "."
-                }
-            },
-            defaults: {
-                launch_profile: "default"
-            },
             profiles: {
-                default: {
-                    harness: "codex-cli",
-                    harness_config: {
-                        cursor: {
-                            config: {
-                                editor: {
-                                    vimMode: true
-                                }
-                            }
-                        }
-                    }
-                },
-                cursor_worker: {
-                    harness: "cursor-cli",
-                    harness_config: {
-                        codex: {
-                            mcp_servers: {
-                                docs: {
-                                    command: "docs-server"
-                                }
-                            }
-                        }
-                    }
-                },
-                inherited_codex: {
-                    harness_config: {
-                        cursor: {
-                            permissions: {
-                                allow: ["Shell(npm test)"]
-                            }
-                        }
-                    }
-                }
+                default: { harness: "codex-cli" },
+                worker: { harness: "other-cli" },
+                supervisor: { harness: "other-cli" },
+                inherited: { harness_config: { other: {} } }
             },
             graph: {
-                type: "sequence",
-                id: "root",
-                steps: [
-                    {
-                        type: "agent",
-                        id: "cursor_agent",
-                        runtime: {
-                            profile: "cursor_worker"
-                        }
-                    },
-                    {
-                        type: "agent",
-                        id: "inherited_agent",
-                        runtime: {
-                            profile: "inherited_codex"
-                        }
-                    }
-                ]
+                type: "sequence", id: "root",
+                steps: [{ type: "agent", id: "work", runtime: { profile: "worker" } }]
             }
         });
         expect(diagnostics).toEqual(expect.arrayContaining([
-            {
-                path: "$.profiles.default.harness_config.cursor",
-                message: 'Profile "default" resolves to harness "codex-cli" and cannot declare cursor harness config.'
-            },
-            {
-                path: "$.profiles.cursor_worker.harness_config.codex",
-                message: 'Profile "cursor_worker" resolves to harness "cursor-cli" and cannot declare codex harness config.'
-            },
-            {
-                path: "$.profiles.inherited_codex.harness_config.cursor",
-                message: 'Profile "inherited_codex" resolves to harness "codex-cli" and cannot declare cursor harness config.'
-            }
+            { path: "$.profiles.worker.harness", message: "Expected one of: codex-cli." },
+            { path: "$.profiles.supervisor.harness", message: "Expected one of: codex-cli." },
+            { path: "$.profiles.inherited.harness_config.other", message: 'Unknown field "other" is not part of the graph contract.' }
         ]));
     });
     it("rejects input paths and cwd values that escape the repo or workspace root", async () => {
@@ -808,7 +746,7 @@ describe("graph validation", () => {
             intent: TEST_INTENT,
             repos: { main: { path: "." } },
             defaults: { launch_profile: "default" },
-            profiles: { default: { harness: "cursor-cli", sandbox: "read-only" } },
+            profiles: { default: { harness: "codex-cli", sandbox: "read-only" } },
             graph: {
                 type: "sequence",
                 id: "root",
@@ -846,7 +784,7 @@ describe("graph validation", () => {
             intent: TEST_INTENT,
             repos: { main: { path: "." } },
             defaults: { launch_profile: "default" },
-            profiles: { default: { harness: "cursor-cli", sandbox: "read-only" } },
+            profiles: { default: { harness: "codex-cli", sandbox: "read-only" } },
             graph: {
                 type: "sequence",
                 id: "root",
@@ -865,118 +803,6 @@ describe("graph validation", () => {
         });
         const sandboxDiagnostics = diagnostics.filter((diagnostic) => /read-only sandbox/i.test(diagnostic.message));
         expect(sandboxDiagnostics).toEqual([]);
-    });
-    it("rejects reasoning_effort on Cursor profiles and nodes", async () => {
-        const diagnostics = await validateGraph({
-            version: "1",
-            graph_id: "cursor-reasoning-effort",
-            intent: TEST_INTENT,
-            repos: { main: { path: "." } },
-            defaults: { launch_profile: "default" },
-            profiles: {
-                default: {
-                    harness: "cursor-cli",
-                    model: "gpt-5.5-extra-high",
-                    reasoning_effort: "high",
-                    ai_check_defaults: {
-                        reasoning_effort: "low"
-                    }
-                }
-            },
-            graph: {
-                type: "sequence",
-                id: "root",
-                steps: [
-                    {
-                        type: "agent",
-                        id: "implement",
-                        intent: {
-                            goal: "Implement the change.",
-                            acceptance_criteria: ["The node satisfies its acceptance criteria."],
-                            constraints: []
-                        },
-                        reasoning_effort: "medium"
-                    },
-                    {
-                        type: "check",
-                        id: "judge",
-                        check_kind: "ai",
-                        intent: {
-                            goal: "Judge the current state.",
-                            acceptance_criteria: ["The node satisfies its acceptance criteria."],
-                            constraints: []
-                        },
-                        reasoning_effort: "high"
-                    }
-                ]
-            }
-        });
-        expect(diagnostics).toEqual(expect.arrayContaining([
-            expect.objectContaining({
-                path: "$.profiles.default.reasoning_effort",
-                message: expect.stringMatching(/Cursor profile.*model ids encode reasoning effort/i)
-            }),
-            expect.objectContaining({
-                path: "$.profiles.default.ai_check_defaults.reasoning_effort",
-                message: expect.stringMatching(/Cursor profile.*ai_check_defaults\.reasoning_effort.*model ids encode reasoning effort/i)
-            }),
-            expect.objectContaining({
-                path: "$.graph.steps[0].reasoning_effort",
-                message: expect.stringMatching(/Cursor node "implement".*model ids encode reasoning effort/i)
-            }),
-            expect.objectContaining({
-                path: "$.graph.steps[1].reasoning_effort",
-                message: expect.stringMatching(/Cursor node "judge".*model ids encode reasoning effort/i)
-            })
-        ]));
-    });
-    it("rejects reasoning_effort inherited by a Cursor launch profile", async () => {
-        const diagnostics = await validateGraph({
-            version: "1",
-            graph_id: "cursor-inherited-reasoning-effort",
-            intent: TEST_INTENT,
-            repos: {
-                main: {
-                    path: "."
-                }
-            },
-            defaults: {
-                launch_profile: "cursor"
-            },
-            profiles: {
-                cursor: {
-                    harness: "cursor-cli",
-                    model: "auto"
-                },
-                node_defaults: {
-                    reasoning_effort: "high"
-                }
-            },
-            graph: {
-                type: "sequence",
-                id: "root",
-                steps: [
-                    {
-                        type: "agent",
-                        id: "implement",
-                        intent: {
-                            goal: "Implement the change.",
-                            acceptance_criteria: ["The node satisfies its acceptance criteria."],
-                            constraints: []
-                        },
-                        runtime: {
-                            profile: "node_defaults"
-                        }
-                    }
-                ]
-            }
-        });
-        expect(diagnostics).toEqual(expect.arrayContaining([
-            expect.objectContaining({
-                path: "$.profiles.node_defaults.reasoning_effort",
-                message: expect.stringMatching(/Cursor profile.*reasoning_effort/i)
-            })
-        ]));
     });
     it("does not require a harness for exec-only graphs", async () => {
         const diagnostics = await validateGraph({

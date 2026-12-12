@@ -44,7 +44,7 @@ Use this skill for `agentflow eval`. Use `agentflow-authoring` for graph authori
 9. Run repeated trials with `agentflow eval run <suite> --variant <id|all> --scenario <id|all> --trials <n> --eval-root <path> --concurrency <n>`.
 10. Start review from `report.md` and `benchmark.json`, then inspect failed trial scorecards and trace packets.
 11. Classify failures as product outcome, pattern fit, prompt/objective distortion, verifier substrate, recovery policy, context/evidence quality, or grader signal before changing prompts or patterns.
-12. For repo validation, run `node scripts/validate-real-evals.mjs --harness codex-cli` when real Codex CLI behavior matters.
+12. Run `npm run validate:real-evals` when validation needs the installed Codex CLI.
 
 ## Authoring Posture
 

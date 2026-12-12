@@ -1,14 +1,14 @@
 # Scope
 
-Agentflow v1 is the supervised runtime for delegating substantial coding work to external agent harnesses without losing intent, evidence, or reviewability.
+Agentflow v1 supervises large coding projects delegated to Codex CLI. The approved graph sets the intent, and the delivery package shows the evidence that supports review.
 
 Agentflow v1 is not an always-on agent service. It is not an event-driven daemon, queue, issue watcher, autonomous PR factory, remote devbox, or background monitor. Operators launch, inspect, resume, and evaluate explicit graph runs through the CLI; external schedulers or integrations may invoke those commands, but they are outside the v1 product contract.
 
 The product surface is intentionally centered on four layers:
 
 1. Authored intent: a graph that states goal, constraints, acceptance criteria, repos, profiles, tools, and outcome nodes.
-2. Compiled contract: normalized primitive runtime nodes with explicit control flow, context dependencies, artifact contracts, harness selection, and tool policy.
-3. Supervised execution: local execution through Codex CLI, Cursor CLI, deterministic checks, semantic checks, plugin-bundled tools, durable events, bounded action budgets, and visible interventions.
+2. Compiled contract: normalized primitive runtime nodes with explicit control flow, context dependencies, artifact contracts, Codex profiles, and tool policy.
+3. Supervised execution: local execution through Codex CLI, deterministic checks, semantic checks, plugin-bundled tools, durable events, bounded action budgets, and visible interventions.
 4. Delivery package: review artifacts that summarize what happened, what changed, what evidence exists, where risk remains, what the supervisor did, and which files are human-facing versus resume/audit/debug state.
 
 Agentflow also ships an offline eval surface for confidence in workflows. `agentflow eval` is not a graph layer and does not alter the graph contract. It runs normal graphs from local v1 eval suites, records traces and trajectories, applies required criteria and quality criteria, supports deterministic environment simulation, and writes benchmark artifacts for capability and regression evaluation.
@@ -16,7 +16,7 @@ Agentflow also ships an offline eval surface for confidence in workflows. `agent
 ## Canonical Surfaces
 
 - Authored graphs use version `"1"`.
-- Harness adapters are `codex-cli` and `cursor-cli`.
+- The execution harness is Codex CLI. Set `harness` to `"codex-cli"` in graph profiles.
 - Workspace backends are `inplace` and `worktree`.
 - Executable node kinds are `agent`, `exec`, `check`, and `checkpoint`.
 - Container node kinds are `sequence`, `parallel`, and `repeat`.
@@ -46,7 +46,7 @@ Required behavior:
 - validate authored and compiled contracts before launch, including standard authoring review warnings
 - run only compiled primitive nodes
 - materialize pointer-only runtime context state and preserve provenance
-- enforce sandbox, timeout, env, workspace, and tool constraints consistently for Codex CLI and Cursor CLI
+- enforce sandbox, timeout, environment, workspace, and tool constraints on Codex workers
 - record supervisor decisions and interventions durably
 - preserve run state for inspection and resume
 - distinguish planned checkpoint gates from supervisor authority pauses in validation, operations, and delivery evidence

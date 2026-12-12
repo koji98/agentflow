@@ -297,13 +297,10 @@ describe("context resolution", () => {
         const repoDir = join(tempRoot, "repo");
         const upstreamDir = join(tempRoot, "upstream");
         await mkdir(repoDir, { recursive: true });
-        await mkdir(join(repoDir, ".cursor", "rules"), { recursive: true });
         await mkdir(upstreamDir, { recursive: true });
         await mkdir(resolveExecutionArtifactsDirectory(upstreamDir), { recursive: true });
         await writeFile(join(repoDir, "src.txt"), "source file\n");
         await writeFile(join(repoDir, "note.txt"), "operator note\n");
-        await writeFile(join(repoDir, "AGENTS.md"), "Follow repo instructions.\n");
-        await writeFile(join(repoDir, ".cursor", "rules", "review.mdc"), "Review rule.\n");
         await mkdir(join(upstreamDir, "context"), { recursive: true });
         await writeFile(join(upstreamDir, "context", "manifest.md"), "# Manifest\n");
         await writeFile(join(upstreamDir, "result.json"), JSON.stringify({ passed: true }));
@@ -647,6 +644,8 @@ describe("context resolution", () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-repeat-history-first-"));
         const repoDir = join(tempRoot, "repo");
         await mkdir(repoDir, { recursive: true });
+        await writeFile(join(repoDir, "AGENTS.md"), "Follow repo instructions.\n");
+        await writeFile(join(repoDir, "AGENTS.override.md"), "Review rule.\n");
         const graph = compileGraph({
             version: "1",
             graph_id: "repeat-history-first",
@@ -714,6 +713,11 @@ describe("context resolution", () => {
             },
             attempts
         });
+        const provenance = JSON.parse(await readFile(resolved.provenance_path, "utf8"));
+        expect(provenance.harness_instructions.files).toEqual([
+            expect.objectContaining({ path: "AGENTS.override.md", digest: expect.any(String) }),
+            expect.objectContaining({ path: "AGENTS.md", digest: expect.any(String) })
+        ]);
         expect(resolved.packet.materials.find((item) => item.key === "repeat_history")).toBeUndefined();
         expect(resolved.packet.omitted).toEqual(expect.arrayContaining([
             expect.objectContaining({

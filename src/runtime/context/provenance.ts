@@ -8,7 +8,6 @@ import type {
   ContextDigestEntry,
   ContextHarnessInstructionProvenance
 } from "./packet.js";
-import { walkRelativeFilesSorted } from "./repo_files.js";
 
 interface CachedHarnessInstructionSet {
   files: ContextDigestEntry[];
@@ -41,7 +40,7 @@ async function collectHarnessInstructionFiles(
   }
 
   const files: ContextDigestEntry[] = [];
-  const fixedRelativePaths = ["AGENTS.md", "CLAUDE.md", ".cursorrules"];
+  const fixedRelativePaths = ["AGENTS.override.md", "AGENTS.md"];
 
   for (const relativePath of fixedRelativePaths) {
     const absolutePath = join(repoRoot, relativePath);
@@ -54,20 +53,6 @@ async function collectHarnessInstructionFiles(
       path: normalizeRelativePath(relativePath),
       digest: await digestFile(absolutePath, cache.file_digests)
     });
-  }
-
-  const cursorRulesRoot = join(repoRoot, ".cursor", "rules");
-
-  if (await pathExists(cursorRulesRoot)) {
-    const relativeFiles = await walkRelativeFilesSorted(cursorRulesRoot);
-
-    for (const relativePath of relativeFiles) {
-      const repoRelativePath = normalizeRelativePath(join(".cursor", "rules", relativePath));
-      files.push({
-        path: repoRelativePath,
-        digest: await digestFile(join(cursorRulesRoot, relativePath), cache.file_digests)
-      });
-    }
   }
 
   const instructionSet =

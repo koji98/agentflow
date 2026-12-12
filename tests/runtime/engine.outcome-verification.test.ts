@@ -271,7 +271,7 @@ describe("runtime engine outcome verification", () => {
                             next_step: states.length === 1 ? "Finish the body." : "Correct the missing last line.",
                             validation: "Read the complete body before the readiness gate." } } : {})
                     };
-                    return { ...harnessOk(invocation, JSON.stringify(decision)), outputJson: { type: "result", result: JSON.stringify(decision) } };
+                    return harnessOk(invocation, JSON.stringify(decision));
                 }
                 if (invocation.promptKind === "agent") {
                     workers.push(invocation);

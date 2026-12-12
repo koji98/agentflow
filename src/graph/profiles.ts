@@ -6,8 +6,7 @@ import type {
   GraphProfile,
   HarnessConfig,
   HarnessIsolationMode,
-  CodexHarnessConfig,
-  CursorHarnessConfig,
+  CodexHarnessConfig
 } from "./authored.js";
 import type {
   GraphDiagnostic,
@@ -16,7 +15,6 @@ import type {
   SandboxMode,
   WorkspaceBackend
 } from "./schema.js";
-import { getHarnessCapabilities } from "./harness_capabilities.js";
 import { workspaceBackends } from "./schema.js";
 
 export interface EffectiveHarnessConfig extends Omit<HarnessConfig, "isolation"> {
@@ -120,177 +118,25 @@ function mergeCodexHarnessConfig(
   };
 }
 
-function mergeCursorPermissions(
-  base: CursorHarnessConfig["permissions"] | undefined,
-  overlay: CursorHarnessConfig["permissions"] | undefined
-): CursorHarnessConfig["permissions"] | undefined {
-  if (!base && !overlay) {
-    return undefined;
-  }
-
-  return {
-    ...(overlay?.allow ?? base?.allow ? { allow: overlay?.allow ?? base?.allow ?? [] } : {}),
-    ...(overlay?.deny ?? base?.deny ? { deny: overlay?.deny ?? base?.deny ?? [] } : {})
-  };
-}
-
-function mergeOptionalStringArrays(
-  base: string[] | undefined,
-  overlay: string[] | undefined
-): string[] | undefined {
-  if (!base && !overlay) {
-    return undefined;
-  }
-
-  return [...new Set([...(base ?? []), ...(overlay ?? [])])];
-}
-
-function mergeCursorHarnessConfig(
-  base: CursorHarnessConfig | undefined,
-  overlay: CursorHarnessConfig | undefined
-): CursorHarnessConfig | undefined {
-  if (!base && !overlay) {
-    return undefined;
-  }
-
-  const config = mergeUnknownRecordMaps(base?.config, overlay?.config);
-  const permissions = mergeCursorPermissions(base?.permissions, overlay?.permissions);
-  const sandbox_mode = overlay?.sandbox_mode ?? base?.sandbox_mode;
-  const required_mcps = mergeOptionalStringArrays(base?.required_mcps, overlay?.required_mcps);
-  const approve_mcps = overlay?.approve_mcps ?? base?.approve_mcps;
-  const trust_workspace = overlay?.trust_workspace ?? base?.trust_workspace;
-
-  return {
-    ...(config ? { config } : {}),
-    ...(permissions ? { permissions } : {}),
-    ...(sandbox_mode ? { sandbox_mode } : {}),
-    ...(required_mcps ? { required_mcps } : {}),
-    ...(approve_mcps !== undefined ? { approve_mcps } : {}),
-    ...(trust_workspace !== undefined ? { trust_workspace } : {})
-  };
-}
-
-function filterHarnessConfigForHarness(
-  config: HarnessConfig | undefined,
-  harness: HarnessName | undefined
-): HarnessConfig | undefined {
-  if (!config || !harness) {
-    return undefined;
-  }
-
-  return {
-    ...(config.isolation ? { isolation: config.isolation } : {}),
-    ...(harness === "codex-cli" && config.codex ? { codex: config.codex } : {}),
-    ...(harness === "cursor-cli" && config.cursor ? { cursor: config.cursor } : {})
-  };
-}
-
-function canInheritLaunchHarnessConfig(
-  launchProfile: GraphProfile | undefined,
-  overlayProfile: GraphProfile | undefined,
-  harness: HarnessName | undefined
-): boolean {
-  return Boolean(
-    harness &&
-    launchProfile?.harness_config &&
-    launchProfile.harness === harness &&
-    (!overlayProfile?.harness || overlayProfile.harness === launchProfile.harness)
-  );
-}
-
 function resolveHarnessConfig(
   launchProfile: GraphProfile | undefined,
   overlayProfile: GraphProfile | undefined,
-  harness: HarnessName | undefined,
-  defaultIsolation: HarnessIsolationMode = builtInHarnessConfig.isolation
-): EffectiveHarnessConfig | undefined {
-  if (!harness) {
-    return undefined;
-  }
-
-  const launchConfig = canInheritLaunchHarnessConfig(launchProfile, overlayProfile, harness)
-    ? filterHarnessConfigForHarness(launchProfile?.harness_config, harness)
-    : undefined;
-  const overlayConfig = filterHarnessConfigForHarness(overlayProfile?.harness_config, harness);
-  const codex = harness === "codex-cli"
-    ? mergeCodexHarnessConfig(
-        mergeCodexHarnessConfig(builtInCodexHarnessConfig, launchConfig?.codex),
-        overlayConfig?.codex
-      )
-    : undefined;
-  const cursor = harness === "cursor-cli"
-    ? mergeCursorHarnessConfig(launchConfig?.cursor, overlayConfig?.cursor)
-    : undefined;
-  const impliedIsolation: HarnessIsolationMode =
-    harness === "cursor-cli" &&
-    !overlayConfig?.isolation &&
-    !launchConfig?.isolation &&
-    cursor !== undefined
-      ? "isolated"
-      : defaultIsolation;
-
+  defaultIsolation: HarnessIsolationMode
+): EffectiveHarnessConfig {
+  const launch = launchProfile?.harness_config;
+  const overlay = overlayProfile?.harness_config;
+  const codex = mergeCodexHarnessConfig(
+    mergeCodexHarnessConfig(builtInCodexHarnessConfig, launch?.codex),
+    overlay?.codex
+  );
   return {
-    isolation: overlayConfig?.isolation ?? launchConfig?.isolation ?? impliedIsolation,
-    ...(codex ? { codex } : {}),
-    ...(cursor ? { cursor } : {})
+    isolation: overlay?.isolation ?? launch?.isolation ?? defaultIsolation,
+    ...(codex ? { codex } : {})
   };
 }
 
 function isAiCheck(node: ExecutableGraphNode): node is CheckNode & { check_kind: "ai" } {
   return node.type === "check" && node.check_kind === "ai";
-}
-
-function canInheritLaunchModel(
-  launchProfile: GraphProfile | undefined,
-  nodeProfile: GraphProfile | undefined
-): boolean {
-  return !nodeProfile?.harness || nodeProfile.harness === launchProfile?.harness;
-}
-
-function defaultReasoningEffortForHarness(
-  harness: HarnessName | undefined
-): ReasoningEffort | undefined {
-  return harness === "codex-cli" ? builtInCodexReasoningEffort : undefined;
-}
-
-function resolveAiCheckModel(
-  launchProfile: GraphProfile | undefined,
-  nodeProfile: GraphProfile | undefined,
-  node: CheckNode & { check_kind: "ai" }
-): string | undefined {
-  const launchModel =
-    canInheritLaunchModel(launchProfile, nodeProfile)
-      ? launchProfile?.ai_check_defaults?.model ?? launchProfile?.model
-      : undefined;
-
-  return (
-    node.model ??
-    nodeProfile?.ai_check_defaults?.model ??
-    nodeProfile?.model ??
-    launchModel
-  );
-}
-
-function resolveAiCheckReasoningEffort(
-  launchProfile: GraphProfile | undefined,
-  nodeProfile: GraphProfile | undefined,
-  node: CheckNode & { check_kind: "ai" },
-  harness: HarnessName | undefined
-): ReasoningEffort | undefined {
-  const launchReasoning =
-    canInheritLaunchModel(launchProfile, nodeProfile)
-      ? launchProfile?.ai_check_defaults?.reasoning_effort ??
-        launchProfile?.reasoning_effort ??
-        defaultReasoningEffortForHarness(launchProfile?.harness)
-      : undefined;
-
-  return (
-    node.reasoning_effort ??
-    nodeProfile?.ai_check_defaults?.reasoning_effort ??
-    nodeProfile?.reasoning_effort ??
-    launchReasoning ??
-    defaultReasoningEffortForHarness(harness)
-  );
 }
 
 export function resolveLaunchConfig(
@@ -392,57 +238,29 @@ export function resolveNodePolicy(
   let harness_config: EffectiveHarnessConfig | undefined;
 
   if (node.type === "agent" || isAiCheck(node)) {
-    harness = node_profile?.harness ?? launch_profile?.harness;
-    harness_config = resolveHarnessConfig(
-      launch_profile,
-      node_profile,
-      harness,
-      isAiCheck(node) ? "isolated" : builtInHarnessConfig.isolation
-    );
-    model =
-      node.type === "agent"
-        ? (
-            node.model ??
-            node_profile?.model ??
-            (canInheritLaunchModel(launch_profile, node_profile) ? launch_profile?.model : undefined)
-          )
-        : resolveAiCheckModel(launch_profile, node_profile, node);
-    reasoning_effort =
-      node.type === "agent"
-        ? (
-            node.reasoning_effort ??
-            node_profile?.reasoning_effort ??
-            (canInheritLaunchModel(launch_profile, node_profile)
-              ? launch_profile?.reasoning_effort ?? defaultReasoningEffortForHarness(launch_profile?.harness)
-              : undefined) ??
-            defaultReasoningEffortForHarness(harness)
-          )
-        : resolveAiCheckReasoningEffort(launch_profile, node_profile, node, harness);
-    sandbox =
-      node.type === "agent"
-        ? node.sandbox ?? node_profile?.sandbox ?? launch_profile?.sandbox ?? "workspace-write"
-        : "read-only";
-    skip_git_repo_check =
-      harness === "codex-cli"
-        ? node_profile?.skip_git_repo_check ??
-          (canInheritLaunchModel(launch_profile, node_profile)
-            ? launch_profile?.skip_git_repo_check
-            : undefined)
-        : undefined;
-
-    if (!harness) {
+    // An exec-only launch profile need not configure a harness. Its command
+    // defaults do not become Codex settings when a node selects its own profile.
+    const inherited = launch_profile?.harness ? launch_profile : undefined;
+    harness = node_profile?.harness ?? inherited?.harness;
+    if (harness) {
+      const ai = isAiCheck(node);
+      const checkDefaults = ai ? node_profile?.ai_check_defaults : undefined;
+      const launchCheckDefaults = ai ? inherited?.ai_check_defaults : undefined;
+      harness_config = resolveHarnessConfig(inherited, node_profile, ai ? "isolated" : builtInHarnessConfig.isolation);
+      model = node.model ?? checkDefaults?.model ?? node_profile?.model ?? launchCheckDefaults?.model ?? inherited?.model;
+      reasoning_effort = node.reasoning_effort ?? checkDefaults?.reasoning_effort ?? node_profile?.reasoning_effort ??
+        launchCheckDefaults?.reasoning_effort ?? inherited?.reasoning_effort ?? builtInCodexReasoningEffort;
+      skip_git_repo_check = node_profile?.skip_git_repo_check ?? inherited?.skip_git_repo_check;
+    } else {
       diagnostics.push({
         path: `$.graph.${node.id}.runtime.profile`,
         message: `${node.type} nodes require a resolved harness from the launch or node profile.`
       });
     }
-
-    if (isAiCheck(node) && harness && !getHarnessCapabilities(harness)?.supports_ai_check) {
-      diagnostics.push({
-        path: `$.graph.${node.id}.runtime.profile`,
-        message: `AI checks require a harness with a strict read-only evaluation contract. "${harness}" does not support AI checks.`
-      });
-    }
+    sandbox =
+      node.type === "agent"
+        ? node.sandbox ?? node_profile?.sandbox ?? launch_profile?.sandbox ?? "workspace-write"
+        : "read-only";
   }
 
   return {
@@ -492,32 +310,16 @@ export function resolveSupervisorPolicy(
     };
   }
 
-  const harness = supervisor_profile.harness ?? launch_profile?.harness;
-  const resolved_harness_config = resolveHarnessConfig(launch_profile, supervisor_profile, harness, "isolated");
-  const harness_config = resolved_harness_config
-    ? {
-        ...resolved_harness_config,
-        isolation: "isolated" as const
-      }
+  const inherited = launch_profile?.harness ? launch_profile : undefined;
+  const harness = supervisor_profile.harness ?? inherited?.harness;
+  const harness_config = harness
+    ? { ...resolveHarnessConfig(inherited, supervisor_profile, "isolated"), isolation: "isolated" as const }
     : undefined;
   const timeout_sec = builtInTimeoutSeconds;
-  const model =
-    supervisor_profile.model ??
-    (canInheritLaunchModel(launch_profile, supervisor_profile) ? launch_profile?.model : undefined);
-  const reasoning_effort =
-    supervisor_profile.reasoning_effort ??
-    (canInheritLaunchModel(launch_profile, supervisor_profile)
-      ? launch_profile?.reasoning_effort ?? defaultReasoningEffortForHarness(launch_profile?.harness)
-      : undefined) ??
-    defaultReasoningEffortForHarness(harness);
+  const model = supervisor_profile.model ?? inherited?.model;
+  const reasoning_effort = supervisor_profile.reasoning_effort ?? inherited?.reasoning_effort ?? builtInCodexReasoningEffort;
   const sandbox = supervisor_profile.sandbox ?? launch_profile?.sandbox ?? "read-only";
-  const skip_git_repo_check =
-    harness === "codex-cli"
-      ? supervisor_profile.skip_git_repo_check ??
-        (canInheritLaunchModel(launch_profile, supervisor_profile)
-          ? launch_profile?.skip_git_repo_check
-          : undefined)
-      : undefined;
+  const skip_git_repo_check = supervisor_profile.skip_git_repo_check ?? inherited?.skip_git_repo_check;
 
   if (!harness) {
     diagnostics.push({

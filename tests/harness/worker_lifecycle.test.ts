@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { createCodexCliHarness } from "../../src/runtime/harness/codex_cli.js";
-import { createCursorCliHarness } from "../../src/runtime/harness/cursor_cli.js";
 import { startSpawnBroker } from "../../src/runtime/harness/spawn_broker.js";
 import type { AgentInvocation } from "../../src/runtime/harness/types.js";
 
@@ -183,18 +182,12 @@ it("fails closed if the resumed thread changes", async () => {
   expect(await calls()).toHaveLength(2);
 });
 
-it.each([
-  ["codex", createCodexCliHarness],
-  ["cursor", createCursorCliHarness]
-] as const)("allows a quiet %s shell command, then restores the ordinary worker idle limit", async (_, createHarness) => {
+it("allows a quiet Codex shell command, then restores the ordinary worker idle limit", async () => {
   await writeFile(binary, `#!/usr/bin/env node
-const codex = process.argv.includes("--json");
-if (!codex && !process.argv.includes("stream-json")) process.exit(2);
+if (!process.argv.includes("--json")) process.exit(2);
 process.stdin.resume();
 function shell(phase) {
-  console.log(JSON.stringify(codex
-    ? { type: "item." + phase, item: { id: "1", type: "command_execution" } }
-    : { type: "tool_call", subtype: phase, call_id: "1", tool_call: { shellToolCall: {} } }));
+  console.log(JSON.stringify({ type: "item." + phase, item: { id: "1", type: "command_execution" } }));
 }
 shell("started");
 setTimeout(() => {
@@ -202,24 +195,10 @@ setTimeout(() => {
   setInterval(() => console.error("unrelated stderr"), 50);
 }, 900);
 `, { mode: 0o755 });
-  const result = await createHarness({ binary }).run({ ...invocation, idleTimeoutSec: 0.6, commandIdleTimeoutSec: 4, timeoutSec: 3 });
+  const result = await createCodexCliHarness({ binary }).run({ ...invocation, idleTimeoutSec: 0.6, commandIdleTimeoutSec: 4, timeoutSec: 3 });
   expect(result.stderr).toContain("completed");
   expect(result).toMatchObject({ status: "failed", metadata: { timed_out: true,
     error: "Worker stalled after 0.6s without native progress or a milestone update." } });
-});
-
-it("keeps Cursor partial replies and tool data out of the final answer", async () => {
-  await writeFile(binary, `#!/usr/bin/env node
-console.log(JSON.stringify({type:"system", session_id:"chat-1"}));
-console.log(JSON.stringify({type:"thinking", text:"private"}));
-console.log(JSON.stringify({type:"tool_call", tool_call:{readToolCall:{args:{path:"private"}}}}));
-console.log(JSON.stringify({type:"assistant", text:"partial"}));
-console.log(JSON.stringify({type:"result", subtype:"success", result:"delivered"}));
-`, { mode: 0o755 });
-  const result = await createCursorCliHarness({ binary }).run(invocation);
-  expect(result).toMatchObject({ status: "passed", metadata: { native_harness: { session_id: "chat-1" } },
-    transcript: { last_message: "delivered" } });
-  expect(JSON.stringify(result)).not.toMatch(/private|partial/);
 });
 
 it("bounds multi-hour diagnostic retention while preserving the tail and streaming live", async () => {

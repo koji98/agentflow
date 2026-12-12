@@ -16,11 +16,10 @@ import {
   renderContextAnalysisMarkdown,
   type ContextAnalysisReport
 } from "../../runtime/context/analyze.js";
-import { createCodexCliHarness } from "../../runtime/harness/codex_cli.js";
-import { createCursorCliHarness } from "../../runtime/harness/cursor_cli.js";
 import { evaluateGraphReadiness, type GraphReadinessResult } from "../../runtime/readiness.js";
 import {
   collectGraphConfigOverrides,
+  createCliHarnesses,
   createGraphCliInvocation,
   createGraphPathResolution,
   renderCommandUsageError
@@ -783,14 +782,7 @@ export const validateCommand = {
       repo_source_diagnostics: repoResolution.diagnostics,
       context_analysis: contextAnalysis,
       machine_checks: true,
-      harnesses: {
-        "codex-cli": createCodexCliHarness(
-          process.env.AGENTFLOW_CODEX_CLI_BIN ? { binary: process.env.AGENTFLOW_CODEX_CLI_BIN } : {}
-        ),
-        "cursor-cli": createCursorCliHarness(
-          process.env.AGENTFLOW_CURSOR_CLI_BIN ? { binary: process.env.AGENTFLOW_CURSOR_CLI_BIN } : {}
-        )
-      }
+      harnesses: createCliHarnesses()
     });
     const authoringReview = reviewCompiledGraph(loaded.document, compiledGraph, {
       mode: strict ? "strict" : "review",

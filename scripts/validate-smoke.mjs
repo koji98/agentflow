@@ -15,7 +15,7 @@ const builtCliRelativePath = "dist/cli/index.js";
 const fixtureGraphRelativePath = "tests/graph/fixtures/repeat.graph.json";
 const fixtureGraphId = "repeat-graph";
 const builtCliFixtureCommands = ["validate", "validate --show-compiled", "validate --output-dir", "validate --diagram-output"];
-const builtCliRunHarnessAdapters = ["codex-cli", "cursor-cli"];
+const harnessKind = "codex-cli";
 const builtCliRunWorkspaceBackends = ["inplace", "worktree"];
 
 export const canonicalDocs = [
@@ -55,7 +55,7 @@ export const builtCliSmokeContract = {
   fixtureGraphRelativePath,
   fixtureGraphId,
   fixtureCommands: builtCliFixtureCommands,
-  runHarnessAdapters: builtCliRunHarnessAdapters,
+  runHarness: harnessKind,
   runWorkspaceBackends: builtCliRunWorkspaceBackends
 };
 
@@ -63,7 +63,7 @@ export const smokeResidualRisks = [
   "full unit and runtime test suites are not part of validate:smoke",
   "measured coverage floors are not part of validate:smoke",
   "manual run-artifact inspection is not part of validate:smoke",
-  "real Codex or Cursor installs are not exercised by validate:smoke",
+  "validate:smoke uses a mock Codex binary",
   "abrupt packaged-CLI death or host restart recovery beyond the deterministic suite remains unproven"
 ];
 
@@ -377,166 +377,7 @@ function renderResponse() {
   return binaryPath;
 }
 
-async function createMockCursorBinary(tempRoot) {
-  const binaryPath = join(tempRoot, "mock-agent.mjs");
-  const source = `#!/usr/bin/env node
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-
-function runAf(args) {
-  return spawnSync("af", args, {
-    encoding: "utf8",
-    env: process.env,
-    maxBuffer: 1024 * 1024
-  });
-}
-
-function markAgentflowRuntimeReady() {
-  if (!process.env.AGENTFLOW_RUNTIME_METADATA) return;
-
-  const orient = runAf(["orient"]);
-  if (orient.status !== 0) return;
-
-  const added = runAf([
-    "milestone",
-    "add",
-    "--title",
-    "Run smoke harness",
-    "--goal",
-    "Return a passing deterministic harness result."
-  ]);
-  if (added.status !== 0) return;
-
-  let milestoneId = "m1";
-  try {
-    milestoneId = JSON.parse(added.stdout).milestone.id ?? milestoneId;
-  } catch {
-    // m1 is the first id for a fresh execution.
-  }
-
-  runAf([
-    "milestone",
-    "log",
-    milestoneId,
-    "--kind",
-    "validation",
-    "--command",
-    "validate-smoke mock harness",
-    "--result",
-    "pass",
-    "--summary",
-    "Mock harness returned the deterministic smoke verdict."
-  ]);
-  runAf([
-    "milestone",
-    "complete",
-    milestoneId,
-    "--evidence",
-    "Mock harness completed the smoke node and produced a passing verdict."
-  ]);
-  runAf(["complete", "check"]);
-}
-
-let stdin = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  stdin += chunk;
-});
-process.stdin.on("end", () => {
-  markAgentflowRuntimeReady();
-
-  process.stdout.write(JSON.stringify({
-    type: "result",
-    subtype: "success",
-    is_error: false,
-    result: renderResponse(),
-    session_id: "validate-smoke"
-  }));
-});
-
-function renderDeliveryCuration() {
-  const sourcePath = process.env.AGENTFLOW_CONTEXT_PACKET;
-  if (!sourcePath) {
-    throw new Error("AGENTFLOW_CONTEXT_PACKET is required for delivery curation.");
-  }
-  const source = JSON.parse(readFileSync(sourcePath, "utf8"));
-  const bullet = (items, empty) => items.length > 0 ? items.map((item) => "- " + item) : ["- " + empty];
-  const artifacts = source.final_declared_artifacts.length > 0
-    ? source.final_declared_artifacts.map((artifact) => "- \\\`" + artifact.id + "\\\`: [" + artifact.declared_path + "](" + artifact.relative_path + ")")
-    : ["- No final declared artifacts were captured."];
-  const validation = [
-    ...source.validation.milestone_validation_logs.map((log) => "- \\\`" + log.milestone_id + "\\\`: " + (log.command ? "\\\`" + log.command + "\\\` " : "") + (log.result || "recorded") + " - " + log.summary),
-    ...source.validation.outcome_verifications.map((entry) => "- \\\`" + entry.node + "\\\`: " + (entry.passed ? "pass" : "fail") + " - " + entry.summary)
-  ];
-  const learningRows = source.workspace_improvements.length > 0
-    ? source.workspace_improvements.map((entry) => "| " + entry.area + " | " + entry.recommendation + " | " + entry.evidence + " | " + entry.priority + " | " + entry.confidence + " | " + entry.done_when + " |")
-    : ["| none | No action. | source packet | low | medium | No action required. |"];
-  return [
-    "\`\`\`review-brief",
-    "# Review Brief",
-    "## Outcome",
-    "Run \\\`" + source.run.run_id + "\\\` ended with status \\\`" + source.run.status + "\\\`.",
-    "## Reviewer Decision",
-    source.failures.active.length > 0 ? "Do not approve until active failures are resolved." : "Review changed files, final artifacts, and validation evidence.",
-    "## What To Inspect First",
-    "- [Change map](" + source.evidence_links.change_map + ")",
-    "- [Validation ledger](" + source.evidence_links.validation_ledger + ")",
-    "## Success Contract",
-    source.intent.goal,
-    "## Changed Files",
-    "- [Change map](" + source.evidence_links.change_map + ")",
-    "## Final Declared Artifacts",
-    ...artifacts,
-    "## Validation Evidence",
-    ...(validation.length > 0 ? validation : ["- [Validation ledger](" + source.evidence_links.validation_ledger + ")"]),
-    "## Active Failures And Risks",
-    ...bullet(source.failures.active.map((failure) => "\\\`" + failure.node + "\\\`: " + failure.summary), "No active failures remain."),
-    "## Recovered Issues",
-    ...bullet(source.failures.recovered.map((failure) => "\\\`" + failure.node + "\\\`: " + failure.summary), "No recovered issues were recorded."),
-    "## Historical Attempts",
-    ...bullet(source.failures.historical.map((failure) => "\\\`" + failure.node + "\\\`: " + failure.summary), "No historical attempts require reviewer action."),
-    "## Supervisor And Human Interventions",
-    ...bullet(source.interventions.map((intervention) => "\\\`" + intervention.action + "\\\`: " + intervention.reason), "No supervisor or human interventions were recorded."),
-    "## Supporting Evidence",
-    "- [Run learnings](02-run-learnings.md)",
-    "- [Audit index](03-audit-index.md)",
-    "\`\`\`",
-    "\`\`\`run-learnings",
-    "# Run Learnings",
-    "## Where Agents Struggled",
-    "- See the review brief for failure and recovery details.",
-    "## Workspace Improvements",
-    "| Area | Recommendation | Evidence | Priority | Confidence | Done When |",
-    "| --- | --- | --- | --- | --- | --- |",
-    ...learningRows,
-    "## Graph Prompt And Support Improvements",
-    "- No changes identified.",
-    "## Plugin Skill And Eval Opportunities",
-    "- No changes identified.",
-    "## What Worked",
-    "- Runtime produced deterministic evidence for the delivery curator.",
-    "## Evidence Links",
-    "- [Milestones](" + source.evidence_links.milestones + ")",
-    "- [Validation ledger](" + source.evidence_links.validation_ledger + ")",
-    "\`\`\`"
-  ].join("\\n") + "\\n";
-}
-
-function renderResponse() {
-  const prompt = stdin || process.argv[process.argv.length - 1] || "";
-  if (prompt.includes("Agentflow delivery curator")) {
-    return renderDeliveryCuration();
-  }
-  return JSON.stringify({ passed: true, summary: "cursor smoke ok", findings: [], coverage: Object.keys(JSON.parse(prompt.match(/^Project requirements: (.+)$/mu)?.[1] ?? "{}")).map(id => ({ id, source: "S1", evidence: "Verified fixture " + id })) });
-}
-`;
-
-  await writeFile(binaryPath, source);
-  await chmod(binaryPath, 0o755);
-  return binaryPath;
-}
-
-async function createRunSmokeFixture(harnessKind, workspaceBackend) {
+async function createRunSmokeFixture(workspaceBackend) {
   const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-validate-smoke-run-"));
   const repoDir = join(tempRoot, "repo");
   const graphPath = join(tempRoot, "agentflow.graph.json");
@@ -545,10 +386,7 @@ async function createRunSmokeFixture(harnessKind, workspaceBackend) {
   await mkdir(repoDir, { recursive: true });
   await initializeGitRepo(repoDir);
 
-  const binaryPath =
-    harnessKind === "codex-cli"
-      ? await createMockCodexBinary(tempRoot)
-      : await createMockCursorBinary(tempRoot);
+  const binaryPath = await createMockCodexBinary(tempRoot);
 
   const graphDocument = {
     version: "1",
@@ -573,8 +411,8 @@ async function createRunSmokeFixture(harnessKind, workspaceBackend) {
     profiles: {
       default: {
         harness: harnessKind,
-        model: harnessKind === "codex-cli" ? "gpt-5-codex" : "gpt-5-cursor",
-        sandbox: harnessKind === "codex-cli" ? "workspace-write" : "read-only"
+        model: "gpt-5-codex",
+        sandbox: "workspace-write"
       },
       supervisor: {
         harness: harnessKind,
@@ -615,17 +453,8 @@ async function createRunSmokeFixture(harnessKind, workspaceBackend) {
     launchRoot,
     graphPath,
     runsRoot: join(tempRoot, ".task-runtime", "runs"),
-    harnessKind,
-    workspaceBackend,
     repoDir,
-    env:
-      harnessKind === "codex-cli"
-        ? {
-            AGENTFLOW_CODEX_CLI_BIN: binaryPath
-          }
-        : {
-            AGENTFLOW_CURSOR_CLI_BIN: binaryPath
-          }
+    env: { AGENTFLOW_CODEX_CLI_BIN: binaryPath }
   };
 }
 
@@ -676,8 +505,7 @@ async function checkBuiltCliSmoke() {
   const smokeFailures = [];
   const validateTempRoot = await mkdtemp(join(tmpdir(), "agentflow-validate-smoke-cli-"));
   const validateEnv = {
-    AGENTFLOW_CODEX_CLI_BIN: await createMockCodexBinary(validateTempRoot),
-    AGENTFLOW_CURSOR_CLI_BIN: await createMockCursorBinary(validateTempRoot)
+    AGENTFLOW_CODEX_CLI_BIN: await createMockCodexBinary(validateTempRoot)
   };
 
   const validateResult = runCommand(
@@ -832,196 +660,171 @@ async function checkBuiltCliSmoke() {
     }
   }
 
-  for (const harnessKind of builtCliRunHarnessAdapters) {
-    for (const workspaceBackend of builtCliRunWorkspaceBackends) {
-      const fixture = await createRunSmokeFixture(harnessKind, workspaceBackend);
+  for (const workspaceBackend of builtCliRunWorkspaceBackends) {
+    const fixture = await createRunSmokeFixture(workspaceBackend);
+
+    try {
+      const runResult = runCommand(
+        process.execPath,
+        [builtCliPath, "run", "--graph", fixture.graphPath],
+        `built CLI run (${harnessKind}, ${workspaceBackend})`,
+        {
+          cwd: fixture.launchRoot,
+          env: fixture.env
+        }
+      );
+
+      if (!runResult.passed) {
+        smokeFailures.push(runResult.reason);
+        continue;
+      }
 
       try {
-        const runResult = runCommand(
-          process.execPath,
-          [builtCliPath, "run", "--graph", fixture.graphPath],
-          `built CLI run (${harnessKind}, ${workspaceBackend})`,
-          {
-            cwd: fixture.launchRoot,
-            env: fixture.env
-          }
+        const payload = expectRecord(
+          parseJsonOutput(`built CLI run (${harnessKind}, ${workspaceBackend})`, runResult.stdout),
+          `run payload (${harnessKind}, ${workspaceBackend})`
         );
 
-        if (!runResult.passed) {
-          smokeFailures.push(runResult.reason);
-          continue;
+        if (payload.command !== "run") {
+          throw new Error(`run payload.command must equal "run" for ${harnessKind}/${workspaceBackend}.`);
         }
 
-        try {
-          const payload = expectRecord(
-            parseJsonOutput(`built CLI run (${harnessKind}, ${workspaceBackend})`, runResult.stdout),
-            `run payload (${harnessKind}, ${workspaceBackend})`
-          );
-
-          if (payload.command !== "run") {
-            throw new Error(`run payload.command must equal "run" for ${harnessKind}/${workspaceBackend}.`);
-          }
-
-          if (payload.status !== "passed") {
-            throw new Error(`run payload.status must equal "passed" for ${harnessKind}/${workspaceBackend}.`);
-          }
-
-          if (payload.graph_path !== fixture.graphPath) {
-            throw new Error(`run payload.graph_path must equal ${fixture.graphPath} for ${harnessKind}/${workspaceBackend}.`);
-          }
-
-          if (payload.runs_root !== fixture.runsRoot) {
-            throw new Error(`run payload.runs_root must equal ${fixture.runsRoot} for ${harnessKind}/${workspaceBackend}.`);
-          }
-
-          if (payload.runs_root_source !== "graph-directory-default") {
-            throw new Error(`run payload.runs_root_source must equal "graph-directory-default" for ${harnessKind}/${workspaceBackend}.`);
-          }
-
-          if (payload.launch?.workspace_backend !== workspaceBackend) {
-            throw new Error(`run payload.launch.workspace_backend must equal ${workspaceBackend} for ${harnessKind}.`);
-          }
-
-          const runId = expectString(
-            payload.run_id,
-            `run payload.run_id (${harnessKind}, ${workspaceBackend})`
-          );
-
-          if (payload.run_root !== join(fixture.runsRoot, runId)) {
-            throw new Error(`run payload.run_root must equal ${join(fixture.runsRoot, runId)} for ${harnessKind}/${workspaceBackend}.`);
-          }
-
-          const counts = expectRecord(
-            payload.counts,
-            `run payload.counts (${harnessKind}, ${workspaceBackend})`
-          );
-
-          if (expectNumber(counts.passed, `run payload.counts.passed (${harnessKind}, ${workspaceBackend})`) < 1) {
-            throw new Error(`run payload.counts.passed must be at least 1 for ${harnessKind}/${workspaceBackend}.`);
-          }
-
-          const artifacts = expectRecord(
-            payload.artifacts,
-            `run payload.artifacts (${harnessKind}, ${workspaceBackend})`
-          );
-          const runFile = expectString(
-            artifacts.run_file,
-            `run payload.artifacts.run_file (${harnessKind}, ${workspaceBackend})`
-          );
-          const stateFile = expectString(
-            artifacts.state_file,
-            `run payload.artifacts.state_file (${harnessKind}, ${workspaceBackend})`
-          );
-          const summaryFile = expectString(
-            artifacts.summary_file,
-            `run payload.artifacts.summary_file (${harnessKind}, ${workspaceBackend})`
-          );
-
-          if (!(await pathExists(runFile))) {
-            throw new Error(`run artifact file is missing for ${harnessKind}/${workspaceBackend}: ${runFile}`);
-          }
-
-          if (!(await pathExists(summaryFile))) {
-            throw new Error(`run summary file is missing for ${harnessKind}/${workspaceBackend}: ${summaryFile}`);
-          }
-
-          const state = expectRecord(
-            JSON.parse(await readFile(stateFile, "utf8")),
-            `run state (${harnessKind}, ${workspaceBackend})`
-          );
-
-          if (state.status !== "passed") {
-            throw new Error(`run state.status must equal "passed" for ${harnessKind}/${workspaceBackend}.`);
-          }
-
-          await assertProjectReview(dirname(stateFile), state);
-
-          if (workspaceBackend === "worktree") {
-            const repoWorkspaces = expectRecord(
-              payload.repo_workspaces,
-              `run payload.repo_workspaces (${harnessKind}, ${workspaceBackend})`
-            );
-            const mainWorkspace = expectRecord(
-              repoWorkspaces.main,
-              `run payload.repo_workspaces.main (${harnessKind}, ${workspaceBackend})`
-            );
-            const workspacePath = expectString(
-              mainWorkspace.workspace_path,
-              `run payload.repo_workspaces.main.workspace_path (${harnessKind}, ${workspaceBackend})`
-            );
-            const worktreeList = runCommand(
-              "git",
-              ["worktree", "list", "--porcelain"],
-              `git worktree list (${harnessKind}, ${workspaceBackend})`,
-              {
-                cwd: fixture.repoDir
-              }
-            );
-
-            if (!worktreeList.passed) {
-              throw new Error(worktreeList.reason);
-            }
-
-            if (await pathExists(workspacePath)) {
-              throw new Error(`worktree workspace path was not cleaned up for ${harnessKind}/${workspaceBackend}: ${workspacePath}`);
-            }
-
-            if (worktreeList.stdout.includes(workspacePath)) {
-              throw new Error(`git worktree list still referenced ${workspacePath} for ${harnessKind}/${workspaceBackend}.`);
-            }
-          }
-        } catch (error) {
-          smokeFailures.push(error instanceof Error ? error.message : String(error));
+        if (payload.status !== "passed") {
+          throw new Error(`run payload.status must equal "passed" for ${harnessKind}/${workspaceBackend}.`);
         }
-      } finally {
-        await rm(fixture.tempRoot, { recursive: true, force: true });
+
+        if (payload.graph_path !== fixture.graphPath) {
+          throw new Error(`run payload.graph_path must equal ${fixture.graphPath} for ${harnessKind}/${workspaceBackend}.`);
+        }
+
+        if (payload.runs_root !== fixture.runsRoot) {
+          throw new Error(`run payload.runs_root must equal ${fixture.runsRoot} for ${harnessKind}/${workspaceBackend}.`);
+        }
+
+        if (payload.runs_root_source !== "graph-directory-default") {
+          throw new Error(`run payload.runs_root_source must equal "graph-directory-default" for ${harnessKind}/${workspaceBackend}.`);
+        }
+
+        if (payload.launch?.workspace_backend !== workspaceBackend) {
+          throw new Error(`run payload.launch.workspace_backend must equal ${workspaceBackend} for ${harnessKind}.`);
+        }
+
+        const runId = expectString(
+          payload.run_id,
+          `run payload.run_id (${harnessKind}, ${workspaceBackend})`
+        );
+
+        if (payload.run_root !== join(fixture.runsRoot, runId)) {
+          throw new Error(`run payload.run_root must equal ${join(fixture.runsRoot, runId)} for ${harnessKind}/${workspaceBackend}.`);
+        }
+
+        const counts = expectRecord(
+          payload.counts,
+          `run payload.counts (${harnessKind}, ${workspaceBackend})`
+        );
+
+        if (expectNumber(counts.passed, `run payload.counts.passed (${harnessKind}, ${workspaceBackend})`) < 1) {
+          throw new Error(`run payload.counts.passed must be at least 1 for ${harnessKind}/${workspaceBackend}.`);
+        }
+
+        const artifacts = expectRecord(
+          payload.artifacts,
+          `run payload.artifacts (${harnessKind}, ${workspaceBackend})`
+        );
+        const runFile = expectString(
+          artifacts.run_file,
+          `run payload.artifacts.run_file (${harnessKind}, ${workspaceBackend})`
+        );
+        const stateFile = expectString(
+          artifacts.state_file,
+          `run payload.artifacts.state_file (${harnessKind}, ${workspaceBackend})`
+        );
+        const summaryFile = expectString(
+          artifacts.summary_file,
+          `run payload.artifacts.summary_file (${harnessKind}, ${workspaceBackend})`
+        );
+
+        if (!(await pathExists(runFile))) {
+          throw new Error(`run artifact file is missing for ${harnessKind}/${workspaceBackend}: ${runFile}`);
+        }
+
+        if (!(await pathExists(summaryFile))) {
+          throw new Error(`run summary file is missing for ${harnessKind}/${workspaceBackend}: ${summaryFile}`);
+        }
+
+        const state = expectRecord(
+          JSON.parse(await readFile(stateFile, "utf8")),
+          `run state (${harnessKind}, ${workspaceBackend})`
+        );
+
+        if (state.status !== "passed") {
+          throw new Error(`run state.status must equal "passed" for ${harnessKind}/${workspaceBackend}.`);
+        }
+
+        await assertProjectReview(dirname(stateFile), state);
+
+        if (workspaceBackend === "worktree") {
+          const repoWorkspaces = expectRecord(
+            payload.repo_workspaces,
+            `run payload.repo_workspaces (${harnessKind}, ${workspaceBackend})`
+          );
+          const mainWorkspace = expectRecord(
+            repoWorkspaces.main,
+            `run payload.repo_workspaces.main (${harnessKind}, ${workspaceBackend})`
+          );
+          const workspacePath = expectString(
+            mainWorkspace.workspace_path,
+            `run payload.repo_workspaces.main.workspace_path (${harnessKind}, ${workspaceBackend})`
+          );
+          const worktreeList = runCommand(
+            "git",
+            ["worktree", "list", "--porcelain"],
+            `git worktree list (${harnessKind}, ${workspaceBackend})`,
+            {
+              cwd: fixture.repoDir
+            }
+          );
+
+          if (!worktreeList.passed) {
+            throw new Error(worktreeList.reason);
+          }
+
+          if (await pathExists(workspacePath)) {
+            throw new Error(`worktree workspace path was not cleaned up for ${harnessKind}/${workspaceBackend}: ${workspacePath}`);
+          }
+
+          if (worktreeList.stdout.includes(workspacePath)) {
+            throw new Error(`git worktree list still referenced ${workspacePath} for ${harnessKind}/${workspaceBackend}.`);
+          }
+        }
+      } catch (error) {
+        smokeFailures.push(error instanceof Error ? error.message : String(error));
       }
+    } finally {
+      await rm(fixture.tempRoot, { recursive: true, force: true });
     }
   }
 
   await rm(validateTempRoot, { recursive: true, force: true });
 
-  if (smokeFailures.length > 0) {
-    return {
-      name: "built CLI smoke",
-      passed: false,
-      reason: `Built CLI smoke failed for ${fixtureGraphRelativePath}: ${smokeFailures.join("; ")}`,
-      details: {
-        built_cli: builtCliRelativePath,
-        fixture_graph: fixtureGraphRelativePath,
-        commands_run: [
-          `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath}`,
-          `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath} --show-compiled`,
-          `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath} --output-dir <validation package>`,
-          `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath} --diagram-output <compiled graph Mermaid>`,
-          ...builtCliRunHarnessAdapters.flatMap((harnessKind) =>
-            builtCliRunWorkspaceBackends.map((workspaceBackend) =>
-              `node ${builtCliRelativePath} run --graph <temporary ${harnessKind} ${workspaceBackend} smoke fixture>`
-            )
-          )
-        ]
-      }
-    };
-  }
-
+  const passed = smokeFailures.length === 0;
   return {
     name: "built CLI smoke",
-    passed: true,
-    reason:
-      `Built CLI ${builtCliFixtureCommands.join(", ")} commands passed against ${fixtureGraphRelativePath}, ` +
-      `and built CLI run passed through ${builtCliRunHarnessAdapters.join(" and ")} smoke fixtures across ${builtCliRunWorkspaceBackends.join(" and ")} workspace backends.`,
+    passed,
+    reason: passed
+      ? `Built CLI ${builtCliFixtureCommands.join(", ")} commands passed against ${fixtureGraphRelativePath}, ` +
+        `and ${harnessKind} runs passed across ${builtCliRunWorkspaceBackends.join(" and ")} workspace backends.`
+      : `Built CLI smoke failed for ${fixtureGraphRelativePath}: ${smokeFailures.join("; ")}`,
     details: {
-        built_cli: builtCliRelativePath,
-        fixture_graph: fixtureGraphRelativePath,
-        commands_run: [
-          `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath}`,
-          `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath} --show-compiled`,
-          `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath} --output-dir <validation package>`,
-          `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath} --diagram-output <compiled graph Mermaid>`,
-          ...builtCliRunHarnessAdapters.flatMap((harnessKind) =>
-            builtCliRunWorkspaceBackends.map((workspaceBackend) =>
-              `node ${builtCliRelativePath} run --graph <temporary ${harnessKind} ${workspaceBackend} smoke fixture>`
-          )
+      built_cli: builtCliRelativePath,
+      fixture_graph: fixtureGraphRelativePath,
+      commands_run: [
+        `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath}`,
+        `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath} --show-compiled`,
+        `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath} --output-dir <validation package>`,
+        `node ${builtCliRelativePath} validate --graph ${fixtureGraphRelativePath} --diagram-output <compiled graph Mermaid>`,
+        ...builtCliRunWorkspaceBackends.map(workspaceBackend =>
+          `node ${builtCliRelativePath} run --graph <temporary ${harnessKind} ${workspaceBackend} smoke fixture>`
         )
       ]
     }

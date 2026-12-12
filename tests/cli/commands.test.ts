@@ -142,11 +142,9 @@ async function executeCli(args: string[], cwd?: string, execution: {
     signal?: AbortSignal;
 } = {}) {
     const previousCodex = process.env.AGENTFLOW_CODEX_CLI_BIN;
-    const previousCursor = process.env.AGENTFLOW_CURSOR_CLI_BIN;
     if (previousCodex === undefined) {
         process.env.AGENTFLOW_CODEX_CLI_BIN = await getSharedMockCodexCli();
     }
-    process.env.AGENTFLOW_CURSOR_CLI_BIN ??= process.execPath;
     const graphFlagIndex = args.indexOf("--graph");
     const graphPath = graphFlagIndex === -1 ? undefined : args[graphFlagIndex + 1];
     if (graphPath) {
@@ -177,12 +175,6 @@ async function executeCli(args: string[], cwd?: string, execution: {
         else {
             process.env.AGENTFLOW_CODEX_CLI_BIN = previousCodex;
         }
-        if (previousCursor === undefined) {
-            delete process.env.AGENTFLOW_CURSOR_CLI_BIN;
-        }
-        else {
-            process.env.AGENTFLOW_CURSOR_CLI_BIN = previousCursor;
-        }
     }
 }
 async function initGitRepo(repoDir: string): Promise<void> {
@@ -193,11 +185,9 @@ async function initGitRepo(repoDir: string): Promise<void> {
     await execFileAsync("git", ["add", "README.md"], { cwd: repoDir });
     await execFileAsync("git", ["commit", "-m", "init"], { cwd: repoDir });
 }
-async function withMockValidateHarnesses<T>(run: () => Promise<T>): Promise<T> {
+async function withMockValidateCodex<T>(run: () => Promise<T>): Promise<T> {
     const previousCodex = process.env.AGENTFLOW_CODEX_CLI_BIN;
-    const previousCursor = process.env.AGENTFLOW_CURSOR_CLI_BIN;
     process.env.AGENTFLOW_CODEX_CLI_BIN = process.execPath;
-    process.env.AGENTFLOW_CURSOR_CLI_BIN = process.execPath;
     try {
         return await run();
     }
@@ -207,12 +197,6 @@ async function withMockValidateHarnesses<T>(run: () => Promise<T>): Promise<T> {
         }
         else {
             process.env.AGENTFLOW_CODEX_CLI_BIN = previousCodex;
-        }
-        if (previousCursor === undefined) {
-            delete process.env.AGENTFLOW_CURSOR_CLI_BIN;
-        }
-        else {
-            process.env.AGENTFLOW_CURSOR_CLI_BIN = previousCursor;
         }
     }
 }
@@ -276,7 +260,7 @@ describe("graph CLI", () => {
     });
     it("emits the compiled graph contract under validate --show-compiled", async () => {
         const graphPath = fileURLToPath(new URL("../graph/fixtures/repeat.graph.json", import.meta.url));
-        const result = await withMockValidateHarnesses(() => executeCli(["validate", "--graph", graphPath, "--show-compiled"]));
+        const result = await withMockValidateCodex(() => executeCli(["validate", "--graph", graphPath, "--show-compiled"]));
         const payload = JSON.parse(result.stdout);
         expect(result.exitCode).toBe(0);
         expect(payload.command).toBe("validate");
@@ -294,7 +278,7 @@ describe("graph CLI", () => {
     });
     it("validates through the compiler and returns compiled summary data", async () => {
         const graphPath = fileURLToPath(new URL("../graph/fixtures/repeat.graph.json", import.meta.url));
-        const result = await withMockValidateHarnesses(() => executeCli(["validate", "--graph", graphPath]));
+        const result = await withMockValidateCodex(() => executeCli(["validate", "--graph", graphPath]));
         const payload = JSON.parse(result.stdout);
         expect(result.exitCode).toBe(0);
         expect(payload.command).toBe("validate");
@@ -364,9 +348,9 @@ describe("graph CLI", () => {
                 ]
             }
         }, null, 2)}\n`);
-        const normalResult = await withMockValidateHarnesses(() => executeCli(["validate", "--graph", graphPath], tempRoot));
+        const normalResult = await withMockValidateCodex(() => executeCli(["validate", "--graph", graphPath], tempRoot));
         const normalPayload = JSON.parse(normalResult.stdout);
-        const strictResult = await withMockValidateHarnesses(() => executeCli(["validate", "--graph", graphPath, "--strict"], tempRoot));
+        const strictResult = await withMockValidateCodex(() => executeCli(["validate", "--graph", graphPath, "--strict"], tempRoot));
         const strictPayload = JSON.parse(strictResult.stdout);
         expect(normalResult.exitCode).toBe(0);
         expect(normalPayload.status).toBe("passed");
@@ -445,9 +429,9 @@ describe("graph CLI", () => {
             }
         }, null, 2)}\n`);
 
-        const normalResult = await withMockValidateHarnesses(() => executeCli(["validate", "--graph", graphPath], tempRoot));
+        const normalResult = await withMockValidateCodex(() => executeCli(["validate", "--graph", graphPath], tempRoot));
         const normalPayload = JSON.parse(normalResult.stdout);
-        const strictResult = await withMockValidateHarnesses(() => executeCli(["validate", "--graph", graphPath, "--strict"], tempRoot));
+        const strictResult = await withMockValidateCodex(() => executeCli(["validate", "--graph", graphPath, "--strict"], tempRoot));
         const strictPayload = JSON.parse(strictResult.stdout);
 
         expect(normalResult.exitCode).toBe(0);
@@ -506,11 +490,11 @@ fs.writeFileSync(outputPath, \`rendered svg\\n\${mermaid}\`);
         delete process.env.AGENTFLOW_MERMAID_RENDERER;
         delete process.env.AGENTFLOW_MERMAID_NPX_PACKAGE;
         try {
-            const writtenResult = await withMockValidateHarnesses(() => executeCli(["validate", "--graph", graphPath, "--diagram-output", diagramPath], tempRoot));
+            const writtenResult = await withMockValidateCodex(() => executeCli(["validate", "--graph", graphPath, "--diagram-output", diagramPath], tempRoot));
             const writtenPayload = JSON.parse(writtenResult.stdout);
-            const packageResult = await withMockValidateHarnesses(() => executeCli(["validate", "--graph", graphPath, "--output-dir", outputDir], tempRoot));
+            const packageResult = await withMockValidateCodex(() => executeCli(["validate", "--graph", graphPath, "--output-dir", outputDir], tempRoot));
             const packagePayload = JSON.parse(packageResult.stdout);
-            const npxImageResult = await withMockValidateHarnesses(() => executeCli([
+            const npxImageResult = await withMockValidateCodex(() => executeCli([
                 "validate",
                 "--graph",
                 graphPath,
@@ -520,7 +504,7 @@ fs.writeFileSync(outputPath, \`rendered svg\\n\${mermaid}\`);
                 "fixture-mermaid-cli@1.0.0"
             ], tempRoot));
             const npxImagePayload = JSON.parse(npxImageResult.stdout);
-            const mmdcImageResult = await withMockValidateHarnesses(() => executeCli([
+            const mmdcImageResult = await withMockValidateCodex(() => executeCli([
                 "validate",
                 "--graph",
                 graphPath,
@@ -597,7 +581,7 @@ fs.writeFileSync(outputPath, \`rendered svg\\n\${mermaid}\`);
     });
     it("renders compact interactive validate success output", async () => {
         const graphPath = fileURLToPath(new URL("../graph/fixtures/repeat.graph.json", import.meta.url));
-        const result = await withMockValidateHarnesses(() => executeCli(["validate", "--graph", graphPath]));
+        const result = await withMockValidateCodex(() => executeCli(["validate", "--graph", graphPath]));
         const rendered = renderCliStdout(result, { isTty: true });
         expect(result.exitCode).toBe(0);
         expect(rendered).toContain("Graph validated and run-ready.");
@@ -851,112 +835,6 @@ fs.writeFileSync(outputPath, \`rendered svg\\n\${mermaid}\`);
             }
             else {
                 process.env.AGENTFLOW_CODEX_CLI_BIN = previousCodex;
-            }
-            await rm(tempRoot, { recursive: true, force: true });
-        }
-    });
-    it("checks required Cursor MCPs from the node repo workspace during default validate", async () => {
-        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-cli-run-ready-cursor-mcp-"));
-        const repoDir = join(tempRoot, "repo");
-        const graphPath = join(tempRoot, "agentflow.graph.json");
-        const mockAgent = join(tempRoot, "mock-agent.mjs");
-        const previousCursor = process.env.AGENTFLOW_CURSOR_CLI_BIN;
-        await mkdir(repoDir, { recursive: true });
-        await initGitRepo(repoDir);
-        await writeFile(mockAgent, `#!/usr/bin/env node
-if (process.argv[2] === "mcp" && process.argv[3] === "list-tools") {
-  const identifier = process.argv[4];
-  if (identifier === "Glean") {
-    process.stdout.write("Tools for Glean (1):\\n- search (query)\\n");
-    process.exit(0);
-  }
-  process.stderr.write("MCP '" + identifier + "' requires authentication.\\nPlease run: cursor agent mcp login " + identifier + "\\n");
-  process.exit(1);
-}
-process.exit(0);
-`, "utf8");
-        await chmod(mockAgent, 0o755);
-        await writeFile(graphPath, `${JSON.stringify({
-            version: "1",
-            graph_id: "cli-run-ready-cursor-mcp",
-            intent: { goal: "Exercise cursor MCP readiness.", acceptance_criteria: ["CLI behavior matches the command contract."] },
-            repos: {
-                main: {
-                    path: "./repo"
-                }
-            },
-            defaults: {
-                launch_profile: "default",
-                workspace_backend: "inplace"
-            },
-            profiles: {
-                default: {
-                    harness: "cursor-cli",
-                    harness_config: {
-                        cursor: {
-                            required_mcps: ["Glean"]
-                        }
-                    }
-                }
-            },
-            graph: {
-                type: "sequence",
-                id: "root",
-                steps: [
-                    {
-                        type: "agent",
-                        id: "probe",
-                        intent: {
-                            goal: "Probe MCP.",
-                            acceptance_criteria: ["The node satisfies its acceptance criteria."],
-                            constraints: []
-                        },
-                        runtime: {
-                            repo: "main"
-                        }
-                    }
-                ]
-            }
-        }, null, 2)}\n`);
-        process.env.AGENTFLOW_CURSOR_CLI_BIN = mockAgent;
-        try {
-            const readyResult = await executeCli(["validate", "--graph", graphPath], tempRoot);
-            const readyPayload = JSON.parse(readyResult.stdout);
-            expect(readyResult.exitCode).toBe(0);
-            expect(readyPayload.checks.readiness.checks).toEqual(expect.arrayContaining([
-                expect.objectContaining({
-                    kind: "mcp",
-                    target: "main:Glean",
-                    status: "passed",
-                    message: expect.stringContaining("Cursor MCP \"Glean\" is authenticated")
-                })
-            ]));
-            const graph = JSON.parse(await readFile(graphPath, "utf8")) as Record<string, unknown>;
-            const defaultProfile = (graph.profiles as Record<string, unknown>).default as Record<string, unknown>;
-            defaultProfile.harness_config = {
-                cursor: {
-                    required_mcps: ["MissingMcp"]
-                }
-            };
-            await writeFile(graphPath, `${JSON.stringify(graph, null, 2)}\n`);
-            const blockedResult = await executeCli(["validate", "--graph", graphPath], tempRoot);
-            const blockedPayload = JSON.parse(blockedResult.stdout);
-            expect(blockedResult.exitCode).toBe(1);
-            expect(blockedPayload.checks.readiness.checks).toEqual(expect.arrayContaining([
-                expect.objectContaining({
-                    kind: "mcp",
-                    target: "main:MissingMcp",
-                    status: "blocked",
-                    message: expect.stringContaining("agent mcp login")
-                })
-            ]));
-        }
-        finally {
-            if (previousCursor === undefined) {
-                delete process.env.AGENTFLOW_CURSOR_CLI_BIN;
-            }
-            else {
-                process.env.AGENTFLOW_CURSOR_CLI_BIN = previousCursor;
             }
             await rm(tempRoot, { recursive: true, force: true });
         }
@@ -2847,6 +2725,7 @@ process.exit(0);
     it("prints graph help with the local-first contract", async () => {
         const graphHelp = await executeCli(["graph-help"]);
         expect(graphHelp.exitCode).toBe(0);
+        expect(graphHelp.stdout.split("\n")).toContain("Harness: codex-cli");
         expect(graphHelp.stdout).toContain("Executable node kinds: agent, exec, check, checkpoint");
         expect(graphHelp.stdout).toContain("Managed pattern scaffolds: pattern_deep_research, pattern_deep_work, pattern_work_list");
         expect(graphHelp.stdout).not.toContain("Legacy thin aliases");
@@ -2874,15 +2753,12 @@ process.exit(0);
             const path = join(repo, "agentflow.graph.json");
             await writeFile(path, example.stdout);
             const validate = () => executeCliRaw(["validate", "--graph", path, "--strict"], repo);
-            const validated = await withMockValidateHarnesses(validate);
+            const validated = await withMockValidateCodex(validate);
             expect(validated.exitCode).toBe(0);
             expect(JSON.parse(validated.stdout).findings).toMatchObject({ blockers: [], warnings: [] });
 
-            // A different worker can run even when the harness needed to verify and curate is missing.
-            graph.profiles.default.harness = "cursor-cli";
-            await writeFile(path, JSON.stringify(graph));
-            await withMockValidateHarnesses(async () => {
-                process.env.AGENTFLOW_CODEX_CLI_BIN = join(repo, "missing-supervisor");
+            await withMockValidateCodex(async () => {
+                process.env.AGENTFLOW_CODEX_CLI_BIN = join(repo, "missing-codex");
                 const result = await validate();
                 expect(result.exitCode).toBe(1);
                 expect(JSON.parse(result.stdout).findings.blockers).toEqual(expect.arrayContaining([

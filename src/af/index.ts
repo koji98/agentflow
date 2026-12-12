@@ -22,7 +22,7 @@ import type { ArtifactDefinition } from "../graph/authored.js";
 import { helperTimeoutSeconds } from "../graph/profiles.js";
 import type { ContextPacket } from "../runtime/context/packet.js";
 import type { CompiledExecutableNode, CompiledGraph, ResolvedTool } from "../graph/compiled.js";
-import type { ReasoningEffort } from "../graph/schema.js";
+import type { HarnessName, ReasoningEffort } from "../graph/schema.js";
 import type { CredentialSpecMap } from "../auth/types.js";
 import {
   decideAfCommand,
@@ -32,6 +32,7 @@ import {
 import { prepareAgentTools } from "../runtime/tools/setup.js";
 import { recordInvocationInput, redactArgv } from "../runtime/tools/invocation_log.js";
 import { pendingOperationGuidance } from "../runtime/tools/operations.js";
+import { resolveCodexBinary } from "../runtime/harness/codex_cli.js";
 import { startSpawnBroker } from "../runtime/harness/spawn_broker.js";
 import { buildCodexPermissionArgs, codexNetworkAccessEnv } from "../runtime/harness/codex_permissions.js";
 import { buildHarnessSpawnEnv, formatToolContract, renderArtifactTable } from "../runtime/harness/types.js";
@@ -99,7 +100,7 @@ interface RuntimeMetadata {
   keychain_account?: string;
   declared_artifacts: Record<string, ArtifactDefinition>;
   tools: ResolvedTool[];
-  harness?: "codex-cli" | "cursor-cli";
+  harness?: HarnessName;
   model?: string;
   reasoning_effort?: string;
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
@@ -2254,10 +2255,7 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
   await writeHelperSession(parentMetadata, updated);
 
   const logChunks: Buffer[] = [];
-  const harnessBin =
-    parentMetadata.harness === "cursor-cli"
-      ? (process.env.AGENTFLOW_CURSOR_CLI_BIN?.trim() || "agent")
-      : (process.env.AGENTFLOW_CODEX_CLI_BIN?.trim() || "codex");
+  const harnessBin = resolveCodexBinary();
   const helperArtifacts: Record<string, ArtifactDefinition> = {
     [artifactName]: {
       from: "output_dir",
@@ -2342,30 +2340,16 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
     signal: undefined
   });
 
-  const args =
-    parentMetadata.harness === "cursor-cli"
-      ? [
-          "-p",
-          "--output-format",
-          "json",
-          "--workspace",
-          parentMetadata.workspace_path,
-          "--sandbox",
-          session.sandbox === "danger-full-access" ? "disabled" : "enabled",
-          ...(session.sandbox !== "read-only" ? ["--force"] : []),
-          ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["--model", parentMetadata.model] : []),
-          prompt
-        ]
-      : [
-          "exec",
-          ...buildCodexPermissionArgs(session.sandbox, process.env[codexNetworkAccessEnv] !== "false", helperToolSetup.env.AGENTFLOW_AF_BROKER_DIR),
-          ...(session.sandbox === "workspace-write" ? [
-            "--add-dir", outputDir, "--add-dir", metadataRuntimeDir(parentMetadata)
-          ] : []),
-          ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["-m", parentMetadata.model] : []),
-          ...(parentMetadata.reasoning_effort ? ["-c", `model_reasoning_effort="${parentMetadata.reasoning_effort}"`] : []),
-          "-"
-        ];
+  const args = [
+    "exec",
+    ...buildCodexPermissionArgs(session.sandbox, process.env[codexNetworkAccessEnv] !== "false", helperToolSetup.env.AGENTFLOW_AF_BROKER_DIR),
+    ...(session.sandbox === "workspace-write" ? [
+      "--add-dir", outputDir, "--add-dir", metadataRuntimeDir(parentMetadata)
+    ] : []),
+    ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["-m", parentMetadata.model] : []),
+    ...(parentMetadata.reasoning_effort ? ["-c", `model_reasoning_effort="${parentMetadata.reasoning_effort}"`] : []),
+    "-"
+  ];
 
   const exitCode = await new Promise<number>((resolveExit) => {
     const child = spawn(harnessBin, args, {
@@ -2373,13 +2357,11 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
       env: helperEnv,
       timeout: timeoutSec * 1000,
       killSignal: "SIGKILL",
-      stdio: parentMetadata.harness === "cursor-cli" ? ["ignore", "pipe", "pipe"] : ["pipe", "pipe", "pipe"]
+      stdio: "pipe"
     });
     child.stdout?.on("data", (chunk: Buffer) => logChunks.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => logChunks.push(chunk));
-    if (parentMetadata.harness !== "cursor-cli" && child.stdin) {
-      child.stdin.end(prompt);
-    }
+    child.stdin.end(prompt);
     child.on("error", (error) => {
       logChunks.push(Buffer.from(error.message));
       resolveExit(127);

@@ -1925,7 +1925,7 @@ describe("runtime engine", () => {
                     harness: "codex-cli"
                 },
                 supervisor: {
-                    harness: "cursor-cli",
+                    harness: "codex-cli",
                     sandbox: "read-only"
                 }
             },
@@ -1956,7 +1956,10 @@ describe("runtime engine", () => {
                 ]
             }
         });
-        const harness = createHarness("codex-cli", async (invocation) => {
+        const harnesses: { "codex-cli"?: HarnessAdapter } = {};
+        harnesses["codex-cli"] = createHarness("codex-cli", async (invocation) => {
+            // Simulate losing access to Codex between submission and independent verification.
+            delete harnesses["codex-cli"];
             await writeFile(join(invocation.outputDir, "handoff.md"), "handoff\n");
             return {
                 status: "passed",
@@ -1972,9 +1975,7 @@ describe("runtime engine", () => {
             repo_sources: {
                 main: repoDir
             },
-            harnesses: {
-                "codex-cli": harness
-            }
+            harnesses
         });
         const attempt = run.attempts.find((candidate) => candidate.authored_id === "worker")!;
         expect(run.outcome).toBe("failed");
@@ -1983,14 +1984,14 @@ describe("runtime engine", () => {
                 type: "verification.completed",
                 payload: expect.objectContaining({
                     passed: false,
-                    summary: expect.stringContaining('Outcome verification requires harness "cursor-cli"')
+                    summary: expect.stringContaining('Outcome verification requires harness "codex-cli"')
                 })
             }),
             expect.objectContaining({
                 type: "outcome.verified",
                 payload: expect.objectContaining({
                     passed: false,
-                    verifier_harness: "cursor-cli",
+                    verifier_harness: "codex-cli",
                     parse_status: "unparseable"
                 })
             })
@@ -3960,15 +3961,15 @@ describe("runtime engine", () => {
         ]));
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("does not retry unsupported Cursor sandbox launch configuration", async () => {
-        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-runtime-cursor-sandbox-unsupported-"));
+    it("does not retry an unavailable Codex model", async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-runtime-codex-model-unavailable-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run");
         await mkdir(repoDir, { recursive: true });
         await initGitRepo(repoDir);
         const graph = compileGraph({
             version: "1",
-            graph_id: "runtime-cursor-sandbox-unsupported",
+            graph_id: "runtime-codex-model-unavailable",
             supervision: { profile: "supervisor", max_total_interventions: 3 },
             repos: {
                 main: {
@@ -3981,7 +3982,7 @@ describe("runtime engine", () => {
             },
             profiles: {
                 default: {
-                    harness: "cursor-cli"
+                    harness: "codex-cli"
                 }
             },
             graph: {
@@ -4011,14 +4012,14 @@ describe("runtime engine", () => {
             }
         });
         let launches = 0;
-        const harness = createHarness("cursor-cli", async () => {
+        const harness = createHarness("codex-cli", async () => {
             launches += 1;
             return {
                 status: "failed",
                 exitCode: 1,
-                stderr: "Sandbox mode is enabled but not available on this system. Run with sandbox disabled.",
+                stderr: "The requested Codex model is unavailable.",
                 metadata: {
-                    error: "Cursor CLI structured output failed: stdout was not a JSON object.\nCursor CLI stderr:\nSandbox mode is enabled but not available on this system. Run with sandbox disabled.",
+                    error: "The requested Codex model is unavailable.",
                     failure_code: "harness_configuration_unsupported"
                 }
             };
@@ -4030,7 +4031,7 @@ describe("runtime engine", () => {
                 main: repoDir
             },
             harnesses: {
-                "cursor-cli": harness
+                "codex-cli": harness
             }
         });
         const attempts = run.attempts.filter((attempt) => attempt.authored_id === "writer");

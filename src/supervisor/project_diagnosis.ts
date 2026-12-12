@@ -10,8 +10,7 @@ import type { SupervisorCausalContext, SupervisorRecoveryTarget } from "./causal
 import { writeProjectState } from "./project_state.js";
 import type { ProjectDiagnosis, SupervisorProjectContext } from "./types.js";
 
-// Cursor wraps the assistant answer in a transport envelope. Never accept
-// fields from that envelope as the supervisor's decision.
+// Prefer the final answer when both a transcript and parsed output exist.
 export function supervisorAnswer(result: HarnessResult): unknown {
   if (result.status !== "passed") return;
   const text = result.transcript?.last_message?.trim();

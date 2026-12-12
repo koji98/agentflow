@@ -10,7 +10,7 @@ sequenceDiagram
   participant CLI as agentflow CLI
   participant Graph as graph loader
   participant Runtime
-  participant Harness as Codex/Cursor
+  participant Harness as Codex CLI
   participant Supervisor
   participant Delivery
 
@@ -41,7 +41,7 @@ Validation follows the same front half as a run, but stops before execution:
 4. Resolve launch settings from `defaults` and `profiles`.
 5. Compile the graph into primitive runtime nodes, edges, scopes, resolved tools, credential specs, and artifact references.
 6. Run full authoring review diagnostics.
-7. Run local readiness checks for repos, commands, ambient CLI hints, harnesses, plugin tool help, credentials, and context pointers.
+7. Run local readiness checks for repos, commands, ambient CLI hints, Codex CLI, plugin tool help, credentials, and context pointers.
 8. Optionally emit compiled JSON, a validation package, Mermaid text, or a rendered Mermaid image.
 
 `validate --show-compiled` is the most direct way to inspect the contract the runtime will execute. `validate --output-dir` writes a reusable validation package. `validate --diagram-output` is for reviewing graph shape, dependencies, scopes, and artifact handoffs visually.

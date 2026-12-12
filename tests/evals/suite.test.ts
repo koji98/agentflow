@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -161,6 +161,36 @@ async function writeMinimalV1Suite(root: string): Promise<string> {
     return suiteDir;
 }
 describe("eval suite v1 loading", () => {
+    it("rejects unsupported workflow and quality harnesses without falling back to Codex", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-eval-harness-"));
+        try {
+            const dir = await writeMinimalV1Suite(root);
+            const suitePath = join(dir, "eval.json");
+            const suite = JSON.parse(await readFile(suitePath, "utf8"));
+            const scenarioPath = join(dir, suite.scenarios[0]);
+            const scenario = JSON.parse(await readFile(scenarioPath, "utf8"));
+            scenario.workflow.harness = "unknown-cli";
+            await writeFile(scenarioPath, JSON.stringify(scenario));
+            const workflow = await loadEvalSuite(root, dir);
+            expect(workflow.diagnostics).toContainEqual(expect.objectContaining({
+                message: "Eval scenario workflow harness must be codex-cli."
+            }));
+
+            scenario.workflow.harness = "codex-cli";
+            await writeFile(scenarioPath, JSON.stringify(scenario));
+            const quality = suite.criteria.find((criterion: { kind: string }) => criterion.kind === "quality");
+            for (const unsupported of ["unknown-cli", null, ""]) {
+                quality.harness = unsupported;
+                await writeFile(suitePath, JSON.stringify(suite));
+                const judge = await loadEvalSuite(root, dir);
+                expect(judge.diagnostics).toContainEqual(expect.objectContaining({
+                    message: "quality criterion harness must be codex-cli."
+                }));
+            }
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
     it("rejects ambiguous storage IDs and rubric directories before a run", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-eval-storage-"));
         const suiteDir = await writeMinimalV1Suite(tempRoot);

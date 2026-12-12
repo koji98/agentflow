@@ -6,7 +6,7 @@ import type { CliHint } from "../../graph/authored.js";
 import type { ResolvedSkill, ResolvedTool } from "../../graph/compiled.js";
 import type { HarnessCapabilities } from "../../graph/harness_capabilities.js";
 import type { EffectiveHarnessConfig } from "../../graph/profiles.js";
-import type { ReasoningEffort } from "../../graph/schema.js";
+import type { HarnessName, ReasoningEffort } from "../../graph/schema.js";
 import type { NativeToolReceipts } from "../verification/tool_receipts.js";
 import { withoutParentExecutionBindings } from "../tools/environment.js";
 import type {
@@ -14,7 +14,6 @@ import type {
   SupervisorRecoveryEnvelope
 } from "../../supervisor/types.js";
 
-export type HarnessKind = "codex-cli" | "cursor-cli";
 export type AiEvaluatorSurface = "ai_check" | "managed_criterion" | "eval_quality_judge";
 
 export interface ArtifactRepairPromptContext {
@@ -103,7 +102,7 @@ export interface HarnessResult {
 }
 
 export interface HarnessAdapter {
-  readonly kind: HarnessKind;
+  readonly kind: HarnessName;
   readonly capabilities: HarnessCapabilities;
   checkReadiness?(): Promise<string[]> | string[];
   run(invocation: AgentInvocation): Promise<HarnessResult>;
@@ -133,48 +132,6 @@ export function commandAvailable(binary: string, environment: NodeJS.ProcessEnv 
   return pathEntries.some(entry => extensions.some(extension =>
     canAccessExecutable(resolve(cwd, entry, binary + extension))
   ));
-}
-
-export function resolveCliBinary(
-  configuredBinary: string | undefined,
-  envVarName: string,
-  defaultBinary: string
-): string {
-  const envBinary = process.env[envVarName]?.trim();
-  return configuredBinary?.trim() || envBinary || defaultBinary;
-}
-
-export function formatMissingHarnessBinaryMessage(
-  kind: HarnessKind,
-  binary: string,
-  envVarName: string
-): string {
-  return `${kind} harness binary "${binary}" is unavailable. Install it on PATH or set ${envVarName}.`;
-}
-
-export function collectMissingHarnessBinaryDiagnostics(
-  kind: HarnessKind,
-  binary: string,
-  envVarName: string
-): string[] {
-  if (!commandAvailable(binary)) {
-    return [formatMissingHarnessBinaryMessage(kind, binary, envVarName)];
-  }
-
-  return [];
-}
-
-export function normalizeHarnessLaunchError(
-  error: unknown,
-  kind: HarnessKind,
-  binary: string,
-  envVarName: string
-): Error {
-  if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-    return new Error(formatMissingHarnessBinaryMessage(kind, binary, envVarName));
-  }
-
-  return error instanceof Error ? error : new Error(String(error));
 }
 
 export function deriveContextManifestPath(contextPacketPath: string): string {

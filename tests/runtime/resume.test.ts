@@ -1509,13 +1509,12 @@ describe("runtime resume", () => {
                 }
             },
             async setupRepo(repoDir) {
-                await mkdir(join(repoDir, ".cursor", "rules"), { recursive: true });
                 await writeFile(join(repoDir, "AGENTS.md"), "v1\n");
-                await writeFile(join(repoDir, ".cursor", "rules", "review.mdc"), "v1\n");
+                await writeFile(join(repoDir, "AGENTS.override.md"), "v1\n");
             }
         });
         await writeFile(join(fixture.repoDir, "AGENTS.md"), "updated\n");
-        await writeFile(join(fixture.repoDir, ".cursor", "rules", "review.mdc"), "updated\n");
+        await writeFile(join(fixture.repoDir, "AGENTS.override.md"), "updated\n");
         const resumed = await buildResumedSession(fixture);
         expect(resumed.preserved_node_count).toBe(1);
         expect(resumed.restarted_node_count).toBe(0);

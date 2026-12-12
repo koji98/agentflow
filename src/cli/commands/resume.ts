@@ -22,8 +22,6 @@ import { resolveLaunchConfig } from "../../graph/profiles.js";
 import { workspaceBackends } from "../../graph/schema.js";
 import { loadAuthoredGraphDocument } from "../../graph/validate.js";
 import { resumeCompiledGraph } from "../../runtime/core/engine.js";
-import { createCodexCliHarness } from "../../runtime/harness/codex_cli.js";
-import { createCursorCliHarness } from "../../runtime/harness/cursor_cli.js";
 import { readMatchingSubmission } from "../../runtime/verification/submission.js";
 import type { RuntimeEventEnvelope } from "../../runtime/events.js";
 import { createResumedRuntimeSession } from "../../runtime/resume.js";
@@ -36,6 +34,7 @@ import {
   parseScriptedCheckpointDecisions
 } from "../checkpoint.js";
 import {
+  createCliHarnesses,
   createGraphCliInvocation,
   createGraphPathResolution,
   createResumeCliInvocation,
@@ -688,14 +687,7 @@ export const resumeCommand = {
       graph_path: loaded.absolute_path,
       authored_graph: loaded.document,
       compile_diagnostics: compilation.diagnostics,
-      harnesses: {
-        "codex-cli": createCodexCliHarness(
-          environment.AGENTFLOW_CODEX_CLI_BIN ? { binary: environment.AGENTFLOW_CODEX_CLI_BIN } : {}
-        ),
-        "cursor-cli": createCursorCliHarness(
-          environment.AGENTFLOW_CURSOR_CLI_BIN ? { binary: environment.AGENTFLOW_CURSOR_CLI_BIN } : {}
-        )
-      },
+      harnesses: createCliHarnesses(environment),
       executors: {
         checkpoint: checkpointExecutor
       },

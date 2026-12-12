@@ -325,7 +325,7 @@ Runtime behavior:
 - Tool `--help` must be fast, read-only, credential-free, side-effect-free, and exit `0`.
 - Tool help output must include purpose, `Usage:`, arguments/options, defaults, configured defaults with secret-looking values redacted, `Output:`, `Exit codes:`, and `Examples:`.
 - `AGENTFLOW_TOOL_<NAME>_<KEY>` env vars carry non-secret tool config only inside the plugin tool subprocess.
-- Credential values are not exported to the Codex CLI or Cursor CLI harness environment.
+- Agentflow keeps plugin credential values out of the Codex CLI environment.
 - Generated tool launchers resolve credentials just before starting the plugin tool subprocess and inject `AGENTFLOW_CREDENTIAL_<SCOPE>_<FIELD>` only into that child process.
 - Generated tool launchers do not resolve credentials for `--help`; they pass non-secret config defaults and append a `Runtime configured defaults` section with secret-looking keys redacted.
 - Missing required credentials are emitted as typed runtime authority requests by Agentflow-owned preflight before the agent runs. Generated launcher credential failures are paired audit logs only; agents, verifier text, stderr, helper prose, and debug files cannot turn credential-looking text into a pause by themselves.
@@ -356,7 +356,7 @@ Tool risk is described in the tool `description` and bounded by graph or node `i
 - `af` is a reserved callable name for Agentflow's runtime CLI and cannot be used as a plugin tool alias.
 - Managed tool `config` is for non-secret graph-provided config values only. It is not a CLI argument schema; exact CLI arguments belong in the tool's own `--help` and are passed by the agent at invocation time. Secret-looking keys such as `token`, `secret`, `password`, or `api_key` are rejected; put those in plugin `credentials` and configure them with `agentflow auth`.
 
-These rules keep tool authority visible in the graph and consistent across Codex CLI and Cursor CLI.
+The graph records which plugin tools each Codex worker can use.
 
 ## Validation
 

@@ -19,11 +19,11 @@ The unit of continuity is one project. There are three different reasons to invo
 
 | Responsibility | Session lifetime | What survives |
 | --- | --- | --- |
-| Worker | A native harness session owns a substantial outcome. A safe Codex stream disconnect can reconnect to that exact thread. | Workspace, milestones, operation receipts, artifacts, and a fingerprinted submission. |
+| Worker | A Codex session owns a substantial outcome. A safe Codex stream disconnect can reconnect to that exact thread. | Workspace, milestones, operation receipts, artifacts, and a fingerprinted submission. |
 | Supervisor | The runtime owns one decision history for the run. A hard decision uses a fresh read-only session with a point-in-time project record. | Eligible targets, cited executions, prior tactics, the next worker result **and the result of the original gate**, budget and unresolved examples. |
 | Verifier | Fresh read-only review of a submission or the integrated result. | Verdict, observations for the graph requirements and exact cases to recheck. |
 
-A permanent supervisor chat would need to survive compaction, a CLI crash, changed evidence and both harnesses. It could also defend a repair it proposed. Instead the runtime reconstructs the decision from durable sources at the time of the failure. A fresh reviewer sees the current work and is free to reject an earlier strategy. Earlier recommendations are evidence, never new scope. [Project state](../../src/supervisor/project_state.ts) builds the same view for recovery and final review.
+A permanent supervisor chat would need to survive compaction, a CLI crash and changes to the evidence. It could also defend a repair it proposed. Instead the runtime reconstructs the decision from durable sources at the time of the failure. A fresh reviewer sees the current work and is free to reject an earlier strategy. Earlier recommendations are evidence, never new scope. [Project state](../../src/supervisor/project_state.ts) builds the same view for recovery and final review.
 
 ### Example of an ambiguous failure
 
@@ -166,19 +166,18 @@ See `context-and-artifacts.md` for the context resolution lifecycle, repeat sele
 
 ## Harness Contract
 
-Codex CLI and Cursor CLI are adapters behind one Agentflow harness contract. Both receive:
+Agentflow calls Codex CLI for every `agent` node. Each invocation receives the resources specified for that attempt.
 
-- the same rendered prompt envelope
-- the same agent-facing context brief
-- the same generated `af` runtime CLI
-- the same artifact contract
-- the same plugin tool contract
-- the same sandbox and timeout policy
-- the same `$AGENTFLOW_OUTPUT_DIR`
+- Rendered prompt and agent-facing context brief
+- Generated `af` runtime CLI
+- Artifact contract
+- Granted plugin tools
+- Sandbox and timeout policy
+- `$AGENTFLOW_OUTPUT_DIR`
 
-Both adapters also support `check_kind: "ai"`. AI checks run in the read-only sandbox and must return structured evaluation JSON. Codex checks have network access by default so they can start local test servers; app files stay read-only. See [Codex permissions](codex-permissions.md). Cursor runs with JSON output enabled and uses Cursor model ids directly; graphs must not set `reasoning_effort` on Cursor profiles or Cursor agent/check nodes.
+Codex runs `check_kind: "ai"` in a read-only sandbox and returns structured evaluation JSON. AI checks have network access by default so they can start local test servers while app files remain read-only. See [Codex permissions](codex-permissions.md).
 
-Continuity comes from Agentflow artifacts and resume logic, not from assuming persistent harness chat state.
+A worker can reconnect to its own thread after a safe stream disconnect. A supervisor retry or CLI resume starts from recorded evidence and retained workspace state.
 
 ## Agent Runtime CLI
 
@@ -186,7 +185,7 @@ Continuity comes from Agentflow artifacts and resume logic, not from assuming pe
 
 The runtime metadata file referenced by `$AGENTFLOW_RUNTIME_METADATA` includes run id, graph id, agent id, node id, workspace path, runtime artifact destination, context paths, declared artifacts, granted plugin tool metadata, and non-secret credential metadata. It does not contain credential values. Runtime preflight checks required credential availability before the agent runs; secret fields stay in macOS Keychain and are resolved only for the plugin subprocess. Default agent-facing prompts and `af orient` do not expose transient artifact destination paths; agents publish declared artifacts with `af artifact write <name>` or `af artifact write <name> --file <path>`.
 
-`af` commands are runtime-owned and file-backed against the run root. In sandboxed harnesses, the generated wrapper sends the command to the parent Agentflow broker through an ephemeral `/tmp` request channel; the parent performs the canonical run-root write and returns stdout/stderr to the agent. This keeps the agent command surface simple while preventing harness writable-root differences from causing artifact, milestone, or completion-packet failures.
+`af` commands are runtime-owned and file-backed against the run root. In a sandboxed Codex session, the generated wrapper sends the command to the parent Agentflow broker through an ephemeral `/tmp` request channel; the parent performs the canonical run-root write and returns stdout/stderr to the agent. This keeps the agent command surface simple while preventing harness writable-root differences from causing artifact, milestone, or completion-packet failures.
 
 - `af orient` orients the node against the current runtime contract and context pointers.
 - `af milestone add/log/complete/block` records macro work state and audit evidence.
@@ -268,7 +267,7 @@ Agentflow has two human-in-the-loop mechanisms, and they are intentionally diffe
 
 `checkpoint` is authored workflow structure. It is a planned human gate that reviews a declared artifact at a known point in the graph. In this release, checkpoints are valid only inside `repeat` bodies so a deny decision can feed the next iteration with operator feedback. A checkpoint used as the repeat `until` node behaves like the loop's planned decision sensor: pass exits the loop, deny can drive another iteration, and abort cancels the run.
 
-`pause_for_authority` is the persisted run state for a typed authority pause. It is not an authored node, and the supervisor reaches it only after a trusted runtime component emits an `AuthorityRequest`. Trusted producers are checkpoint execution, credential/readiness preflight, harness adapters, and explicit operator input. The fixed authority categories are missing credentials, missing harness authentication, planned checkpoints, external side-effect approval, and operator-authored pauses. Free text from agents, verifiers, helpers, stderr, plugin tool debug files, and completion blockers cannot create an authority pause. Graph contract changes, repo/sandbox/scope expansion, product ambiguity, local context gaps, validation issues, artifact failures, workspace pollution, and recoverable environment failures recover autonomously or fail contractually with evidence. A pause writes durable run state, records `supervisor.paused`, sets the run status to `paused`, and waits for `agentflow resume --human-action ...`.
+`pause_for_authority` is the persisted run state for a typed authority pause. It is not an authored node, and the supervisor reaches it only after a trusted runtime component emits an `AuthorityRequest`. Trusted producers are checkpoint execution, credential/readiness preflight, the Codex adapter, and explicit operator input. The fixed authority categories are missing credentials, missing harness authentication, planned checkpoints, external side-effect approval, and operator-authored pauses. Free text from agents, verifiers, helpers, stderr, plugin tool debug files, and completion blockers cannot create an authority pause. Graph contract changes, repo/sandbox/scope expansion, product ambiguity, local context gaps, validation issues, artifact failures, workspace pollution, and recoverable environment failures recover autonomously or fail contractually with evidence. A pause writes durable run state, records `supervisor.paused`, sets the run status to `paused`, and waits for `agentflow resume --human-action ...`.
 
 This mirrors the durable interrupt/resume shape used by production agent runtimes: the run state is persisted before asking a human, resources are released, and resume input is recorded as part of the audit trail. Agentflow implements that locally through run-root artifacts rather than a remote checkpoint database.
 
@@ -298,7 +297,7 @@ Evaluation has five lanes:
 - `suite.ts`: suite loading, path-specific validation diagnostics, graph-template rendering, and strict judge JSON parsing.
 - `runner.ts`: trial environment setup, local docs/tool fixture wiring, deterministic simulation proxy wiring, normal `agentflow run` execution, trace packet writing, criteria evaluation, scorecard aggregation, reports, inspect, and compare.
 - `trace.ts`: normalized packet extraction from run roots, including trajectory, supervisor recovery-learning evidence, prompt/context diagnostics summaries, delivery state, and compact metrics.
-- `graders.ts`: custom script criterion execution and quality criterion invocation through the same Codex/Cursor-compatible harness interface as AI checks.
+- `graders.ts`: custom script criterion execution and quality criterion invocation through the same Codex CLI interface as AI checks.
 
 Eval runner inputs are local files. A trial copies the scenario repo environment, optionally initializes git, optionally starts a local docs environment, optionally places copied tool fixtures on `PATH`, optionally creates deterministic simulation proxy tools, renders a graph template with scenario/variant/environment placeholders, and runs the rendered graph through the normal runtime. When a run root exists, grading proceeds even if the graph failed or paused so expected failure and expected pause cases can be scored.
 
@@ -322,7 +321,7 @@ Policy rules:
 
 - declaring a managed tool in top-level `tools` registers it for reuse; granting it through node support or a capability is the operator approval to expose that CLI to that agent
 - tool wrappers run inside the same node sandbox and timeout
-- credential values are checked by runtime-owned preflight, and credential values plus non-secret managed tool `config` values are resolved for the plugin subprocess without exporting them into the Codex or Cursor harness environment
+- credential values are checked by runtime-owned preflight, and credential values plus non-secret managed tool `config` values are resolved for the plugin subprocess without exporting them into the Codex CLI environment
 - plugin manifests do not declare default CLI arguments; exact tool CLI arguments belong in the tool's `--help` and are passed by the agent when invoking the callable tool
 - `config_schema` only validates graph-provided default config values
 - executable `--help` is required for every plugin tool, must run without credentials or side effects, and is checked by `agentflow validate --graph ...`

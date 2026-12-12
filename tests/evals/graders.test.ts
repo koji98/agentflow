@@ -20,10 +20,6 @@ vi.mock("../../src/runtime/harness/codex_cli.js", () => ({
     createCodexCliHarness: () => fakeHarness
 }));
 
-vi.mock("../../src/runtime/harness/cursor_cli.js", () => ({
-    createCursorCliHarness: () => fakeHarness
-}));
-
 const { runQualityCriterion } = await import("../../src/evals/graders.js");
 
 describe("eval quality graders", () => {

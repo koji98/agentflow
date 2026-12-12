@@ -66,7 +66,7 @@ printf %s "$GITHUB_TOKEN" | agentflow auth set --scope github --key token --secr
 agentflow auth list
 ```
 
-Secret fields are stored in macOS Keychain and must be supplied with `--value-stdin` so the secret is not placed in the CLI argv. They are not exported into Codex CLI or Cursor CLI harness environments; generated plugin tool launchers resolve them only when starting the plugin tool subprocess.
+Use `--value-stdin` to keep secrets out of the CLI arguments. Agentflow stores secret fields in macOS Keychain. Generated plugin launchers retrieve them only for the plugin subprocess and keep them out of the Codex CLI environment.
 
 ## Launch
 
@@ -78,13 +78,13 @@ Important launch behavior:
 
 - `workspace_backend: "worktree"` creates isolated Git worktrees. Failed, canceled, and paused runs retain their worktrees under the run root for resume. A successful run removes its worktrees after capturing the changes. Capture compares against the launch commit, including commits made by the worker. If a patch cannot represent an entry, such as a nested Git repository or a changed submodule, the run retains the checkout and records the cause in `capture-error.txt`.
 - `workspace_backend: "inplace"` runs directly against the configured repo path.
-- Codex CLI and Cursor CLI receive the same Agentflow context, `af` runtime CLI, plugin tool, artifact, timeout, and sandbox contract.
-- Normal worker harnesses inherit native Codex/Cursor config by default to preserve direct-run quality. Set `profiles.*.harness_config.isolation: "isolated"` when reproducibility is more important than native harness parity. Runtime trust checks still force isolated config.
+- Set `harness` to `"codex-cli"` in profiles. Each worker receives a context brief, `af` runtime CLI, granted plugin tools, artifact contract, time limits and sandbox.
+- Workers inherit your Codex configuration by default. Set `profiles.<name>.harness_config.isolation` to `"isolated"` for reproducibility. Runtime trust checks always use isolated configuration.
 - Codex CLI profiles default native `approval_policy` to `"never"` so non-interactive harness runs do not stop for Codex approval prompts. Use the graph `sandbox` to set node authority; override `profiles.*.harness_config.codex.config.approval_policy` only for intentional direct-harness parity experiments.
 - Codex runs have network access by default. This lets read-only judges start local test servers. File access still follows `sandbox`. A test that writes app files may still fail in a read-only run. See [Codex permissions](../technical/codex-permissions.md) for the network-off setting and CLI requirements.
 - A worker has up to 72 hours per invocation. One hour without native progress or milestone updates triggers recovery. An active shell command can stay quiet for six hours. The graph can span multiple invocations over several days.
 - A Codex worker can reconnect to its own thread twice within an attempt after a structured stream disconnect. An unfinished tool call blocks reconnection. Supervisor retries and `agentflow resume` start fresh sessions with recorded attempt memory and `af orient`. [Worker lifecycle](../technical/runtime-tooling.md#worker-lifecycle)
-- `model: "auto"` leaves model selection to the configured harness. It does not switch between Codex CLI and Cursor CLI; choose the harness through `profiles`.
+- `model: "auto"` leaves model selection to Codex CLI. Pin a model available to your account on both the worker and supervisor profiles for comparable runs.
 - `checkpoint` nodes are planned human gates inside repeat bodies; they prompt on a TTY when reached and feed pass, deny, or abort back into the graph.
 - Supervisor authority pauses are not graph nodes; they require a typed runtime `AuthorityRequest`. Local context, validation, artifact, workspace, graph-contract, repo/sandbox/scope, and recoverable environment failures recover autonomously or fail with evidence instead of asking a human.
 - Terminal runs write the delivery package after run completion.
@@ -279,10 +279,10 @@ Review eval output in this order:
 For real Codex-backed eval plumbing, run:
 
 ```bash
-node scripts/validate-real-evals.mjs --harness codex-cli
+npm run validate:real-evals
 ```
 
-The real validator skips only when `codex-cli` is unavailable. When the binary exists, incomplete artifacts, invalid criteria scorecards, invalid quality output, or incorrect expected behavior fail validation.
+The real validator skips only when the Codex CLI binary is unavailable. When the binary exists, incomplete artifacts, invalid criteria scorecards, invalid quality output, or incorrect expected behavior fail validation.
 
 ## Delivery Review
 
@@ -321,4 +321,4 @@ npm run build
 npm run validate:smoke
 ```
 
-`validate:smoke` runs lightweight package checks and exercises the built CLI against the repeat fixture across Codex CLI, Cursor CLI, `inplace`, and `worktree` combinations. It does not rerun the full `npm test` suite.
+`validate:smoke` runs lightweight package checks and exercises the built CLI with a simulated Codex worker on both `inplace` and `worktree` backends. Use [the live project recovery scenario](../technical/codex-permissions.md#test-a-handoff) to check the installed CLI and model.

@@ -310,27 +310,22 @@ describe("runtime checks", () => {
     }
   });
 
-  it("runs Cursor AI checks when the harness provides the strict read-only contract", async () => {
-    const harness = createHarness("cursor-cli", async () => {
+  it("uses the final Codex answer for a read-only AI check", async () => {
+    const harness = createHarness("codex-cli", async () => {
       return {
         status: "passed",
         exitCode: 0,
         transcript: {
           last_message: '{"passed":true,"score":1,"summary":"ok"}'
         },
-        outputJson: {
-          type: "result",
-          subtype: "success",
-          is_error: false,
-          result: '{"passed":true,"score":1,"summary":"ok"}'
-        }
+        stdout: "non-verdict output"
       };
     });
 
     const result = await runAiCheck({
       harness,
       run_id: "run-1",
-      execution_id: "exec-cursor-readonly",
+      execution_id: "exec-codex-readonly",
       repo_alias: "main",
       repo_path: process.cwd(),
       model: "gpt-5-judge",

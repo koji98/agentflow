@@ -42,7 +42,7 @@ export const releaseConfidenceCommandChecks = [
 
 export const confidenceResidualRisks = [
   "operator artifact inspection remains unproven beyond deterministic file and JSON assertions",
-  "real harness behavior stays unproven unless validate:real-harness is also run",
+  "real Codex behavior stays unproven unless validate:real-harness is also run",
   "abrupt packaged-CLI death and reopen behavior remains unproven end to end",
   "machine-specific git, filesystem, auth, and repo-topology variation remains only partially represented"
 ];
@@ -290,7 +290,7 @@ async function runReleaseConfidence() {
     planned_commands: releaseConfidenceCommandChecks.map((check) => check.command),
     checks,
     residual_risks: [
-      "real Cursor harness behavior remains unproven unless validate:real-harness is also run against Cursor on a machine with Cursor installed",
+      "the optional Codex recovery scenarios require separate validate:real-harness runs",
       "machine-specific git, filesystem, auth, and repo-topology variation remains partially represented even after the release sentinel sweep"
     ],
     reasons: reasons.length > 0 ? reasons : [`Release confidence validation passed across ${checks.length} checks.`]

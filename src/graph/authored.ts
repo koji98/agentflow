@@ -3,7 +3,6 @@ import type {
   ArtifactSourceKind,
   CheckKind,
   ContextSelector,
-  CursorSandboxMode,
   FailureBehavior,
   HarnessName,
   LoweredManagedKind,
@@ -51,28 +50,9 @@ export interface CodexHarnessConfig {
   notify?: unknown[];
 }
 
-export interface CursorHarnessPermissions {
-  allow?: string[];
-  deny?: string[];
-}
-
-export interface CursorHarnessConfig {
-  config?: Record<string, unknown>;
-  permissions?: CursorHarnessPermissions;
-  /** Overrides the Cursor CLI `--sandbox` flag. Use disabled for Cursor allowlist mode on systems without OS sandbox support. */
-  sandbox_mode?: CursorSandboxMode;
-  /** Cursor MCP server identifiers that must be authenticated and loadable for run-ready validation. */
-  required_mcps?: string[];
-  /** When true, passes `--approve-mcps` so Cursor Agent auto-approves MCP servers (needed for headless Glean/MCP use). */
-  approve_mcps?: boolean;
-  /** When true, passes `--trust` for headless workspace trust without prompts. */
-  trust_workspace?: boolean;
-}
-
 export interface HarnessConfig {
   isolation?: HarnessIsolationMode;
   codex?: CodexHarnessConfig;
-  cursor?: CursorHarnessConfig;
 }
 
 export interface PluginToolReference {

@@ -4,7 +4,7 @@
 
 Agentflow becomes a supervised execution runtime for long-running coding work.
 
-It lets a team hand off a feature, refactor, migration, or review-sized task to powerful external agent harnesses and team-specific tools, while preserving human understanding, control, and trust throughout the run.
+Teams hand off projects to Codex CLI with the tools they already use. They approve the scope and success criteria up front and can trace the result back to that approval.
 
 The core promise is simple:
 
@@ -13,7 +13,7 @@ The core promise is simple:
 - a supervisor keeps the run healthy, aligned, and recoverable
 - the system returns not just code, but a trustworthy delivery package
 
-Agentflow should feel like the reliability, traceability, and comprehension layer on top of Codex-, Cursor-, and team-tool-driven execution.
+Agentflow should make it possible to trust a long Codex run without watching each step.
 
 ## Product Thesis
 
@@ -227,11 +227,9 @@ The runtime should understand the difference between a read-only context tool an
 
 ## Harness Model
 
-External coding agents remain adapters, not hidden control planes.
+Codex CLI owns planning, implementation, testing and repair within each assigned outcome. Agentflow owns the approved graph, execution boundaries and the evidence for acceptance.
 
-Codex CLI, Cursor CLI, and future CLIs are execution backends that Agentflow supervises through a stable adapter contract.
-
-Continuity should come from durable state and artifacts, not from assuming a persistent chat session exists inside the harness.
+A worker can reconnect to its own Codex thread after a safe interruption. The supervisor should reconstruct the project from durable evidence so it can reassess earlier decisions even when the previous session is unavailable.
 
 ## Ideal Operator Experience
 
@@ -249,7 +247,7 @@ The system should make long-running agent work feel governable rather than opaqu
 
 ## Final Direction
 
-Agentflow should become the trusted runtime for delegating large engineering tasks to agent harnesses without losing understanding.
+Agentflow should become the trusted runtime for delegating large engineering projects to Codex CLI while preserving human understanding and control.
 
 The authored DAG stays.
 

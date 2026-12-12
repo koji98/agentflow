@@ -30,7 +30,7 @@ Other examples
 - `pattern-deep-research-showcase.json`: explicit research angles plus downstream handoff.
 - `pattern-deep-work-showcase.json`: completion criteria, scorecard loop, and downstream handoff.
 - `pattern-work-list-showcase.json`: a bounded documentation audit with a frozen work list and a stable output.
-- `ship-feature.graph.json`: Codex/Cursor-compatible plugin tool example using the local babysit plugin.
+- `ship-feature.graph.json` shows how a Codex worker uses the local babysit plugin.
 
 The two primitive examples check the package name and operator scripts using `check-package.mjs`. The script writes `verification.json` under the check's output directory, where the runtime evaluates its `passed` field.
 
@@ -44,7 +44,7 @@ agentflow validate --graph docs/examples/graphs/feature-showcase.json
 agentflow validate --graph docs/examples/graphs/feature-showcase.json --show-compiled
 ```
 
-Run only after confirming the selected harness and workspace backend are appropriate for your machine:
+Confirm that Codex CLI can use the selected model and review the workspace backend before launch.
 
 ```bash
 agentflow run --graph docs/examples/graphs/feature-showcase.json

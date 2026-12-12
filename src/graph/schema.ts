@@ -9,9 +9,8 @@ export const managedPatternKinds = [
   "pattern_work_list"
 ] as const;
 export const workspaceBackends = ["inplace", "worktree"] as const;
-export const harnessNames = ["codex-cli", "cursor-cli"] as const;
+export const harnessNames = ["codex-cli"] as const;
 export const sandboxModes = ["read-only", "workspace-write", "danger-full-access"] as const;
-export const cursorSandboxModes = ["enabled", "disabled"] as const;
 export const reasoningEfforts = ["none", "low", "medium", "high", "xhigh"] as const;
 export const checkKinds = ["deterministic", "ai"] as const;
 export const contextSelectors = [
@@ -55,7 +54,6 @@ export type LoweredManagedKind = ManagedPatternKind | `plugin:${string}`;
 export type WorkspaceBackend = (typeof workspaceBackends)[number];
 export type HarnessName = (typeof harnessNames)[number];
 export type SandboxMode = (typeof sandboxModes)[number];
-export type CursorSandboxMode = (typeof cursorSandboxModes)[number];
 export type ReasoningEffort = (typeof reasoningEfforts)[number];
 export type CheckKind = (typeof checkKinds)[number];
 export type ContextSelector = (typeof contextSelectors)[number] | number;

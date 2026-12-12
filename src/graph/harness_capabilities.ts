@@ -9,10 +9,6 @@ const harnessCapabilitiesByName: Record<HarnessName, HarnessCapabilities> = {
   "codex-cli": {
     supports_agent: true,
     supports_ai_check: true
-  },
-  "cursor-cli": {
-    supports_agent: true,
-    supports_ai_check: true
   }
 };
 

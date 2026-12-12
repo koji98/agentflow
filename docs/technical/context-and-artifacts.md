@@ -57,6 +57,8 @@ At execution time, `resolveExecutionContext` writes audience-specific files unde
 - `runtime/context.json`: compact machine state for resume, completion, verification, and recovery.
 - `human-debug/context-provenance.json`: source provenance and digest metadata for audit/debug review.
 
+For agents, AI checks and checkpoints, `harness_instructions` records the paths and digests of `AGENTS.md` and `AGENTS.override.md` when present at the repository root. This lets a reviewer identify the local instruction files available at context resolution. Codex applies its own instruction discovery rules at launch.
+
 Agentflow does not copy authored context text into attempt-local source clones and does not truncate source context. The prompt includes only available actionable pointers and omits optional omissions, digests, byte sizes, packet paths, and provenance paths. Each runtime context item points back to the source workspace file, artifact file, plugin file, or runtime-generated file.
 
 `agent/context.md` is priority-sectioned when context has more than ordinary task pointers:

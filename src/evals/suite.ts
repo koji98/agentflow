@@ -206,7 +206,7 @@ function normalizeCriterion(
   const rubric = readString(value.rubric);
   const dimensions = readStringArray(value.dimensions);
   const threshold = readNumber(value.threshold);
-  const harness = readString(value.harness) ?? "codex-cli";
+  const harness = value.harness === undefined ? "codex-cli" : readString(value.harness);
   const model = readString(value.model);
   const reasoningEffort = value.reasoning_effort;
   const timeoutSec = readNumber(value.timeout_sec);
@@ -227,19 +227,12 @@ function normalizeCriterion(
       diagnostics.push({ path: `${path}.rubric`, message: "quality criteria require non-empty rubric path." });
     }
 
-    if (!(harnessNames as readonly string[]).includes(harness)) {
-      diagnostics.push({ path: `${path}.harness`, message: "quality criterion harness must be codex-cli or cursor-cli." });
+    if (!harness || !(harnessNames as readonly string[]).includes(harness)) {
+      diagnostics.push({ path: `${path}.harness`, message: "quality criterion harness must be codex-cli." });
     }
 
     if (reasoningEffort !== undefined && !(reasoningEfforts as readonly unknown[]).includes(reasoningEffort)) {
       diagnostics.push({ path: `${path}.reasoning_effort`, message: "quality criterion has invalid reasoning_effort." });
-    }
-
-    if (harness === "cursor-cli" && reasoningEffort !== undefined) {
-      diagnostics.push({
-        path: `${path}.reasoning_effort`,
-        message: "Cursor quality criteria cannot set reasoning_effort; choose the appropriate Cursor model id instead."
-      });
     }
 
     if (threshold !== undefined && (threshold < 1 || threshold > 5)) {
@@ -257,7 +250,7 @@ function normalizeCriterion(
 
   if (
     kind === "quality" &&
-    (!rubric || !(harnessNames as readonly string[]).includes(harness) ||
+    (!rubric || !harness || !(harnessNames as readonly string[]).includes(harness) ||
       (reasoningEffort !== undefined && !(reasoningEfforts as readonly unknown[]).includes(reasoningEffort)))
   ) {
     return undefined;
@@ -960,7 +953,7 @@ function normalizeScenario(
   }
 
   if (!harness || !(harnessNames as readonly string[]).includes(harness)) {
-    diagnostics.push({ path: `scenario:${scenarioPath}.workflow.harness`, message: "Eval scenario workflow harness must be codex-cli or cursor-cli." });
+    diagnostics.push({ path: `scenario:${scenarioPath}.workflow.harness`, message: "Eval scenario workflow harness must be codex-cli." });
   }
 
   if (!id || !bucket || !difficulty || !description || !repo || !graphTemplate || !harness) {

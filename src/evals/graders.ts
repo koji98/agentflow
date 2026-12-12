@@ -2,10 +2,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import { createCodexCliHarness } from "../runtime/harness/codex_cli.js";
-import { createCursorCliHarness } from "../runtime/harness/cursor_cli.js";
 import { runAiCheck } from "../runtime/checks/ai.js";
 import { runLocalProcess } from "../runtime/checks/deterministic.js";
-import type { HarnessAdapter } from "../runtime/harness/types.js";
 import { parseJudgeResult } from "./suite.js";
 import type {
   EvalCriterion,
@@ -124,16 +122,6 @@ export function criterionErrorResult(options: {
   };
 }
 
-function createJudgeHarness(criterion: EvalCriterion): HarnessAdapter {
-  switch (criterion.harness) {
-    case "cursor-cli":
-      return createCursorCliHarness();
-    case "codex-cli":
-    default:
-      return createCodexCliHarness();
-  }
-}
-
 export async function runScriptCriterion(options: {
   criterion: EvalCriterion;
   suite_dir: string;
@@ -156,7 +144,6 @@ export async function runScriptCriterion(options: {
     cwd: options.suite_dir,
     env: {
       ...(process.env.AGENTFLOW_CODEX_CLI_BIN ? { AGENTFLOW_CODEX_CLI_BIN: process.env.AGENTFLOW_CODEX_CLI_BIN } : {}),
-      ...(process.env.AGENTFLOW_CURSOR_CLI_BIN ? { AGENTFLOW_CURSOR_CLI_BIN: process.env.AGENTFLOW_CURSOR_CLI_BIN } : {}),
       ...(options.variant_env ?? {}),
       AGENTFLOW_EVAL_SCENARIO_ID: options.scenario.id,
       AGENTFLOW_EVAL_VARIANT: options.variant_id,
@@ -231,7 +218,7 @@ export async function runQualityCriterion(options: {
 }): Promise<EvalCriterionResult> {
   await mkdir(options.output_dir, { recursive: true });
 
-  const harness = createJudgeHarness(options.criterion);
+  const harness = createCodexCliHarness();
   if (!harness.capabilities.supports_ai_check) {
     return criterionErrorResult({
       criterion: options.criterion,

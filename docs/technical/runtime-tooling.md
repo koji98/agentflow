@@ -4,7 +4,7 @@ This page explains how Agentflow injects runtime tools into an agent node, what 
 
 ## What The Harness Receives
 
-Before launching a Codex CLI or Cursor CLI agent node, Agentflow builds one `AgentInvocation` contract. The harness adapter renders that into a prompt and process environment.
+Before launching a Codex worker, Agentflow builds an `AgentInvocation`. The Codex CLI adapter renders it into a prompt and process environment.
 
 ```mermaid
 flowchart TD
@@ -17,7 +17,7 @@ flowchart TD
   metadata --> env
   packet --> prompt["Rendered harness prompt uses agent/context.md"]
   compiled --> prompt
-  env --> harness["Codex CLI or Cursor CLI"]
+  env --> harness["Codex CLI"]
   prompt --> harness
 ```
 
@@ -49,11 +49,11 @@ The harness environment includes:
 
 It explicitly does not include `AGENTFLOW_CREDENTIAL_*` values or raw `AGENTFLOW_TOOL_<NAME>_<KEY>` config values.
 
-When a worker launches a nested graph, each new harness starts with its own execution bindings. A role without a tool grant, such as an outcome verifier or delivery curator, receives no parent `af` metadata or broker address. Harnesses and local exec/check commands also remove the parent's generated tool directory from the inherited `PATH`. Other executable directories and public configuration such as `AGENTFLOW_RUNS_ROOT` remain available under the usual environment rules.
+When a worker launches a nested graph, each Codex invocation starts with its own execution bindings. A role without a tool grant, such as an outcome verifier or delivery curator, receives no parent `af` metadata or broker address. Codex processes and local exec/check commands also remove the parent's generated tool directory from the inherited `PATH`. Other executable directories and public configuration such as `AGENTFLOW_RUNS_ROOT` remain available under the usual environment rules.
 
 ## Harness Config Isolation
 
-Primitive worker harnesses preserve the native Codex/Cursor experience by default. Normal `agent` nodes and artifact-repair workers inherit the user's harness config unless a profile explicitly sets `harness_config.isolation: "isolated"`. Node definitions still do not carry their own `harness_config`.
+Normal `agent` nodes and artifact-repair workers inherit the user’s Codex configuration and `CODEX_HOME` by default. Set `harness_config.isolation` to `"isolated"` on the profile when reproducibility matters. `harness_config` is a profile field.
 
 ### Native MCP tools
 
@@ -83,27 +83,21 @@ For a worker that needs the OpenAI documentation search tool, add this profile t
 
 Use a dedicated profile when only one worker needs the server. Putting it in the launch profile makes it available to workers that inherit that harness configuration. For servers with the same name, the node profile replaces the entire server entry. Run `agentflow validate --graph <path> --show-compiled` and inspect `compiled_graph.nodes[].effective_policy.harness_config` for the intended worker. Validation checks the graph configuration. Codex connects at worker startup, applies its native tool filters and enforces `required`. Store credentials through the native harness or reference environment variables by name. For a task that depends on the tool result, include the observable result in the worker’s handoff for the isolated verifier. [Codex MCP configuration](https://developers.openai.com/codex/mcp/) · [OpenAI documentation server](https://developers.openai.com/learn/docs-mcp/)
 
-For Cursor, configure the server in Cursor and set `profiles.<name>.harness_config.cursor.required_mcps` to its identifier list. Agentflow validation runs `agent mcp list-tools <identifier>` from each affected repository. Both harnesses own native MCP discovery and execution. Agentflow records invocation ledgers for its managed plugin CLIs.
+Codex discovers and invokes native MCP tools. Agentflow records invocation ledgers for its managed plugin CLIs.
 
 ### Profile inheritance and isolation
 
-`isolation` defaults to `inherit_user` for normal worker prompts. Launch profile config is inherited only when the effective harness matches; node and supervisor profiles then overlay it. Object maps merge by key, arrays replace, and the more specific profile wins. Codex profiles start with `codex.config.approval_policy = "never"` unless a profile explicitly overrides that key, which keeps Codex approval prompts out of non-interactive Agentflow runs. Validation fails unknown `harness_config` keys and harness-specific config under the wrong effective harness.
+Worker profiles default to `inherit_user`. Node and supervisor profiles overlay the Codex launch profile. A launch profile without a harness contributes no Codex settings. Object maps merge by key, arrays replace, and the more specific profile wins. Codex profiles default `codex.config.approval_policy` to `"never"` to avoid interactive approval prompts during an unattended run. Validation rejects unknown `harness_config` keys.
 
 In Codex isolated mode, Agentflow creates a temporary `CODEX_HOME` and links the CLI authentication file when available. It invokes `codex exec --ignore-user-config --ignore-rules` and leaves project configuration untrusted. Explicit profile settings reach the CLI through command-line overrides.
 
 Codex read-only and workspace launches use the `agentflow_judge_permissions` permission profile. Its base comes from the graph's `sandbox`; network access defaults to `true`. This lets read-only judges run local test servers while keeping app files protected. Set `harness_config.codex.config["permissions.agentflow_judge_permissions.network.enabled"]` to `false` to turn it off. Helper agents inherit this choice. Full-access runs select Codex's built-in full-access profile directly and cannot turn network access off. See [Codex permissions](codex-permissions.md) for the full mapping and an example.
 
-In Cursor isolated mode, Agentflow creates a generated `CURSOR_CONFIG_DIR`, writes the Agentflow workspace and sandbox permissions, then merges declared `cursor.config` and `cursor.permissions`. Cursor `inherit_user` cannot combine with declared `cursor.config` or `cursor.permissions` because Agentflow would have no generated config file to merge into.
-
-If Cursor reports that sandbox mode is enabled but unavailable on the host, the Cursor harness can wait seven minutes and retry the same launch command once within the original deadline. If the deadline leaves too little time or the retry still fails, the supervisor treats the configuration error as terminal. The authored launch profile controls sandbox permissions.
-
-`isolation: "inherit_user"` is the normal worker parity mode. Codex runs keep the user's `CODEX_HOME`; Cursor runs keep the user's `CURSOR_CONFIG_DIR` and ambient CLI config. Agentflow still supplies required workspace, sandbox, output, context, runtime CLI, and plugin-tool environment. Use `isolation: "isolated"` when reproducibility is more important than native harness parity.
-
-Verifier, AI-check, supervisor-evidence, and delivery-curator invocations always force isolated no-external-tool harness config, even if their profile asks to inherit user config. Codex trust checks keep only the profile's explicit network choice; other native config remains isolated. Those prompts are runtime trust checks, not worker capability nodes.
+Agentflow isolates AI checks, outcome verification, supervisor diagnosis, evidence gathering and delivery review from the worker’s Codex configuration and tools. These invocations retain only the explicit network choice from the native profile settings.
 
 ## Worker lifecycle
 
-Worker processes stream native events through `codex exec --json` or Cursor's `--output-format stream-json`. Agentflow keeps progress diagnostics separate from the final response and captures the session ID when available. Codex item activity, Cursor messages, thinking or tool activity, and the execution's milestone ledger reset the idle timer. Diagnostic stderr and connection retries alone cannot keep a stalled attempt alive. The compiled agent policy exposes three limits.
+Workers stream native events through `codex exec --json`. Agentflow keeps progress diagnostics separate from the final response and captures the thread ID when available. Codex item activity and changes to the execution’s milestone ledger reset the idle timer. Diagnostic stderr and connection retries alone cannot keep a stalled attempt alive. The compiled agent policy exposes three limits.
 
 | Limit | Default | Applies to |
 | --- | --- | --- |
@@ -117,7 +111,7 @@ Other tasks have separate limits. AI checks, outcome verification calls and arti
 
 Live observers receive the diagnostic stream. The final worker stderr artifact retains the last 8 MiB and records how many bytes it omitted. Codex command events preserve the exit code, up to 2,048 characters of command text and the last 4,096 characters of output. The verifier selects up to ten recent completed commands for its evidence excerpt. A structured Codex model catalog rejection ends the attempt with `harness_configuration_unsupported` so an operator can select an accessible model before resuming.
 
-Timeout failures identify the expired limit. On POSIX the runtime starts harnesses, broker children, deterministic checks and exec commands in dedicated process groups. Cancellation and timeout signal the group and escalate to a forced stop after 500 ms. If the leader exits while another process holds output pipes open, the runtime allows five seconds for the pipes to drain before reporting failure. Each group has an independent guard listening on a private pipe. Unexpected CLI death closes the pipe and triggers group termination even on SIGKILL. Normal completion disarms the guard. Processes that detach into another group can outlive the signal. Windows termination targets the direct child. Each broker runs helpers belonging to its own attempt and stops outstanding children before the worker returns.
+Timeout failures identify the expired limit. On POSIX the runtime starts Codex processes, broker children, deterministic checks and exec commands in dedicated process groups. Cancellation and timeout signal the group and escalate to a forced stop after 500 ms. If the leader exits while another process holds output pipes open, the runtime allows five seconds for the pipes to drain before reporting failure. Each group has an independent guard listening on a private pipe. Unexpected CLI death closes the pipe and triggers group termination even on SIGKILL. Normal completion disarms the guard. Processes that detach into another group can outlive the signal. Windows termination targets the direct child. Each broker runs helpers belonging to its own attempt and stops outstanding children before the worker returns.
 
 If a Codex worker emits a `turn.failed` stream disconnect, Agentflow can [resume the exact thread](https://learn.chatgpt.com/docs/non-interactive-mode#resume-a-non-interactive-session) inside the same attempt. The UUID must come from `thread.started`. An incomplete stream, an outstanding item, an answer file with content, a completed turn, cancellation or timeout prevents reconnection. Agentflow waits 500 ms and then 2 seconds for at most two continuations, preserving the workspace, permissions, environment, tool receipts, broker, wall deadline and isolated home. The continuation asks the worker to reconcile durable progress and avoid repeating external actions. The worker's native metadata records the continuation count. A different thread ID fails the attempt.
 
@@ -151,7 +145,7 @@ Ambient CLI hints are normal shell commands already available in the environment
 
 ## Prompt Tool Contract
 
-The worker sees a table of callable names, descriptions and plugin exports. It runs `<tool> --help` before first use for exact arguments, defaults, output format and exit codes. Both harnesses receive the same table and generated `PATH`.
+The worker sees a table of callable names, descriptions and plugin exports. It runs `<tool> --help` before first use for exact arguments, defaults, output format and exit codes.
 
 ## Plugin Tool Invocation
 
@@ -212,7 +206,7 @@ flowchart LR
 
 ## Runtime CLI `af`
 
-`af` is injected beside plugin tools because it is part of the same per-attempt runtime contract. It reads `$AGENTFLOW_RUNTIME_METADATA`, which points at `runtime.json`. In sandboxed harnesses, the generated wrapper sends `af` commands through a parent-owned broker under `/tmp`; the parent process performs run-root writes for milestones and artifacts. Agents still use the simple `af ...` command surface, and no prompt needs transient artifact destinations or debug paths.
+`af` is injected beside plugin tools because it is part of the same per-attempt runtime contract. It reads `$AGENTFLOW_RUNTIME_METADATA`, which points at `runtime.json`. In a sandboxed Codex session, the generated wrapper sends `af` commands through a parent-owned broker under `/tmp`; the parent process performs run-root writes for milestones and artifacts. Agents still use the simple `af ...` command surface, and no prompt needs transient artifact destinations or debug paths.
 
 Common commands:
 

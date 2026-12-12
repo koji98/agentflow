@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { MissingCredentialError } from "../../auth/errors.js";
 import { createCredentialStore, defaultCredentialIndexPath } from "../../auth/store.js";
 import type { CredentialSpecMap } from "../../auth/types.js";
+import type { HarnessName } from "../../graph/schema.js";
 import type { ArtifactDefinition } from "../../graph/authored.js";
 import type { CompiledAgentNode, ResolvedTool } from "../../graph/compiled.js";
 import type { SupervisorRecoveryEnvelope } from "../../supervisor/types.js";
@@ -40,7 +41,7 @@ interface PrepareAgentToolsOptions {
   operation_scope?: string;
   parent_agent_id?: string;
   repo_alias?: string;
-  harness?: "codex-cli" | "cursor-cli";
+  harness?: HarnessName;
   model?: string;
   reasoning_effort?: string;
   sandbox?: "read-only" | "workspace-write" | "danger-full-access";

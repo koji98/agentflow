@@ -1,20 +1,16 @@
-# Future Ticket: Harness Readiness And Auth Contract
+# Future work on Codex authentication readiness
 
-## Goal
+The Codex adapter checks binary availability. A successful check does not establish login status or model access.
 
-Define one adapter-owned readiness contract for Codex and Cursor harness authentication. Missing harness auth should pause only through trusted typed runtime metadata, never through stdout or stderr text parsing.
+## Proposed behavior
 
-## Requirements
-
-- Add explicit readiness checks for Codex and Cursor auth state.
-- Emit `AuthorityRequest` with `kind: "missing_harness_auth"` only from trusted adapter/readiness metadata.
-- Do not parse agent output, stdout, stderr, verifier text, or helper text to infer auth state.
-- Do not read, copy, log, or expose secret auth contents.
-- Keep graph/sandbox/repo/scope/product ambiguity as recovery or contractual failure, not human pause.
+- Check Codex authentication using a trusted, structured readiness signal before launching work.
+- Emit an `AuthorityRequest` with `kind: "missing_harness_auth"` only from trusted adapter or readiness metadata.
+- Keep credentials out of readiness checks and logs. Never infer authentication state from agent output, stderr, verifier text or helper text.
+- Keep graph, sandbox and repository scope issues on the normal recovery or contractual failure paths.
 
 ## Tests
 
-- Auth text in stdout/stderr does not pause without trusted metadata.
-- Missing Codex auth produces typed readiness metadata in local tests.
-- Cursor behavior is covered by local adapter mocks so the contract is testable without Cursor installed.
-- Trusted `missing_harness_auth` pauses with a clear unblock request.
+- A trusted missing-login signal pauses the run with a clear request to authenticate.
+- Authentication words alone in stdout or stderr cannot trigger a pause.
+- A signed-in account without access to the selected model reports a configuration issue.
