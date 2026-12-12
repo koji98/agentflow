@@ -262,6 +262,7 @@ describe("renderOutcomeVerificationPrompt", () => {
     expect(retry).toContain("Check any requested repair and reassess the other required outcomes");
     expect(first).not.toContain('"rechecks"');
     expect(retry).toContain('"status": "satisfied" | "out_of_scope"');
+    expect(retry).toContain("If a prior case still fails, reuse its exact criterion, input, and expected result.");
   });
 
   it("omits absent context, decision logs and transcripts", () => {

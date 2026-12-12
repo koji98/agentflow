@@ -96,7 +96,7 @@ import {
   snapshotWorkspaceForNode
 } from "../workspace/node-snapshot.js";
 import { initializeWorktreeWorkspace } from "../workspace/worktree.js";
-import { collectRepairWitnesses, recordVerificationWitnesses } from "../verification/witnesses.js";
+import { collectRepairWitnesses, isDeepWorkAttempt, recordVerificationWitnesses } from "../verification/witnesses.js";
 import { bindWorkerSubmission, captureWorkerInputs, readMatchingSubmission, submissionMatches, writeSubmission, settledVerdictDigest, type WorkerSubmission } from "../verification/submission.js";
 import { persistVerificationResult, runOutcomeVerification } from "../verification/verifier.js";
 import type { OutcomeVerificationResult } from "../verification/types.js";
@@ -1456,6 +1456,35 @@ function collectEvidenceStrings(value: unknown, output: string[] = []): string[]
   return output;
 }
 
+function verifierBlockerFingerprint(attempt: RuntimeNodeAttempt): string | undefined {
+  const verdict = attempt.metadata.outcome_verification;
+  if (!isRecord(verdict) || verdict.passed !== false || !Array.isArray(verdict.blockers) || !verdict.blockers.length) {
+    return undefined;
+  }
+
+  // The witness identifies the required behavior and input. The category, summary,
+  // and observed output can change while the same case still fails.
+  const cases = new Set<string>();
+  for (const blocker of verdict.blockers) {
+    if (!isRecord(blocker) || !isRecord(blocker.witness)) return undefined;
+    const { criterion, input, expected } = blocker.witness;
+    if (typeof criterion !== "string" || typeof input !== "string" || typeof expected !== "string") return undefined;
+    cases.add(JSON.stringify([criterion, input, expected]));
+  }
+  return createHash("sha256").update(JSON.stringify([...cases].sort())).digest("hex");
+}
+
+function hasRecurringDeepWorkBlockers(session: RuntimeSession, attempt: RuntimeNodeAttempt): boolean {
+  if (!isDeepWorkAttempt(attempt)) return false;
+  const current = verifierBlockerFingerprint(attempt);
+  if (!current) return false;
+
+  const prior = listAttemptsForCompiledNode(session.attempts, attempt.compiled_id)
+    .filter(item => item.attempt_index < attempt.attempt_index && item.repeat_scope_id === attempt.repeat_scope_id)
+    .at(-1);
+  return prior !== undefined && verifierBlockerFingerprint(prior) === current;
+}
+
 function createFailureFingerprint(classification: FailureClassification): string {
   const evidenceText = collectEvidenceStrings(classification.evidence)
     .map(normalizeFingerprintText)
@@ -1526,7 +1555,12 @@ async function handleFailedNodeWithSupervisor(options: {
     attempt: options.attempt,
     result: options.result
   });
-  const failureFingerprint = createFailureFingerprint(classification);
+  const verifierFingerprint = isDeepWorkAttempt(options.attempt) && classification.class === "semantic_misalignment"
+    ? verifierBlockerFingerprint(options.attempt)
+    : undefined;
+  const failureFingerprint = verifierFingerprint
+    ? JSON.stringify([classification.class, classification.recommended_action, verifierFingerprint])
+    : createFailureFingerprint(classification);
   const previousFingerprint = options.session.supervisor.failure_fingerprints[options.node.compiled_id];
   const repeatedFingerprintCount =
     previousFingerprint?.fingerprint === failureFingerprint ? previousFingerprint.count + 1 : 1;
@@ -5487,6 +5521,11 @@ async function executeRunLoop(
 
         if (outcome === "passed") {
           completeRepeatIteration(session, repeatScopeId, "passed");
+          if (isDeepWorkAttempt(attempt)) {
+            for (const compiledId of topology.repeat_scopes_by_id.get(repeatScopeId)!.compiled_node_ids) {
+              session.attempts.repair_witnesses.delete(compiledId);
+            }
+          }
           continue;
         }
         const progress = {
@@ -5495,7 +5534,7 @@ async function executeRunLoop(
         };
         const attemptsRemaining = repeatScope.latest_iteration_index < repeatScope.max_attempts;
         const needsSupervisor = attemptsRemaining
-          ? until && await emitManagedRepeatStalledProgress(progress)
+          ? hasRecurringDeepWorkBlockers(session, attempt) || (until && await emitManagedRepeatStalledProgress(progress))
           : await emitManagedRepeatExhaustedProgress(progress);
         if (attemptsRemaining && !needsSupervisor) {
           const updated = openRepeatIteration(session, repeatScopeId);

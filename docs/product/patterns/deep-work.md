@@ -56,6 +56,8 @@ The pattern lowers into:
 
 The normal supervisor still handles internal runtime failures. Criterion misses are loop feedback and do not spend supervisor budget while cycles remain. If the repeat exhausts, Agentflow persists the latest completion scorecard into the attempt completion packet, emits supervisor-visible managed completion evidence, and lets the supervisor drive a causal recovery only when it can make a real material delta.
 
+If the independent verifier rejects a worker, Deep Work carries the exact failing cases into later cycles until the completion gate passes. When the same cases fail again, the supervisor reviews the repair before another full cycle starts. Recurrence is based on each case’s requirement, input, and expected result, so changes to the verifier’s explanation or category do not reset it.
+
 The completion criteria panel is not the first validation attempt. The generate-and-validate agent should already have tried to validate the candidate and fix clear validation failures before yielding to the criteria panel.
 
 ## Phase Overrides

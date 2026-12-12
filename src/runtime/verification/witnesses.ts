@@ -7,9 +7,15 @@ export interface NodeRepairWitnesses {
   witnesses: RepairWitness[];
 }
 
+export function isDeepWorkAttempt(attempt: RuntimeNodeAttempt): boolean {
+  return attempt.repeat_scope_id?.endsWith("__managed__pattern_deep_work__work_loop") === true;
+}
+
 export function collectRepairWitnesses(registry: AttemptRegistry, attempt: RuntimeNodeAttempt): RepairWitness[] {
   const entry = registry.repair_witnesses.get(attempt.compiled_id);
-  return entry && entry.iteration_index === attempt.iteration_index ? entry.witnesses : [];
+  return entry && (entry.iteration_index === attempt.iteration_index || isDeepWorkAttempt(attempt))
+    ? entry.witnesses
+    : [];
 }
 
 export function recordVerificationWitnesses(
@@ -17,7 +23,7 @@ export function recordVerificationWitnesses(
 ): void {
   if (verdict.verifier_metadata.parse_status === "unparseable") return;
   if (verdict.passed) {
-    registry.repair_witnesses.delete(attempt.compiled_id);
+    if (!isDeepWorkAttempt(attempt)) registry.repair_witnesses.delete(attempt.compiled_id);
     return;
   }
   const witnesses = mergeFailureWitnesses(collectRepairWitnesses(registry, attempt), verdict);
