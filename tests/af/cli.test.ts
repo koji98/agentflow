@@ -472,6 +472,10 @@ describe("af runtime CLI", () => {
     });
     it("renders full refresh orientation after a prior successful orient call", async () => {
         const runtime = await createRuntime(tempRoot);
+        await writeFile(join(runtime.root, "compiled_graph.json"), JSON.stringify({
+            intent: { goal: "Finish the whole project", acceptance_criteria: ["Exercise the user journey"], constraints: ["Do not publish"] },
+            nodes: []
+        }));
         await writeFile(runtime.toolInvocations, `${JSON.stringify({
             ts: "2026-05-03T12:00:10.000Z",
             execution_id: "agent-main",
@@ -486,6 +490,10 @@ describe("af runtime CLI", () => {
         const orient = await executeAfCli(["orient"]);
         expect(orient.exitCode).toBe(0);
         expect(orient.stdout).toContain("Orientation mode: `refresh_full`");
+        expect(orient.stdout).toContain("## Approved Graph");
+        expect(orient.stdout).toContain("Goal: Finish the whole project");
+        expect(orient.stdout).toContain("Required: Exercise the user journey");
+        expect(orient.stdout).toContain("Constraint: Do not publish");
         expect(orient.stdout).toContain("## Success Contract");
         expect(orient.stdout).toContain("## Context Pointers");
         expect(orient.stdout).toContain("## Milestones");

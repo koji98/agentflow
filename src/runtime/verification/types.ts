@@ -1,3 +1,4 @@
+import type { AcceptanceEvidence } from "./acceptance.js";
 import type { AuthorityRequest } from "../authority.js";
 import type { RuntimeFailureCode } from "../failure.js";
 
@@ -52,6 +53,8 @@ export interface OutcomeVerificationVerifierMetadata {
 }
 
 export interface OutcomeVerificationResult {
+  coverage?: AcceptanceEvidence[];
+  repair_node?: string;
   passed: boolean;
   summary: string;
   findings: OutcomeVerificationFinding[];

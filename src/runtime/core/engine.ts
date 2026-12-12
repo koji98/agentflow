@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { access, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
+import { access, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { resolveSubpathWithinRoot } from "../../path_rules.js";
@@ -16,7 +17,7 @@ import { collectReferencedRepoAliases } from "../../graph/repo_aliases.js";
 import { createRunOwnerRecord, RunWriteLock, type RunOwnerRecord } from "../../artifacts/owner.js";
 import type { GraphDiagnostic, GraphOutcome, HarnessName } from "../../graph/schema.js";
 import type { EffectiveSupervisorPolicy } from "../../graph/profiles.js";
-import { ArtifactWriter } from "../../artifacts/writer.js";
+import { ArtifactWriter, copyArtifactFile, writeAutomaticArtifact } from "../../artifacts/writer.js";
 import {
   readRunEvents,
   readRunExecutionAttempts,
@@ -50,6 +51,7 @@ import {
   latestOutcomeForIteration,
   listAttemptsForCompiledNode,
   openNodeAttempt,
+  outcomeVerifierFailed,
   peekNextAttemptIndexes,
   type RuntimeNodeAttempt
 } from "../attempts.js";
@@ -84,6 +86,7 @@ import {
 import { initializeInplaceWorkspace } from "../workspace/inplace.js";
 import type { NodeWorkspaceChangeArtifacts, WorkspaceBackendBinding, WorkspaceSetup } from "../workspace/types.js";
 import { captureWorkspaceChanges } from "../workspace/changes.js";
+import { changedArtifact, fingerprintArtifacts } from "../workspace/fingerprint.js";
 import {
   createEphemeralInvestigationWorkspace,
   type EphemeralInvestigationWorkspaceLease,
@@ -98,6 +101,10 @@ import {
 import { initializeWorktreeWorkspace } from "../workspace/worktree.js";
 import { collectRepairWitnesses, isDeepWorkAttempt, recordVerificationWitnesses } from "../verification/witnesses.js";
 import { bindWorkerSubmission, captureWorkerInputs, readMatchingSubmission, submissionMatches, writeSubmission, settledVerdictDigest, type WorkerSubmission } from "../verification/submission.js";
+import { diagnoseProject } from "../../supervisor/project_diagnosis.js";
+import { projectWorkers, runProjectReview } from "../verification/project.js";
+import { invalidateProjectChecks, waitsForProjectRepair } from "../verification/project_repairs.js";
+import { acceptanceContract } from "../verification/acceptance.js";
 import { persistVerificationResult, runOutcomeVerification } from "../verification/verifier.js";
 import type { OutcomeVerificationResult } from "../verification/types.js";
 import {
@@ -132,12 +139,16 @@ import type {
 import {
   buildSchedulerTopology,
   createReadyNodeKey,
+  createWorkspaceConflictCheck,
   getIncomingEdges,
   getNodeParallelScopes,
   getOutgoingEdges,
+  invalidateDownstreamChecks,
   isRepeatBodyEntryNode,
+  usesEphemeralInvestigationWorkspace,
   type ReadyNode,
-  type SchedulerTopology
+  type SchedulerTopology,
+  type WorkspaceConflict
 } from "./scheduler.js";
 import { isManagedWorkListRunItemsNode, runManagedWorkListItems } from "../managed/work_list_items.js";
 import {
@@ -153,7 +164,6 @@ import {
   applyRuntimeOverlayBeforeRetry,
   computeRetryDelayMs,
   runSupervisorRecoveryCycleWithRuntimeBackoff,
-  sleepForRetryDelay,
   type RuntimeSupervisorEventEmitter
 } from "../supervisor/recovery_runtime.js";
 
@@ -498,7 +508,8 @@ function collectSourcePathsFromWorkspace(workspace: WorkspaceSetup): Record<stri
 }
 
 function latestOutcomeOverall(session: RuntimeSession, compiledId: string): GraphOutcome | undefined {
-  return listAttemptsForCompiledNode(session.attempts, compiledId).at(-1)?.outcome;
+  const status = session.node_statuses.get(compiledId);
+  return status === "passed" || status === "failed" ? status : undefined;
 }
 
 interface ManagedProgressInfo {
@@ -587,6 +598,7 @@ function computeReadyDeps(
   node: CompiledExecutableNode,
   iterationIndex?: number
 ): string[] | undefined {
+  if (waitsForProjectRepair(session, node.compiled_id)) return undefined;
   // Passed intermediate steps can satisfy the graph edges while a scheduled repair is still running.
   for (const repair of Object.values(session.supervisor.active_recovery_envelopes)) {
     if (repair.symptom_compiled_id !== node.compiled_id || repair.compiled_id === node.compiled_id) continue;
@@ -620,14 +632,9 @@ function computeReadyDeps(
     }
 
     const sourceNode = topology.nodes_by_id.get(edge.from);
-    const outcome =
-      node.repeat_scope_id && sourceNode?.repeat_scope_id === node.repeat_scope_id
-        ? latestOutcomeForIteration(session.attempts, edge.from, iterationIndex)
-        : latestOutcomeOverall(session, edge.from);
-
-    if (outcome !== edge.on) {
-      return undefined;
-    }
+    if (latestOutcomeOverall(session, edge.from) !== edge.on) return undefined;
+    if (node.repeat_scope_id && sourceNode?.repeat_scope_id === node.repeat_scope_id &&
+        latestOutcomeForIteration(session.attempts, edge.from, iterationIndex) !== edge.on) return undefined;
 
     satisfied.push(edge.from);
   }
@@ -1538,6 +1545,7 @@ function createSupervisorEventEmitter(options: {
 }
 
 async function handleFailedNodeWithSupervisor(options: {
+  projectRepair?: boolean;
   runOptions: RunCompiledGraphOptions;
   session: RuntimeSession;
   writer: ArtifactWriter;
@@ -1589,7 +1597,7 @@ async function handleFailedNodeWithSupervisor(options: {
     classification,
     repeatedFingerprintCount
   });
-  const recoveryTargetNode =
+  let recoveryTargetNode =
     options.topology.nodes_by_id.get(causalContext.selected_target.target_compiled_id) ?? options.node;
   const emitSupervisorEvent = createSupervisorEventEmitter({
     session: options.session,
@@ -1890,7 +1898,60 @@ async function handleFailedNodeWithSupervisor(options: {
   spendRuntimeSupervisorAction(options.session, action);
   options.session.supervisor.status = "intervening";
   options.session.supervisor.intervention_count += 1;
+  const interventionId = createSupervisorInterventionId(options.attempt, action);
+  const supervisorHarness = resolveSupervisorHarness(options.session, options.node, options.runOptions.harnesses);
+  const upstream = causalContext.target_candidates.filter(candidate => candidate.operation === "repair_upstream_node");
+  const consult = !options.projectRepair && (
+    upstream.length > 1 ||
+    (options.node.kind === "agent" && (
+      classification.class === "diagnostic_needed" ||
+      classification.class === "repeated_failure" ||
+      (options.session.graph.nodes.length > 1 && options.attempt.attempt_index > 1 && classification.class === "semantic_misalignment")
+    )) ||
+    (upstream.length === 1 && options.attempt.attempt_index > 1)
+  );
+  if (consult) {
+    await emitEvent(options.session, options.writer, options.runOwner, options.events, options.runOptions.on_event,
+      "supervisor.diagnosis.started", { intervention_id: interventionId, symptom: options.attempt.execution_id,
+        candidates: upstream.map(target => target.target_prior_execution_id) });
+  }
   const decisionId = createSupervisorDecisionId(options.attempt, action);
+  const cycle = {
+    signal: options.runOptions.signal,
+    node: options.node,
+    attempt: options.attempt,
+    action,
+    interventionId,
+    decisionId,
+    emitEvent: emitSupervisorEvent
+  };
+  // Evidence assembly can fail before a target is selected. Treat this as a
+  // recovery failure so cleanup, cancellation and the run record still work.
+  const diagnosis = await runSupervisorRecoveryCycleWithRuntimeBackoff({
+    ...cycle,
+    targetCompiledId: options.node.compiled_id,
+    run: () => diagnoseProject({
+      session: options.session, causal: causalContext,
+      dir: resolveInterventionDirectory(options.attempt.execution_dir, interventionId),
+      harness: supervisorHarness.harness, policy: supervisorHarness.policy, consult,
+      signal: options.runOptions.signal, environment: options.runOptions.environment
+    })
+  });
+  const recordFailure = (retryResult: Parameters<typeof appendFailedSupervisorRecoveryCycle>[0]["retryResult"]) =>
+    appendFailedSupervisorRecoveryCycle({
+      ...cycle, session: options.session, writer: options.writer, recoveryTargetNode,
+      targetExecutionId: causalContext.selected_target.target_prior_execution_id ?? options.attempt.execution_id,
+      failureFingerprint, repeatedFingerprintCount, classification, retryResult, finalSupervisorStatus: "exhausted"
+    });
+  if (diagnosis.status === "failed") {
+    await recordFailure(diagnosis);
+    return false;
+  }
+  const { project, owner } = diagnosis.value;
+  if (owner) {
+    causalContext.selected_target = owner;
+    recoveryTargetNode = options.topology.nodes_by_id.get(owner.target_compiled_id)!;
+  }
   options.session.supervisor.last_decision_id = decisionId;
   const budgetCost = {
     total: 1,
@@ -1912,9 +1973,10 @@ async function handleFailedNodeWithSupervisor(options: {
     target_compiled_id: recoveryTargetNode.compiled_id,
     target_execution_id: causalContext.selected_target.target_prior_execution_id ?? options.attempt.execution_id,
     action,
-    reason: classification.summary,
+    reason: project.decision?.diagnosis ?? classification.summary,
     evidence: {
       ...classification.evidence,
+      project,
       failure_fingerprint: failureFingerprint,
       repeated_fingerprint_count: repeatedFingerprintCount,
       symptom_compiled_id: options.node.compiled_id,
@@ -1943,7 +2005,6 @@ async function handleFailedNodeWithSupervisor(options: {
       attempt_index: options.attempt.attempt_index
     }
   );
-  const interventionId = createSupervisorInterventionId(options.attempt, action);
   await emitEvent(
     options.session,
     options.writer,
@@ -1967,22 +2028,15 @@ async function handleFailedNodeWithSupervisor(options: {
     }
   );
 
-  const supervisorHarness = resolveSupervisorHarness(options.session, options.node, options.runOptions.harnesses);
   const recoveryAttempt = await runSupervisorRecoveryCycleWithRuntimeBackoff({
-    signal: options.runOptions.signal,
-    node: options.node,
-    attempt: options.attempt,
-    action,
-    interventionId,
-    decisionId,
-    targetCompiledId: recoveryTargetNode.compiled_id,
-    emitEvent: emitSupervisorEvent,
+    ...cycle, targetCompiledId: recoveryTargetNode.compiled_id,
     run: async () => {
       const priorInterventions = await readSupervisorInterventions(options.writer.run_root).catch(() => []);
       return runSupervisorRecoveryCycle({
         action,
         run_id: options.session.run_id,
         graph_intent: options.session.graph.intent,
+        project,
         node: options.node,
         attempt: options.attempt,
         result: options.result,
@@ -2008,23 +2062,7 @@ async function handleFailedNodeWithSupervisor(options: {
     }
   });
   if (recoveryAttempt.status === "failed") {
-    await appendFailedSupervisorRecoveryCycle({
-      session: options.session,
-      writer: options.writer,
-      node: options.node,
-      attempt: options.attempt,
-      action,
-      decisionId,
-      interventionId,
-      recoveryTargetNode,
-      targetExecutionId: causalContext.selected_target.target_prior_execution_id ?? options.attempt.execution_id,
-      failureFingerprint,
-      repeatedFingerprintCount,
-      classification,
-      retryResult: recoveryAttempt,
-      finalSupervisorStatus: "exhausted",
-      emitEvent: emitSupervisorEvent
-    });
+    await recordFailure(recoveryAttempt);
     return false;
   }
   const recovery = recoveryAttempt.value;
@@ -2043,7 +2081,7 @@ async function handleFailedNodeWithSupervisor(options: {
     options.runOwner,
     options.events,
     options.runOptions.on_event,
-    "supervisor.intervention.completed",
+    recovery.intervention.status === "failed" ? "supervisor.intervention.failed" : "supervisor.intervention.completed",
     {
       intervention_id: recovery.intervention.intervention_id,
       decision_id: recovery.intervention.decision_id,
@@ -2109,6 +2147,13 @@ async function handleFailedNodeWithSupervisor(options: {
     return false;
   }
   options.session.supervisor.active_recovery_envelopes[recovery.recovery_envelope.compiled_id] = recovery.recovery_envelope;
+  if (options.projectRepair) {
+    setNodeStatus(options.session, options.node.compiled_id, "pending");
+  }
+  const invalidatedChecks = options.projectRepair || recoveryTargetNode.compiled_id !== options.node.compiled_id
+    ? invalidateDownstreamChecks(options.session, options.topology, recoveryTargetNode.compiled_id)
+    : [];
+  if (options.projectRepair) invalidatedChecks.push(...invalidateProjectChecks(options.session, options.topology));
 
   const retryDelayMs = computeRetryDelayMs(repeatedFingerprintCount);
   options.session.supervisor.status = "healthy";
@@ -2128,6 +2173,7 @@ async function handleFailedNodeWithSupervisor(options: {
       failure_fingerprint: failureFingerprint,
       repeated_fingerprint_count: repeatedFingerprintCount,
       resume_decision: recovery.recovery_envelope.resume_decision,
+      ...(invalidatedChecks.length ? { invalidated_checks: invalidatedChecks } : {}),
       delay_ms: retryDelayMs
     },
     {
@@ -2138,7 +2184,6 @@ async function handleFailedNodeWithSupervisor(options: {
       attempt_index: options.attempt.attempt_index
     }
   );
-  await sleepForRetryDelay(retryDelayMs, options.runOptions.signal);
   const recoveryTargetReadyNode: ReadyNode = recovery.recovery_envelope.compiled_id === options.node.compiled_id
     ? {
         ...options.readyNode,
@@ -2197,7 +2242,7 @@ async function handleFailedNodeWithSupervisor(options: {
     options.runOwner,
     options.events,
     options.runOptions.on_event,
-    recoveryTargetReadyNode
+    { ...recoveryTargetReadyNode, ...(retryDelayMs > 0 ? { retry_at_ms: Date.now() + retryDelayMs } : {}) }
   );
 
   return true;
@@ -2304,7 +2349,8 @@ async function refreshReadyNodes(
         continue;
       }
 
-      if (hasCompletedNodeIteration(session, node.compiled_id, repeatScope.active_iteration_index)) {
+      if (session.node_statuses.get(node.compiled_id) !== "pending" &&
+          hasCompletedNodeIteration(session, node.compiled_id, repeatScope.active_iteration_index)) {
         continue;
       }
 
@@ -2331,13 +2377,7 @@ async function refreshReadyNodes(
       continue;
     }
 
-    if (hasCompletedNodeIteration(session, node.compiled_id)) {
-      continue;
-    }
-
-    if (hasActiveNodeIteration(session, node.compiled_id)) {
-      continue;
-    }
+    if (session.node_statuses.get(node.compiled_id) !== "pending") continue;
 
     const depsSatisfied = computeReadyDeps(session, topology, node);
 
@@ -2355,8 +2395,12 @@ async function refreshReadyNodes(
 function canDispatchReadyNode(
   session: RuntimeSession,
   topology: SchedulerTopology,
-  node: CompiledExecutableNode
+  node: CompiledExecutableNode,
+  workspaceConflict: WorkspaceConflict
 ): boolean {
+  for (const active of session.active_executions.values()) {
+    if (workspaceConflict(node.compiled_id, active.compiled_id)) return false;
+  }
   const parallelScopes = getNodeParallelScopes(topology, node.compiled_id).filter(
     (scope) => scope.max_concurrency !== undefined
   );
@@ -2929,11 +2973,6 @@ function withSilentAgentHarnessFailureDiagnostic(
   };
 }
 
-function usesEphemeralInvestigationWorkspace(node: CompiledExecutableNode): boolean {
-  return node.managed_runtime?.kind === "pattern_deep_research"
-    && node.managed_runtime.config?.uses_ephemeral_investigation_workspace === true;
-}
-
 async function defaultAgentExecutor(
   context: RuntimeNodeExecutorContext<CompiledAgentNode>,
   harnesses: Partial<Record<HarnessName, HarnessAdapter>>
@@ -3064,6 +3103,8 @@ async function defaultAgentExecutor(
     outputDir: invocationOutputDir,
     artifacts: context.node.declared_artifacts,
     timeoutSec: context.node.effective_policy.timeout_sec,
+    idleTimeoutSec: context.node.effective_policy.idle_timeout_sec,
+    commandIdleTimeoutSec: context.node.effective_policy.command_idle_timeout_sec,
     signal: context.signal,
     ...(context.on_stdout_chunk ? { onStdoutChunk: context.on_stdout_chunk } : {}),
     ...(context.on_stderr_chunk ? { onStderrChunk: context.on_stderr_chunk } : {}),
@@ -3150,7 +3191,7 @@ async function writeAutomaticArtifacts(
         ? result.result.exit_code
         : undefined);
 
-    await writeFile(
+    await writeAutomaticArtifact(
       verificationJsonPath,
       `${JSON.stringify(
         buildCheckVerificationArtifact(result, {
@@ -3161,8 +3202,7 @@ async function writeAutomaticArtifacts(
         }),
         null,
         2
-      )}\n`,
-      "utf8"
+      )}\n`
     );
     artifacts.verification_json = verificationJsonPath;
   }
@@ -3180,8 +3220,8 @@ async function writeAutomaticArtifacts(
 
   const responseText = response.endsWith("\n") ? response : `${response}\n`;
   await mkdir(dirname(agentResponsePath), { recursive: true });
-  await writeFile(responsePath, responseText, "utf8");
-  await writeFile(agentResponsePath, responseText, "utf8");
+  await writeAutomaticArtifact(responsePath, responseText);
+  await writeAutomaticArtifact(agentResponsePath, responseText);
   artifacts.agent_response = responsePath;
   return artifacts;
 }
@@ -3198,15 +3238,14 @@ async function writeFailureAutomaticArtifacts(
       resolveExecutionArtifactsDirectory(attempt.execution_dir),
       "verification.json"
     );
-    await writeFile(
+    await writeAutomaticArtifact(
       verificationJsonPath,
       `${JSON.stringify({
         passed: false,
         summary: message,
         error: message,
         check_kind: node.check_kind
-      }, null, 2)}\n`,
-      "utf8"
+      }, null, 2)}\n`
     );
     artifacts.verification_json = verificationJsonPath;
   }
@@ -3245,56 +3284,6 @@ async function collectMissingDeclaredArtifacts(
   return missing;
 }
 
-async function materializePresentDeclaredArtifacts(options: {
-  node: CompiledExecutableNode;
-  attempt: RuntimeNodeAttempt;
-  workspacePath: string;
-  automaticArtifacts: Record<string, string>;
-}): Promise<Record<string, string>> {
-  const artifactsRoot = resolveExecutionArtifactsDirectory(options.attempt.execution_dir);
-  const artifacts: Record<string, string> = { ...options.automaticArtifacts };
-
-  for (const [name, definition] of Object.entries(options.node.declared_artifacts)) {
-    if (definition.from === "output_dir") {
-      const outputPath = resolveSubpathWithinRoot(
-        artifactsRoot,
-        definition.path,
-        `Artifact "${name}" path`
-      );
-
-      try {
-        await access(outputPath);
-        artifacts[name] = outputPath;
-      } catch {
-        // Failed attempts may not produce every declared artifact; preserve only what exists.
-      }
-      continue;
-    }
-
-    const sourcePath = resolveSubpathWithinRoot(
-      options.workspacePath,
-      definition.path,
-      `Artifact "${name}" path`
-    );
-    const destinationPath = resolveSubpathWithinRoot(
-      artifactsRoot,
-      definition.path,
-      `Materialized artifact "${name}" path`
-    );
-
-    try {
-      await access(sourcePath);
-      await mkdir(dirname(destinationPath), { recursive: true });
-      await copyFile(sourcePath, destinationPath);
-      artifacts[name] = destinationPath;
-    } catch {
-      // Failed attempts may leave workspace artifacts absent or partial.
-    }
-  }
-
-  return artifacts;
-}
-
 async function copyManagedArtifactForwards(options: {
   node: CompiledExecutableNode;
   session: RuntimeSession;
@@ -3321,20 +3310,14 @@ async function copyManagedArtifactForwards(options: {
       .find((attempt) => attempt.outcome === "passed" && attempt.artifacts[forward.artifact]);
     const sourcePath = sourceAttempt?.artifacts[forward.artifact];
 
-    if (!sourcePath) {
+    if (!sourcePath || !sourceAttempt || await changedArtifact(sourceAttempt, forward.artifact)) {
       throw new Error(
-        `Managed artifact forward "${name}" could not find source artifact "${forward.node}.${forward.artifact}".`
+        `Managed artifact forward "${name}" has a missing or changed source artifact "${forward.node}.${forward.artifact}".`
       );
     }
 
-    const destinationRoot = definition.from === "output_dir" ? artifactsRoot : options.workspacePath;
-    const destinationPath = resolveSubpathWithinRoot(
-      destinationRoot,
-      definition.path,
-      `Managed artifact forward "${name}" path`
-    );
-    await mkdir(dirname(destinationPath), { recursive: true });
-    await copyFile(sourcePath, destinationPath);
+    const destinationRoot = definition.from === "output_dir" ? artifactsRoot : await realpath(options.workspacePath);
+    await copyArtifactFile(sourcePath, destinationRoot, definition.path);
   }
 }
 
@@ -4052,12 +4035,9 @@ async function executeNode(
       const materialized =
         result.status !== "passed"
           ? {
-              artifacts: await materializePresentDeclaredArtifacts({
-                node,
-                attempt,
-                workspacePath: executionWorkspacePath,
-                automaticArtifacts
-              })
+              artifacts: await writer.materializeDeclaredArtifacts(
+                node, attempt, executionWorkspacePath, automaticArtifacts, "available"
+              )
             }
           : await materializeDeclaredArtifactsWithRepair({
               node,
@@ -4225,7 +4205,11 @@ async function executeNode(
           },
           graph: session.graph,
           node: node as CompiledAgentNode,
-          attempt,
+          attempt: {
+            ...attempt,
+            stdout_log_path: executionPaths.stdout_log_path,
+            stderr_log_path: executionPaths.stderr_log_path
+          },
           workspacePath: executionWorkspacePath,
           outputDir: resolveExecutionArtifactsDirectory(attempt.execution_dir),
           contextPacketPath: context.packet_path,
@@ -4261,7 +4245,6 @@ async function executeNode(
           if (outcomeVerification.passed) {
             result.metadata = {
               ...result.metadata,
-              verified_artifact_fingerprints: submission.artifact_fingerprints,
               ...(submission.worker.tree ? { verified_tree: submission.worker.tree } : {})
             };
           }
@@ -4330,6 +4313,13 @@ async function executeNode(
       }
     }
 
+    if (result.status === "passed" && Object.keys(artifacts).length > 0) {
+      result.metadata = {
+        ...result.metadata,
+        artifact_fingerprints: submission?.artifact_fingerprints ?? await fingerprintArtifacts(artifacts)
+      };
+    }
+
     if (ephemeralWorkspaceLease) {
       ephemeralWorkspaceMetadata = await ephemeralWorkspaceLease.cleanup();
     }
@@ -4372,7 +4362,10 @@ async function executeNode(
       ...(result.stderr !== undefined ? { stderr: result.stderr } : {})
     });
 
-    if (result.status !== "canceled") delete session.supervisor.active_recovery_envelopes[node.compiled_id];
+    // The active repair directive is part of the submitted evidence fingerprint.
+    if (result.status !== "canceled" && !(submission && outcomeVerifierFailed(completedAttempt))) {
+      delete session.supervisor.active_recovery_envelopes[node.compiled_id];
+    }
 
     return {
       node,
@@ -4396,17 +4389,18 @@ async function executeNode(
     const failureDetails = runtimeFailureDetailsForError(error);
     const failureArtifacts: Record<string, string> | undefined = executionPaths
       ? {
-          ...(await writeFailureAutomaticArtifacts(node, attempt, message)),
+          ...(await writeFailureAutomaticArtifacts(node, attempt, message).catch(() => ({}))),
           ...(automaticArtifacts ?? {})
         }
       : undefined;
 
     if (executionPaths && node.kind === "agent" && !failureArtifacts?.agent_response) {
       const responsePath = join(resolveExecutionArtifactsDirectory(attempt.execution_dir), "agent-response.md");
-      await writeFile(responsePath, `Agent failed before a final response was captured: ${message}\n`, "utf8");
-
-      if (failureArtifacts) {
-        failureArtifacts.agent_response = responsePath;
+      try {
+        await writeAutomaticArtifact(responsePath, `Agent failed before a final response was captured: ${message}\n`);
+        if (failureArtifacts) failureArtifacts.agent_response = responsePath;
+      } catch {
+        // Preserve the original failure even if the output directory is unusable.
       }
     }
 
@@ -4540,13 +4534,16 @@ async function startReadyNode(
   activeExecutions: Map<string, ActiveExecutionHandle>,
   readyQueue: ReturnType<typeof createReadyQueueState>,
   topology: SchedulerTopology,
+  workspaceConflict: WorkspaceConflict,
   readinessCache: NodeReadinessCache
 ): Promise<boolean> {
   for (let index = 0; index < readyQueue.queue.length; index += 1) {
     const readyNode = readyQueue.queue[index];
 
-    if (!readyNode) {
-      continue;
+    if (!readyNode) continue;
+    if (readyNode.retry_at_ms) {
+      if (Date.now() < readyNode.retry_at_ms) continue;
+      delete readyNode.retry_at_ms;
     }
 
     const node = topology.nodes_by_id.get(readyNode.compiled_id);
@@ -4555,7 +4552,7 @@ async function startReadyNode(
       continue;
     }
 
-    if (!canDispatchReadyNode(session, topology, node)) {
+    if (!canDispatchReadyNode(session, topology, node, workspaceConflict)) {
       continue;
     }
 
@@ -4637,7 +4634,7 @@ async function markPendingNodesBlocked(
   runOwner: RunOwnerRecord,
   events: RuntimeEventEnvelope[],
   onEvent: RunCompiledGraphOptions["on_event"],
-  failedNode: CompiledExecutableNode
+  failedNode?: CompiledExecutableNode
 ): Promise<void> {
   const cleanupNodeIds = collectCleanupNodeIds(session.graph);
 
@@ -4652,8 +4649,8 @@ async function markPendingNodesBlocked(
 
     setNodeStatus(session, compiledId, "blocked");
     await emitEvent(session, writer, runOwner, events, onEvent, "node.blocked", {
-      reason: "terminal_failure",
-      upstream_compiled_id: failedNode.compiled_id
+      reason: failedNode ? "terminal_failure" : "no_runnable_dependency",
+      ...(failedNode ? { upstream_compiled_id: failedNode.compiled_id } : {})
     }, {
       compiled_id: compiledId,
       execution_id: undefined,
@@ -5133,12 +5130,24 @@ async function finalizeRunWithWorkspaceCleanup(
       outcome === "passed" ? session : undefined
     );
 
+    const review = session.supervisor.project_review;
+    if (outcome === "passed" && review?.trees) {
+      for (const [alias, tree] of Object.entries(review.trees)) {
+        const captured = session.workspace_change_artifacts[alias];
+        if (captured?.tree_sha !== tree) {
+          review.passed = false;
+          review.summary = `Workspace ${alias} changed after project review or could not be captured. Resume to verify the retained result.`;
+          finalOutcome = "failed";
+          finalReason = review.summary;
+        }
+      }
+    }
     const captureFailed = Object.values(session.workspace_change_artifacts).some(artifact =>
       artifact.revalidate_nodes?.length || (workspace.backend === "worktree" && artifact.capture_error_file));
     if (outcome === "passed" && captureFailed) {
       finalOutcome = "failed";
       finalReason = "Workspace capture failed. Inspect capture-error.txt and resume from the retained workspace.";
-    } else if (outcome === "passed") {
+    } else if (finalOutcome === "passed") {
       try {
         await workspace.cleanup();
       } catch (error) {
@@ -5211,6 +5220,21 @@ async function finalizeRunAfterCleanup(
     finalOutcome === "canceled" ? "operator_cancel" : "cleanup_complete"
   );
 
+  // A declared teardown can legitimately change a deliverable. Bind the
+  // verdict to the final tree without reopening the body after teardown.
+  if (finalOutcome === "passed" && session.supervisor.project_review?.passed &&
+      [...collectCleanupNodeIds(session.graph)].some(id => {
+        const changes = session.attempts.by_compiled_id.get(id)?.at(-1)?.metadata.node_workspace_changes;
+        return !changes || typeof changes !== "object" || !("baseline_tree" in changes) ||
+          !("after_tree" in changes) || changes.baseline_tree !== changes.after_tree;
+      })) {
+    const status = await reviewCompletedGraph(options, session, writer, runOwner, events, topology);
+    if (status !== "passed") {
+      finalOutcome = status === "canceled" ? "canceled" : "failed";
+      finalReason = session.supervisor.project_review.summary;
+    }
+  }
+
   return finalizeRunWithWorkspaceCleanup(
     session,
     writer,
@@ -5225,6 +5249,79 @@ async function finalizeRunAfterCleanup(
   );
 }
 
+async function reviewCompletedGraph(
+  options: RunCompiledGraphOptions, session: RuntimeSession, writer: ArtifactWriter, runOwner: RunOwnerRecord,
+  events: RuntimeEventEnvelope[], topology: SchedulerTopology, readyQueue?: ReturnType<typeof createReadyQueueState>
+): Promise<"passed" | "retry" | "paused" | "failed" | "canceled"> {
+  if (options.executors?.agent) return "passed";
+  const workers = projectWorkers(session);
+  const first = workers[0];
+  if (!first) return "passed";
+
+  // A sole worker's independent verifier already has the entire submission.
+  if (session.graph.nodes.length === 1 && !first.node.repeat_scope_id && !first.node.managed_runtime &&
+      !session.supervisor.project_review?.witnesses.length) {
+    const verdict = first.attempt.metadata.outcome_verification as OutcomeVerificationResult;
+    const binding = session.manifest.repo_workspaces[first.node.repo]!;
+    const tree = first.attempt.metadata.verified_tree;
+    if (verdict?.passed && verdict.coverage && (typeof tree === "string" || !binding.base_commit)) {
+      const submittedId = first.attempt.metadata.submitted_execution_id;
+      session.supervisor.project_review = {
+        passed: true, summary: verdict.summary, coverage: verdict.coverage, witnesses: [],
+        ...(typeof tree === "string" ? { trees: { [first.node.repo]: tree } } : {}),
+        contract: acceptanceContract(session.graph.intent, { S1: typeof submittedId === "string" ? submittedId : first.attempt.execution_id }),
+        verdict_path: resolveExecutionRuntimeVerifierPath(first.attempt.execution_dir)
+      };
+      return "passed";
+    }
+  }
+
+  const supervisor = resolveSupervisorHarness(session, first.node, options.harnesses);
+  await emitEvent(session, writer, runOwner, events, options.on_event, "verification.started", { verifier_kind: "project" });
+  let result: Awaited<ReturnType<typeof runProjectReview>> | undefined;
+  try {
+    if (!supervisor.harness) throw new Error("Project review requires the supervisor harness.");
+    result = await runProjectReview({
+      session, topology, workers, harness: supervisor.harness, policy: supervisor.policy, readOnly: !readyQueue,
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.environment ? { baseEnv: options.environment } : {}),
+      onRetry: async retry => {
+        await emitEvent(session, writer, runOwner, events, options.on_event, "verification.retry", { verifier_kind: "project", ...retry });
+      }
+    });
+    session.supervisor.project_review = result.review;
+  } catch (error) {
+    session.supervisor.project_review = {
+      passed: false, summary: `Project review failed: ${error instanceof Error ? error.message : String(error)}`,
+      witnesses: session.supervisor.project_review?.witnesses ?? []
+    };
+  }
+  const review = session.supervisor.project_review;
+  await emitEvent(session, writer, runOwner, events, options.on_event, "verification.completed", {
+    verifier_kind: "project", passed: review.passed, summary: review.summary, verdict_path: review.verdict_path
+  });
+  if (options.signal?.aborted || result?.verdict.verifier_metadata.canceled) return "canceled";
+  if (!result) return "failed";
+  if (review.passed) return "passed";
+
+  const { verdict, owner } = result;
+  const requests = verdict.verifier_metadata.authority_requests;
+  if (!readyQueue || (!owner && !requests?.length)) return "failed";
+  const { node, attempt } = owner ?? first;
+  const metadata = { ...attempt.metadata, outcome_verification: verdict, ...(requests ? { authority_requests: requests } : {}) };
+  const retried = await handleFailedNodeWithSupervisor({
+    runOptions: options, session, writer, runOwner, events, topology, readyQueue, node, projectRepair: true,
+    attempt: { ...attempt, metadata, status: "failed", outcome: "failed" },
+    result: { status: "failed", outcome: "failed", metadata, result: { outcome_verification: verdict }, stdout: undefined, stderr: undefined },
+    readyNode: {
+      compiled_id: node.compiled_id, deps_satisfied: computeReadyDeps(session, topology, node, attempt.iteration_index) ?? [],
+      repeat_scope_id: attempt.repeat_scope_id, iteration_index: attempt.iteration_index
+    }
+  });
+  if (retried) return "retry";
+  return session.status === "paused" ? "paused" : "failed";
+}
+
 async function executeRunLoop(
   options: RunCompiledGraphOptions,
   session: RuntimeSession,
@@ -5235,6 +5332,7 @@ async function executeRunLoop(
   topology: SchedulerTopology
 ): Promise<RunCompiledGraphResult> {
   const readyQueue = createReadyQueueState();
+  const workspaceConflict = await createWorkspaceConflictCheck(session.graph, workspace.repo_workspaces);
   const activeExecutions = new Map<string, ActiveExecutionHandle>();
   const readinessCache = createNodeReadinessCache();
 
@@ -5260,6 +5358,7 @@ async function executeRunLoop(
         activeExecutions,
         readyQueue,
         topology,
+        workspaceConflict,
         readinessCache
       ))
     ) {
@@ -5310,6 +5409,12 @@ async function executeRunLoop(
       );
     }
 
+    // Retry cooldown belongs to one owner. Other branches can finish, release
+    // their workspaces and start their own downstream work in the meantime.
+    const retryAt = session.status === "running"
+      ? readyQueue.queue.reduce<number | undefined>((next, node) =>
+          node.retry_at_ms && (next === undefined || node.retry_at_ms < next) ? node.retry_at_ms : next, undefined)
+      : undefined;
     if (session.status === "running" && activeExecutions.size === 0) {
       const remainingReady = readyQueue.queue.length > 0;
       const cleanupNodeIds = collectCleanupNodeIds(session.graph);
@@ -5320,6 +5425,8 @@ async function executeRunLoop(
       );
 
       if (!remainingReady && !unfinishedNodes) {
+        const review = await reviewCompletedGraph(options, session, writer, runOwner, events, topology, readyQueue);
+        if (review === "retry") continue;
         return finalizeRunAfterCleanup(
           options,
           session,
@@ -5329,58 +5436,40 @@ async function executeRunLoop(
           workspace,
           topology,
           readinessCache,
-          "passed"
+          review,
+          review === "passed" ? undefined : session.supervisor.project_review?.summary
         );
       }
 
-      if (!remainingReady && unfinishedNodes && session.status === "running") {
+      // No live handle can advance this graph. A delayed retry can still wake it.
+      if (!retryAt) {
         session.status = "failed";
-        const failedNode =
-          session.graph.nodes.find((candidate) => session.node_statuses.get(candidate.compiled_id) === "failed") ??
-          session.graph.nodes[0];
-
-        if (!failedNode) {
-          return finalizeRunAfterCleanup(
-            options,
-            session,
-            writer,
-            runOwner,
-            events,
-            workspace,
-            topology,
-            readinessCache,
-            "failed"
-          );
-        }
-
-        await markPendingNodesBlocked(
-          session,
-          writer,
-          runOwner,
-          events,
-          options.on_event,
-          failedNode
-        );
-        return finalizeRunAfterCleanup(
-          options,
-          session,
-          writer,
-          runOwner,
-          events,
-          workspace,
-          topology,
-          readinessCache,
-          "failed"
-        );
+        const unresolved = [...session.node_statuses].filter(([id, status]) =>
+          !cleanupNodeIds.has(id) && ["pending", "ready", "running"].includes(status));
+        const failedNode = session.graph.nodes.find(node => session.node_statuses.get(node.compiled_id) === "failed");
+        await markPendingNodesBlocked(session, writer, runOwner, events, options.on_event, failedNode);
+        const detail = unresolved.slice(0, 12).map(([id, status]) => `${id} (${status})`).join(", ");
+        return finalizeRunAfterCleanup(options, session, writer, runOwner, events, workspace,
+          topology, readinessCache, "failed", `No execution can advance the remaining nodes: ${detail}`);
       }
     }
 
-    const completion = await Promise.race(
-      [...activeExecutions.values()].map(async (handle) => ({
+    const alarms = new AbortController();
+    const wait = retryAt === undefined ? [] : [
+      delay(Math.max(0, retryAt - Date.now()), undefined, {
+        signal: options.signal ? AbortSignal.any([alarms.signal, options.signal]) : alarms.signal
+      }).catch(error => {
+        if (error?.name !== "AbortError") throw error;
+      })
+    ];
+    const completion = await Promise.race([
+      ...wait,
+      ...[...activeExecutions.values()].map(async handle => ({
         execution_id: handle.attempt.execution_id,
         completed: await handle.promise
       }))
-    );
+    ]).finally(() => alarms.abort());
+    if (!completion) continue;
 
     activeExecutions.delete(completion.execution_id);
     const { node, attempt, result } = completion.completed;
@@ -5476,20 +5565,8 @@ async function executeRunLoop(
           iteration_index: attempt.iteration_index,
           attempt_index: attempt.attempt_index
         });
-        await queueReadyNode(
-          readyQueue,
-          session,
-          writer,
-          runOwner,
-          events,
-          options.on_event,
-          {
-            compiled_id: recoveryChain.resume_ready_node.compiled_id,
-            deps_satisfied: recoveryChain.resume_ready_node.deps_satisfied,
-            repeat_scope_id: recoveryChain.resume_ready_node.repeat_scope_id,
-            iteration_index: recoveryChain.resume_ready_node.iteration_index
-          }
-        );
+        // Earlier gates can now be pending. Recompute dependencies before retrying this check.
+        setNodeStatus(session, recoveryChain.resume_ready_node.compiled_id, "pending");
         recoveryChain.status = "completed";
         recoveryChain.updated_at = new Date().toISOString();
         delete session.supervisor.active_recovery_chains[node.compiled_id];
@@ -5500,8 +5577,7 @@ async function executeRunLoop(
     const repeatScopeId = node.repeat_scope_id;
     const repeatScope = repeatScopeId ? session.repeat_scopes.get(repeatScopeId) : undefined;
 
-    const verifierFailed = attempt.metadata.failure_code === "verifier_unavailable" ||
-      (attempt.metadata.outcome_verification !== undefined && attempt.metadata.failure_code === "verification_substrate_failure");
+    const verifierFailed = outcomeVerifierFailed(attempt);
     if (!verifierFailed && repeatScope && repeatScopeId && attempt.iteration_index !== undefined) {
       const until = node.compiled_id === repeatScope.until_compiled_id;
       const bodyFailed = !until && outcome === "failed" && !hasFailureContinuation(topology, node)

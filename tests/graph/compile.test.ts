@@ -714,7 +714,9 @@ describe("graph compilation", () => {
                     harness: "cursor-cli",
                     model: "gpt-5-review",
                     sandbox: "read-only",
-                    timeout_sec: builtInTimeoutSeconds
+                    timeout_sec: 72 * 60 * 60,
+                    idle_timeout_sec: 60 * 60,
+                    command_idle_timeout_sec: 6 * 60 * 60
                 })
             }),
             expect.objectContaining({
@@ -728,6 +730,7 @@ describe("graph compilation", () => {
             expect.objectContaining({
                 authored_id: "judge",
                 effective_policy: expect.objectContaining({
+                    timeout_sec: 600,
                     profile_name: "review",
                     workspace_backend: "inplace",
                     harness: "cursor-cli",

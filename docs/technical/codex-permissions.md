@@ -42,6 +42,10 @@ Normal workers still inherit the user's other Codex settings. AI judges, outcome
 
 The launch code is in `src/runtime/harness/codex_permissions.ts` and `codex_cli.ts`. Direct helper launches use the same permission builder in `src/af/index.ts`. Cursor settings are unchanged.
 
+## Test a handoff
+
+With a supported model selected, run `npm run validate:real-harness -- --harness codex-cli --scenario project-recovery`. This opt-in test uses the real CLI and a disposable Git repository. The first check observes a correct ledger sum and then deliberately breaks the implementation. The test requires a rejected project review, a supervisor retry, a fresh successful check and review, and additional probes against the applied patch. This exercises recovery in minutes. It does not measure multi-day reliability.
+
 ## Models and CLI support
 
 Set `model` to `"auto"` to let the installed CLI and account select the model. Pin a supported model ID on the worker and supervisor profiles when you need comparable benchmark runs. GPT-6.2 Sol (`gpt-6.2-sol`) and Astra (`gpt-6.2-astra`) are current Codex examples. Use `/model` in the CLI to check account availability. [OpenAI model guide](https://learn.chatgpt.com/docs/models)

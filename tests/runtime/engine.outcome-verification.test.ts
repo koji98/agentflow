@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AuthoredGraphDocument } from "../../src/graph/authored.js";
 import { compileAuthoredGraph } from "../../src/graph/compile.js";
 import { getHarnessCapabilities } from "../../src/graph/harness_capabilities.js";
@@ -18,11 +18,14 @@ import {
 import { createAttemptRegistry, openNodeAttempt } from "../../src/runtime/attempts.js";
 import { runOutcomeVerification } from "../../src/runtime/verification/verifier.js";
 import { createAuthorityRequest } from "../../src/runtime/authority.js";
-import { runCompiledGraph } from "../../src/runtime/core/engine.js";
+import { runCompiledGraph, resumeCompiledGraph } from "../../src/runtime/core/engine.js";
+import { RunWriteLock } from "../../src/artifacts/owner.js";
+import { resumeWorkspaceFromManifest } from "../../src/runtime/workspace/resume.js";
 import { createResumedRuntimeSession } from "../../src/runtime/resume.js";
 import { readExecutionManifest } from "../../src/artifacts/reader.js";
+import * as projectState from "../../src/supervisor/project_state.js";
 import type { AgentInvocation, HarnessAdapter } from "../../src/runtime/harness/types.js";
-import { markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
+import { markInvocationRuntimeReady, projectCoverage } from "../helpers/agentflow-runtime.js";
 import { createPassingDeliveryHarness } from "../helpers/delivery-curation.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
 const execFileAsync = promisify(execFile);
@@ -58,11 +61,12 @@ function witness(input: string, expected: string, observed: string) {
 function recheck(id: string, input: string) {
     return { id, input, status: "satisfied", observed: "Expected result reproduced", evidence: "Focused fixture assertion passed." };
 }
-function passingVerification(summary = "Verifier accepts.", rechecks?: ReturnType<typeof recheck>[]): string {
+function passingVerification(invocation: AgentInvocation, summary = "Verifier accepts.", rechecks?: ReturnType<typeof recheck>[]): string {
     return fencedJson({
         passed: true,
         summary,
         findings: [],
+        ...projectCoverage(invocation),
         ...(rechecks ? { rechecks } : {})
     });
 }
@@ -135,6 +139,418 @@ function buildHarness(handler: (invocation: AgentInvocation) => Promise<Awaited<
     };
 }
 describe("runtime engine outcome verification", () => {
+    it.each(["abort", "exhaust"])("bounds evidence read failures during recovery (%s)", async mode => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-recovery-index-"));
+        const controller = new AbortController();
+        const read = vi.spyOn(projectState, "writeProjectState").mockRejectedValue(new Error("Unreadable project history."));
+        try {
+            vi.stubEnv("AGENTFLOW_RETRY_BASE_DELAY_MS", mode === "abort" ? "60000" : "0");
+            vi.stubEnv("AGENTFLOW_SUPERVISOR_RECOVERY_MAX_ATTEMPTS", "2");
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = compileGraph({
+                version: "1", graph_id: "broken-index",
+                supervision: { profile: "supervisor", max_total_interventions: 2 },
+                graph: { type: "sequence", id: "root", steps: [
+                    { type: "agent", id: "worker", intent: { goal: "Deliver the change.", acceptance_criteria: [workerCriterion] } }
+                ] }
+            });
+            const harness = buildHarness(async invocation => invocation.promptKind === "outcome_verification"
+                ? harnessOk(invocation, failingVerification("incorrect_output", "Missing output.")) : harnessOk(invocation));
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness }, signal: controller.signal,
+                on_event(event) {
+                    if (mode === "abort" && event.type === "supervisor.intervention.retry") controller.abort();
+                }
+            });
+            expect(run.outcome).toBe(mode === "abort" ? "canceled" : "failed");
+            expect(run.attempts).toHaveLength(1);
+            expect(read).toHaveBeenCalledTimes(mode === "abort" ? 1 : 2);
+            expect(run.state.supervisor.intervention_count).toBe(1);
+            expect(run.events.find(e => e.type === "supervisor.intervention.failed")?.payload).toMatchObject({
+                errors: expect.arrayContaining(["Unreadable project history."])
+            });
+        } finally {
+            read.mockRestore();
+            vi.unstubAllEnvs();
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it("lets an independent branch advance during another owner's cooldown and cancels the wait", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-local-retry-"));
+        const controller = new AbortController();
+        let fallback: ReturnType<typeof setTimeout> | undefined;
+        try {
+            vi.stubEnv("AGENTFLOW_RETRY_BASE_DELAY_MS", "60000");
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = compileGraph({
+                version: "1", graph_id: "branch-retry",
+                supervision: { profile: "supervisor", max_total_interventions: 1 },
+                graph: { type: "parallel", id: "root", steps: [
+                    { type: "agent", id: "worker", intent: { goal: "Deliver the change.", acceptance_criteria: [workerCriterion] } },
+                    { type: "check", id: "sibling", check_kind: "deterministic", command: process.execPath, args: ["--version"] }
+                ] }
+            });
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "outcome_verification") {
+                    return harnessOk(invocation, failingVerification("incorrect_output", "An output is missing."));
+                }
+                return harnessOk(invocation);
+            });
+            const order: string[] = [];
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness }, signal: controller.signal,
+                on_event(event) {
+                    if (event.type === "supervisor.retry_scheduled") {
+                        order.push("waiting");
+                        fallback = setTimeout(() => controller.abort(), 5000);
+                    }
+                    if (event.type === "node.completed" && event.compiled_id === "root__sibling") {
+                        order.push("sibling");
+                        setTimeout(() => controller.abort(), 20);
+                    }
+                }
+            });
+            expect(order).toEqual(["waiting", "sibling"]);
+            expect(run.outcome).toBe("canceled");
+            expect(run.attempts.filter(a => a.authored_id === "worker")).toHaveLength(1);
+        } finally {
+            clearTimeout(fallback);
+            vi.unstubAllEnvs();
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it.each(["repair", "stale", "stop", "unchanged"])("uses the full project to choose between owners of a failed join (%s)", async mode => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-owner-choice-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = compileGraph({
+                version: "1", graph_id: "report",
+                intent: { goal: "Combine both sections.", acceptance_criteria: ["The report is complete."],
+                    constraints: ["Do not publish externally."] },
+                defaults: { workspace_backend: "worktree" },
+                supervision: { profile: "supervisor", max_total_interventions: 2 },
+                graph: { type: "sequence", id: "root", steps: [
+                    { type: "parallel", id: "writers", steps: [{ type: "agent", id: "intro" }, { type: "agent", id: "body" }] },
+                    { type: "check", id: "combine", check_kind: "deterministic", command: process.execPath,
+                        args: ["-e", "process.exit(require('node:fs').readFileSync('body','utf8') === 'complete' ? 0 : 1)"] },
+                    { type: "check", id: "readiness", check_kind: "deterministic", command: process.execPath, args: ["--version"] }
+                ] }
+            });
+            const workers: AgentInvocation[] = [];
+            const states: Array<{
+                intent: { constraints: string[] };
+                attempts: unknown[];
+                nodes: unknown[];
+                supervisor: { timeline: Array<{
+                    target: string;
+                    diagnosis: { next_step: string };
+                    next_execution: { status: string };
+                    symptom: { next_execution: { status: string } };
+                }> };
+            }> = [];
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "project_diagnosis") {
+                    const state = JSON.parse(await readFile(invocation.contextPacketPath, "utf8"));
+                    states.push(state);
+                    const source = (name: string) => state.attempts.find((row: {id: string}) => row.id.endsWith("__" + name)).execution.execution_id;
+                    const target = mode === "stale" ? "previously-failed-body" : source("body");
+                    const decision = {
+                        action: mode === "stop" ? "stop" : "repair", evidence: [source("combine"), target],
+                        diagnosis: "The body contains an incomplete section.",
+                        ...(mode !== "stop" ? { repair: { target_execution_id: target, preserve: "the working introduction",
+                            next_step: states.length === 1 ? "Finish the body." : "Correct the missing last line.",
+                            validation: "Read the complete body before the readiness gate." } } : {})
+                    };
+                    return { ...harnessOk(invocation, JSON.stringify(decision)), outputJson: { type: "result", result: JSON.stringify(decision) } };
+                }
+                if (invocation.promptKind === "agent") {
+                    workers.push(invocation);
+                    const body = invocation.executionId.includes("__body");
+                    const text = states.length === 1 && mode === "repair" ? "missing last line" : "part";
+                    await writeFile(join(invocation.repoPath, body ? "body" : "intro"), body && states.length < 2 ? text : "complete");
+                    return harnessOk(invocation);
+                }
+                return harnessOk(invocation, passingVerification(invocation));
+            });
+            const result = await runCompiledGraph({ run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness } });
+            expect(states).toHaveLength(mode === "repair" || mode === "unchanged" ? 2 : 1);
+            expect(states[0].intent.constraints).toEqual(["Do not publish externally."]);
+            expect(states[0].attempts).toHaveLength(3);
+            expect(states[0].nodes).toContainEqual(expect.objectContaining({ authored_id: "readiness", status: "pending" }));
+            expect(workers.filter(w => w.executionId.includes("__intro"))).toHaveLength(1);
+            expect(workers.filter(w => w.executionId.includes("__body"))).toHaveLength(mode === "repair" ? 3 : mode === "unchanged" ? 2 : 1);
+            expect(result.outcome).toBe(mode === "repair" ? "passed" : "failed");
+            if (mode === "stop" || mode === "stale") {
+                expect(result.events.find(e => e.type === "supervisor.intervention.failed")?.payload).toMatchObject({
+                    summary: mode === "stop" ? "The body contains an incomplete section." : "No supported diagnosis tied to the current executions."
+                });
+                expect(result.events.some(e => e.type === "supervisor.intervention.completed")).toBe(false);
+            }
+            if (mode === "repair") {
+                expect(states[1].supervisor.timeline[0].next_execution.status).toBe("passed");
+                expect(states[1].supervisor.timeline[0].target).toContain("__body");
+                expect(states[1].supervisor.timeline[0].diagnosis.next_step).toBe("Finish the body.");
+                expect(states[1].supervisor.timeline[0].symptom.next_execution.status).toBe("failed");
+                const directive = workers.at(-1)!.supervisorRecoveryEnvelope!.retry_directive;
+                expect(directive.must_do).toContain("Correct the missing last line.");
+                expect(directive.validation_focus[0]).toContain("Read the complete body");
+                expect(result.attempts.filter(a => a.authored_id === "combine")).toHaveLength(3);
+                expect(result.attempts.filter(a => a.authored_id === "readiness")).toHaveLength(1);
+            }
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it.each(["repair", "resume", "published"])("protects a sibling gate during project repair (%s)", async mode => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-project-sibling-"));
+        try {
+            const published = mode === "published";
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const criterion = "The report is complete.";
+            const graph = compileGraph({
+                version: "1", graph_id: "sibling-repair",
+                intent: { goal: "Finish the report.", acceptance_criteria: [criterion] },
+                defaults: { workspace_backend: "worktree" },
+                supervision: { profile: "supervisor", max_total_interventions: 1 },
+                graph: { type: "parallel", id: "root", steps: [
+                    { type: "sequence", id: "release", steps: [
+                        { type: "check", id: "guard", check_kind: "deterministic", command: process.execPath,
+                            args: ["-e", "process.exit(require('node:fs').readFileSync('README.md','utf8').trim() === 'seed' ? 0 : 1)"] },
+                        ...(published ? [{ type: "exec" as const, id: "publish", command: process.execPath, args: ["--version"] }] : [])
+                    ] },
+                    { type: "agent", id: "finish" }
+                ] }
+            });
+            const writer = graph.nodes.find(node => node.authored_id === "finish")!;
+            let edits = 0;
+            let targets: string[] | undefined;
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "agent") {
+                    edits++;
+                    await writeFile(join(invocation.repoPath, "report"), edits === 1 ? "partial" : "complete");
+                    if (edits === 2) await writeFile(join(invocation.repoPath, "README.md"), "broken");
+                    return harnessOk(invocation, "Updated report.");
+                }
+                if (invocation.promptKind === "supervisor_evidence") return harnessOk(invocation, "{}");
+                if (!invocation.executionId.startsWith("project-review-")) return harnessOk(invocation, passingVerification(invocation));
+                targets = JSON.parse(await readFile(invocation.contextPacketPath, "utf8")).acceptance.repair_targets;
+                return harnessOk(invocation, fencedJson({
+                    passed: false, summary: "The report is partial.", repair_node: writer.compiled_id,
+                    findings: [{ severity: "blocker", category: "incorrect_output", evidence: "Missing the final section.",
+                        recommendation: "Complete the report.",
+                        witness: { criterion, input: "report", expected: "complete", observed: "partial" } }]
+                }));
+            });
+            const options = {
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness }
+            };
+            const controller = new AbortController();
+            let run = await runCompiledGraph({
+                ...options, signal: controller.signal,
+                on_event(event) {
+                    if (mode === "resume" && event.type === "supervisor.retry_scheduled") controller.abort();
+                }
+            });
+            if (mode === "resume") {
+                expect(run.outcome).toBe("canceled");
+                const manifest = await readExecutionManifest(run.run_root);
+                const resumed = await createResumedRuntimeSession({
+                    run_root: run.run_root, graph, prior_graph: graph, manifest,
+                    prior_state: run.state, attempts: run.attempts, events: run.events
+                });
+                using lock = await RunWriteLock.tryAcquire(run.run_root);
+                run = await resumeCompiledGraph({
+                    ...options, workspace: await resumeWorkspaceFromManifest(manifest, run.run_root),
+                    resumed_session: resumed.session, prior_events: run.events, previous_status: run.outcome,
+                    preserved_node_count: resumed.preserved_node_count, restarted_node_count: resumed.restarted_node_count
+                }, lock!);
+            }
+            expect(targets).toEqual(published ? [] : [writer.compiled_id]);
+            expect(edits).toBe(published ? 1 : 2);
+            expect(run.outcome).toBe("failed");
+            expect(run.attempts.filter(a => a.authored_id === "guard").map(a => a.outcome))
+                .toEqual(published ? ["passed"] : ["passed", "failed"]);
+            expect(run.attempts.filter(a => a.authored_id === "publish")).toHaveLength(published ? 1 : 0);
+        } finally { await rm(root, { recursive: true, force: true }); }
+    });
+    it.each(["repair", "no owner", "drift"] as const)("checks the integrated project after every local pass (%s)", async mode => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-project-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const criterion = "The final report contains both sections.";
+            const graph = compileGraph({
+                version: "1", graph_id: "project",
+                intent: { goal: "Publish a complete report.", acceptance_criteria: [criterion], constraints: ["Do not change README."] },
+                defaults: { workspace_backend: "worktree" },
+                supervision: { profile: "supervisor", max_total_interventions: 1 },
+                graph: { type: "sequence", id: "root", steps: [
+                    { type: "agent", id: "draft" },
+                    { type: "agent", id: "integrate" },
+                    { type: "check", id: "gate", check_kind: "deterministic", command: process.execPath,
+                        args: ["-e", "process.exit(require('node:fs').existsSync('report') ? 0 : 1)"] }
+                ] }
+            });
+            const workers: AgentInvocation[] = [];
+            let reviews = 0;
+            const harness = buildHarness(async invocation => {
+                const report = join(invocation.repoPath, "report");
+                if (invocation.promptKind === "agent") {
+                    workers.push(invocation);
+                    await writeFile(report, workers.length === 1 ? "first" : workers.length === 2 ? "second" : "first and second");
+                    return harnessOk(invocation, "Wrote the report.");
+                }
+                if (invocation.promptKind === "supervisor_evidence") return harnessOk(invocation, "{}");
+                if (!invocation.executionId.startsWith("project-review-")) return harnessOk(invocation, passingVerification(invocation));
+                reviews++;
+                expect(invocation.sandbox).toBe("read-only");
+                expect(invocation.tools).toBeUndefined();
+                const index = JSON.parse(await readFile(invocation.contextPacketPath, "utf8"));
+                expect(index.attempts.map((entry: {id: string}) => entry.id)).toEqual(graph.nodes.map(node => node.compiled_id));
+                expect(index.acceptance.repair_targets).toEqual([graph.nodes[1]!.compiled_id]);
+                if (mode === "drift") {
+                    await writeFile(report, "changed during final review");
+                    return harnessOk(invocation, passingVerification(invocation));
+                }
+                if (await readFile(report, "utf8") === "second") {
+                    return harnessOk(invocation, fencedJson({
+                        passed: false, summary: "The first section disappeared during integration.",
+                        repair_node: graph.nodes[mode === "repair" ? 1 : 0]!.compiled_id,
+                        findings: [{ severity: "blocker", category: "incorrect_output", evidence: "The first section is missing.",
+                            recommendation: "Restore both sections in the report.",
+                            witness: { criterion, input: "report", expected: "first and second", observed: "second" } }]
+                    }));
+                }
+                expect(index.attempts[2].execution.attempt_index).toBe(2);
+                expect(index.priorWitnesses[0].input).toBe("report");
+                return harnessOk(invocation, passingVerification(invocation, "Both sections are present.", [recheck("W1", "report")]));
+            });
+            const run = await runCompiledGraph({ run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness } });
+            const repair = mode === "repair";
+            expect(run.outcome).toBe(repair ? "passed" : "failed");
+            expect(run.state.supervisor.intervention_count).toBe(repair ? 1 : 0);
+            expect(reviews).toBe(repair ? 2 : 1);
+            expect(workers).toHaveLength(repair ? 3 : 2);
+            expect(run.attempts.filter(a => a.authored_id === "gate")).toHaveLength(repair ? 2 : 1);
+            const ledger = JSON.parse(await readFile(join(run.run_root, "delivery/evidence/validation-ledger.json"), "utf8"));
+            expect(ledger.project_review.passed).toBe(repair);
+            if (repair) {
+                expect(workers[2]!.supervisorRecoveryEnvelope?.required_next_action).toContain("first section");
+                expect(ledger.project_review.coverage).toHaveLength(3);
+                expect(await readFile(run.state.workspace_change_artifacts.main!.diff_file, "utf8")).toContain("first and second");
+            } else {
+                expect(await readFile(join(workers[0]!.repoPath, "report"), "utf8")).toContain(mode === "drift" ? "changed" : "second");
+                const source = JSON.parse(await readFile(join(run.run_root, "delivery/evidence/delivery-source.json"), "utf8"));
+                expect(source.failures.active[0].node).toBe("project-review");
+            }
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it("reviews the delivered tree again when declared cleanup removes scratch data", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-teardown-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = compileGraph({
+                version: "1", graph_id: "teardown",
+                intent: { goal: "Publish a report.", acceptance_criteria: ["A report is available."] },
+                defaults: { workspace_backend: "worktree" },
+                graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "write" }],
+                    cleanup: [{ type: "exec", id: "tidy", command: process.execPath,
+                        args: ["-e", "require('node:fs').unlinkSync('scratch')"] }] }
+            });
+            const seen: string[] = [];
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "agent") {
+                    await writeFile(join(invocation.repoPath, "report"), "ok");
+                    await writeFile(join(invocation.repoPath, "scratch"), "temporary");
+                    return harnessOk(invocation);
+                }
+                if (invocation.executionId.startsWith("project-review-")) {
+                    const index = JSON.parse(await readFile(invocation.contextPacketPath, "utf8"));
+                    seen.push(await readFile(join(invocation.repoPath, "scratch"), "utf8").catch(() => "gone"));
+                    if (seen.length === 2) expect(index.acceptance.repair_targets).toEqual([]);
+                }
+                return harnessOk(invocation, passingVerification(invocation));
+            });
+            const run = await runCompiledGraph({ run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness } });
+            expect(run.outcome).toBe("passed");
+            expect(seen).toEqual(["temporary", "gone"]);
+            expect(run.attempts.map(attempt => attempt.authored_id).sort()).toEqual(["tidy", "write"]);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it("holds a shared checkout through verification, even through another alias", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-parallel-writers-"));
+        try {
+            const repo = join(root, "repo");
+            const alias = join(root, "alias");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            await symlink(repo, alias, "dir");
+            const graph = compileGraph({
+                version: "1", graph_id: "parallel-writers",
+                repos: { main: { path: "." }, linked: { path: "../alias" } },
+                defaults: { workspace_backend: "inplace" },
+                supervision: { profile: "supervisor", max_total_interventions: 0 },
+                graph: { type: "parallel", id: "root", steps: [
+                    { type: "agent", id: "first" },
+                    { type: "agent", id: "second", runtime: { repo: "linked" } },
+                    { type: "exec", id: "finish", command: process.execPath,
+                      args: ["-e", "require('node:fs').writeFileSync('final.txt', 'done')"] }
+                ] }
+            });
+            let workers = 0;
+            const harness = buildHarness(async invocation => {
+                if (invocation.promptKind === "outcome_verification") return harnessOk(invocation, passingVerification(invocation));
+                await writeFile(join(invocation.repoPath, `feature-${++workers}.txt`), "done");
+                await symlink(join(repo, "README.md"), join(invocation.outputDir, "agent-response.md"));
+                return harnessOk(invocation, "Implemented feature.");
+            });
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo, linked: alias },
+                harnesses: { "codex-cli": harness }
+            });
+            const errors = Object.values(run.state.workspace_change_artifacts)
+                .flatMap(capture => capture.capture_error_file ? [readFile(capture.capture_error_file, "utf8")] : []);
+            expect(await Promise.all(errors)).toEqual([]);
+            expect(run.outcome).toBe("passed");
+            expect(workers).toBe(2);
+            expect(await readFile(join(repo, "README.md"), "utf8")).toBe("seed\n");
+            expect(run.events.filter(event => ["node.started", "node.completed", "outcome.verified"].includes(event.type))
+                .map(event => event.type)).toEqual([
+                "node.started", "outcome.verified", "node.completed",
+                "node.started", "outcome.verified", "node.completed",
+                "node.started", "node.completed"
+            ]);
+            expect(run.state.workspace_change_artifacts.main?.changed_files).toEqual(["feature-1.txt", "feature-2.txt", "final.txt"]);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
     it("emits outcome.verified passed=true and persists verify-outcome artifacts when the verifier accepts", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-verify-pass-"));
         const repoDir = join(tempRoot, "repo");
@@ -150,7 +566,7 @@ describe("runtime engine outcome verification", () => {
             }
             if (invocation.promptKind === "outcome_verification") {
                 verifierCalls += 1;
-                return harnessOk(invocation, passingVerification("Verifier OK."));
+                return harnessOk(invocation, passingVerification(invocation, "Verifier OK."));
             }
             agentCalls += 1;
             const response = "Fixed the handling of the literal INTENTIONAL_FAILURE_DO_NOT_ACCEPT and verified the change.";
@@ -314,7 +730,7 @@ describe("runtime engine outcome verification", () => {
         const harness = buildHarness(async (invocation) => {
             invocations.push(invocation);
             if (invocation.promptKind === "outcome_verification") {
-                return harnessOk(invocation, passingVerification("Supervisor verifier OK."));
+                return harnessOk(invocation, passingVerification(invocation, "Supervisor verifier OK."));
             }
             await writeFile(join(invocation.outputDir, "agent-response.md"), "Agent did the work.\n", "utf8");
             return harnessOk(invocation);
@@ -387,7 +803,7 @@ describe("runtime engine outcome verification", () => {
         const harness = buildHarness(async (invocation) => {
             if (invocation.promptKind === "outcome_verification") {
                 verifierPrompt = invocation.rubric ?? "";
-                return harnessOk(invocation, passingVerification("Verifier accepts PR-style evidence."));
+                return harnessOk(invocation, passingVerification(invocation, "Verifier accepts PR-style evidence."));
             }
             await mkdir(invocation.runtimeDir!, { recursive: true });
             await appendFile(join(invocation.runtimeDir!, "log.jsonl"), `${JSON.stringify({
@@ -422,7 +838,11 @@ describe("runtime engine outcome verification", () => {
             await writeFile(join(repoDir, "README.md"), "seed\nmisleading workspace diff body\n", "utf8");
             await writeFile(join(invocation.outputDir, "pr-handoff.md"), "PR: https://example.invalid/pr/123\nBase: main\nHead: agentflow/p1-example\nHead SHA: abc123\nChecks: passed\n", "utf8");
             await writeFile(join(invocation.outputDir, "agent-response.md"), "PR handoff written.\n", "utf8");
-            return harnessOk(invocation, "PR handoff written.");
+            const command = JSON.stringify({
+                type: "item.completed",
+                item: { type: "command_execution", command: "git rev-parse HEAD", exit_code: 0, aggregated_output: "abc123" }
+            });
+            return { ...harnessOk(invocation, "PR handoff written."), stderr: command + "\n" + "noise".repeat(4000) };
         });
         const run = await runCompiledGraph({
             run_root: runRoot,
@@ -442,6 +862,7 @@ describe("runtime engine outcome verification", () => {
         expect(verifierPrompt).toContain("The branch name matches the node contract and existing PR evidence.");
         expect(verifierPrompt).toContain("The handoff must cite the branch, base, and checks evidence.");
         expect(verifierPrompt).toContain("babysit-pr passed for abc123");
+        expect(verifierPrompt).toContain("git rev-parse HEAD (exit 0)\nabc123");
         const contextPath = /^Node context index: (.+)$/mu.exec(verifierPrompt)?.[1];
         expect(contextPath).toBeDefined();
         expect(await readFile(contextPath!, "utf8")).toContain("repository_guide");
@@ -479,7 +900,7 @@ describe("runtime engine outcome verification", () => {
             const verdicts = [
                 fencedJson({ passed: false, summary: earlier, findings: [blocker(earlier, "Check whitespace rendering.")] }),
                 fencedJson({ passed: false, summary: "Labels and details lose information.", findings: latest }),
-                passingVerification("All three examples pass.", [recheck("W1", earlier), ...latest.map((b, i) => recheck(`W${i + 2}`, b.witness.input))])
+                (invocation: AgentInvocation) => passingVerification(invocation, "All three examples pass.", [recheck("W1", earlier), ...latest.map((b, i) => recheck(`W${i + 2}`, b.witness.input))])
             ];
             const helperRounds: number[] = [];
             const advice = {
@@ -491,7 +912,10 @@ describe("runtime engine outcome verification", () => {
             const unconstrained = "Rewrite the entire renderer around a different platform.";
             const gathered: AgentInvocation[] = [];
             const harness = buildHarness(async invocation => {
-                if (invocation.promptKind === "outcome_verification") return harnessOk(invocation, verdicts.shift()!);
+                if (invocation.promptKind === "outcome_verification") {
+                    const verdict = verdicts.shift()!;
+                    return harnessOk(invocation, typeof verdict === "function" ? verdict(invocation) : verdict);
+                }
                 if (invocation.promptKind === "supervisor_evidence") {
                     helperRounds.push(3 - verdicts.length);
                     gathered.push(invocation);
@@ -582,7 +1006,7 @@ describe("runtime engine outcome verification", () => {
                 verifierCalls += 1;
                 return harnessOk(invocation, verifierCalls === 1
                     ? fencedJson({ passed: false, summary: "Agent claimed success but the work is wrong.", findings: blockers })
-                    : passingVerification("Verifier accepts the corrected attempt.", blockers.map((b, i) => recheck(`W${i + 1}`, b.witness.input))));
+                    : passingVerification(invocation, "Verifier accepts the corrected attempt.", blockers.map((b, i) => recheck(`W${i + 1}`, b.witness.input))));
             }
             if (invocation.promptKind === "supervisor_evidence") {
                 helperCalls++;
@@ -677,9 +1101,10 @@ describe("runtime engine outcome verification", () => {
             let workers = 0;
             const harness = buildHarness(async invocation => {
                 if (invocation.promptKind === "outcome_verification") {
+                    if (invocation.executionId.startsWith("project-review-")) return harnessOk(invocation, passingVerification(invocation));
                     prompts.push(invocation.rubric!);
                     directories.add(invocation.outputDir);
-                    if (obstruct) return harnessOk(invocation, passingVerification());
+                    if (obstruct) return harnessOk(invocation, passingVerification(invocation));
                     if (expected === "canceled") return { status: "canceled", exitCode: 1 };
                     if (expected === "paused") return {
                         status: "failed", exitCode: 1,
@@ -688,7 +1113,7 @@ describe("runtime engine outcome verification", () => {
                         })] }
                     };
                     if (expected === "failed" || prompts.length <= 2) throw new Error("Verifier service interrupted.");
-                    return harnessOk(invocation, passingVerification());
+                    return harnessOk(invocation, passingVerification(invocation));
                 }
                 if (invocation.promptKind === "supervisor_evidence") return harnessOk(invocation, "{}");
                 workers++;
@@ -791,7 +1216,7 @@ describe("runtime engine outcome verification", () => {
                         passed: false, summary: "Repeated spaces collapse.", findings: [blockers[2]],
                         rechecks: [checks[0], recheck("W2", String.raw`a\\b`)]
                     }));
-                    return harnessOk(invocation, passingVerification("All three labels are preserved.", checks));
+                    return harnessOk(invocation, passingVerification(invocation, "All three labels are preserved.", checks));
                 }
                 workers++;
                 if (workers === 3) {
@@ -830,7 +1255,7 @@ describe("runtime engine outcome verification", () => {
                     verifiers++;
                     if (verifiers === 1) return harnessOk(invocation, fencedJson({ passed: false, summary: "Literal fails.", findings: [blocker] }));
                     expect(invocation.rubric).toContain(JSON.stringify(original.input));
-                    return harnessOk(invocation, passingVerification("Equals spelling works.", [recheck("W1", "--from=--help")]));
+                    return harnessOk(invocation, passingVerification(invocation, "Equals spelling works.", [recheck("W1", "--from=--help")]));
                 }
                 workers++;
                 if (workers === 2) {
@@ -1048,7 +1473,7 @@ describe("runtime engine outcome verification", () => {
         const harness = buildHarness(async (invocation) => {
             if (invocation.promptKind === "outcome_verification") {
                 verifierCalls += 1;
-                return harnessOk(invocation, passingVerification());
+                return harnessOk(invocation, passingVerification(invocation));
             }
             await writeFile(join(invocation.outputDir, "agent-response.md"), "Agent done.\n", "utf8");
             return harnessOk(invocation);

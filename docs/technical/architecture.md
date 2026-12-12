@@ -13,6 +13,49 @@ Agentflow also has an offline eval system in `src/evals/`. It is outside the gra
 
 For a more detailed implementation walkthrough with diagrams, see `runtime-lifecycle.md`, `context-and-artifacts.md`, and `runtime-tooling.md`.
 
+## Session ownership and recovery decisions
+
+The unit of continuity is one project. There are three different reasons to invoke a model. Mixing them makes the same conversation responsible for doing the work, explaining its failure and certifying its own success.
+
+| Responsibility | Session lifetime | What survives |
+| --- | --- | --- |
+| Worker | A native harness session owns a substantial outcome. A safe Codex stream disconnect can reconnect to that exact thread. | Workspace, milestones, operation receipts, artifacts, and a fingerprinted submission. |
+| Supervisor | The runtime owns one decision history for the run. A hard decision uses a fresh read-only session with a point-in-time project record. | Eligible targets, cited executions, prior tactics, the next worker result **and the result of the original gate**, budget and unresolved examples. |
+| Verifier | Fresh read-only review of a submission or the integrated result. | Verdict, observations for the graph requirements and exact cases to recheck. |
+
+A permanent supervisor chat would need to survive compaction, a CLI crash, changed evidence and both harnesses. It could also defend a repair it proposed. Instead the runtime reconstructs the decision from durable sources at the time of the failure. A fresh reviewer sees the current work and is free to reject an earlier strategy. Earlier recommendations are evidence, never new scope. [Project state](../../src/supervisor/project_state.ts) builds the same view for recovery and final review.
+
+### Example of an ambiguous failure
+
+Two workers produce the count and signed total on a receipt. Both pass independently. The integrated check sees an incorrect total. A local failure message only says the check failed. Repeating the check could spend the entire recovery budget. Arbitrarily rerunning both writers risks breaking the correct count.
+
+1. [Causal analysis](../../src/supervisor/causal.ts) follows dependencies and artifact references. It excludes owners whose prior results cannot safely be replaced. It can offer up to eight eligible upstream executions at a join.
+2. The runtime charges one intervention and records the pending diagnosis. [Project diagnosis](../../src/supervisor/project_diagnosis.ts) inspects the approved goals, selected evidence, user constraints, progress, failed check, prior attempts and remaining gates. It can distinguish a transient change to a correct file from a persistent defect in the test. A repair includes a target execution, a concrete reason, what to preserve, a next step and a way to falsify the repair.
+3. The runtime verifies that the cited executions are current and the target is eligible. An unsupported choice cannot redirect a writer. With several possible owners and no supported diagnosis, recovery stops. A model cannot authorize a publication, grant credentials, lower the bar or add retries.
+4. The selected worker receives the correction under its original contract. The scheduler reopens affected checks. The next diagnosis records whether the original check passed even if the repair worker passed locally. Identical output with a reworded diagnosis alone cannot renew the same strategy. The final reviewer inspects both figures together.
+
+For a first, actionable local defect the verifier can supply the correction directly. Simple deterministic failures still use runtime policy. The supervisor also considers project-level diagnosis for stalled workers, recurring failures and unsuccessful cross-node repairs. The spend is bounded by the graph's intervention budget. Diagnosis is event-driven and has no continuous chat process watching every token. A busy, unproductive worker can evade specific stall detectors until its wall deadline. Use observable intermediate outcomes for especially costly work.
+
+See [the product rationale](../product/loop-model.md#hand-off-a-project), [worker liveness](runtime-tooling.md#worker-lifecycle), and [project acceptance](outcome-verification.md#project-acceptance).
+
+## Where an unattended run can go wrong
+
+| Failure | Runtime response | Remaining limit |
+| --- | --- | --- |
+| The graph describes an implementation but misses the real user need | Validation exposes the resolved graph. Review checks each approved requirement. | No reviewer can recover an unstated requirement reliably. Include examples and outcomes visible to the user. |
+| A worker loses its connection midway through work | Reconnect a safe Codex turn, otherwise use durable progress and a bounded recovery decision. | An interrupted external effect needs a receipt or independent reconciliation before retry. |
+| A worker is silent or repeats the same failing command | Idle and wall limits, process group shutdown, and diagnostic evidence bound the attempt. | Varied busywork can still look productive. A machine restart needs explicit CLI resume. |
+| Another branch overwrites verified work | Serialize conflicting workspaces, verify artifact fingerprints and inspect the integrated result. | An earlier branch check only covers what it saw. Place consumer checks after the join. |
+| A reviewer fails or asks for work beyond scope | Retry malformed verdicts against the same submission. Require a blocker to cite an approved requirement and an example. | A model can still misjudge scope or evidence. A user-facing executable test provides an independent signal. |
+| A repair helps one component and breaks another | Reopen affected gates, keep the prior examples and review the result again. | If safe replay is impossible or the budget runs out, report the gap and preserve evidence. |
+| Delivery differs from the reviewed work | Compare Git trees and artifact fingerprints during capture and retain the worktree on failure. | Ignored files and external state need explicit artifacts or receipts. Non-Git in-place runs lack a Git tree comparison. |
+
+### Measuring reliability
+
+In the [repository supervision study](../../evals/agentflow-engineering-parity/studies/repo-supervision/README.md) both arms passed all 72 prewritten group evaluations. Two of six supervised runs exhausted their budgets. Further probes found defects even in accepted work. A high node pass rate alone would hide both problems.
+
+For a new project class, freeze the user-facing probes before running trials. Give a direct harness and Agentflow identical inputs, permissions, model and clean starting trees. For each run, apply the actual delivery to a clean checkout and test it independently. Count accepted deliveries that fail a probe, correct results blocked by review, human interventions, repeat failures, elapsed time and cost. Preserve adverse cases as regression tests. Repeat with a disconnect, an interrupted review, a late regression and a blocked dependency. A short fault injection establishes behavior under that fault. Only long live trials can measure sustained unattended success.
+
 ## Authored Graph
 
 Required top-level fields:

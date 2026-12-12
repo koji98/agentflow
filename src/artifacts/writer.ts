@@ -1,5 +1,7 @@
-import { access, appendFile, copyFile, mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, appendFile, copyFile, lstat, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join, relative, sep } from "node:path";
 
 import { resolveSubpathWithinRoot } from "../path_rules.js";
 import type { ArtifactDefinition, AuthoredGraphDocument } from "../graph/authored.js";
@@ -29,6 +31,49 @@ import type { SupervisorDecision, SupervisorInterventionRecord } from "../superv
 async function writeText(filePath: string, contents: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   await writeFile(filePath, contents);
+}
+
+async function prepareArtifactParent(root: string, destination: string): Promise<void> {
+  let parent = root;
+  if (!(await lstat(root)).isDirectory()) throw new Error(`Expected an artifact directory at ${root}.`);
+  for (const part of relative(root, dirname(destination)).split(sep).filter(Boolean)) {
+    parent = join(parent, part);
+    try {
+      await mkdir(parent);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (!(await lstat(parent)).isDirectory()) throw new Error(`Expected an artifact directory at ${parent}.`);
+    }
+  }
+}
+
+// Publish a regular file atomically. Replacing the directory entry leaves an
+// existing link's target alone, including links back into a temporary checkout.
+async function publishArtifactFile(
+  root: string,
+  destination: string,
+  writeTemporary: (path: string) => Promise<void>
+): Promise<void> {
+  if (!relative(root, destination)) throw new Error("An artifact must name a file.");
+  await prepareArtifactParent(root, destination);
+  const temporary = join(dirname(destination), `.${randomUUID()}.tmp`);
+  try {
+    await writeTemporary(temporary);
+    await rename(temporary, destination);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+}
+
+export async function copyArtifactFile(source: string, root: string, path: string): Promise<string> {
+  const destination = resolveSubpathWithinRoot(root, path, "Artifact destination");
+  await publishArtifactFile(root, destination, temporary => copyFile(source, temporary, constants.COPYFILE_EXCL));
+  return destination;
+}
+
+export function writeAutomaticArtifact(destination: string, contents: string): Promise<void> {
+  return publishArtifactFile(dirname(destination), destination, temporary => writeFile(temporary, contents, { flag: "wx" }));
 }
 
 function executionRuntimePaths(executionDir: string): {
@@ -245,18 +290,18 @@ export class ArtifactWriter {
     node: CompiledExecutableNode,
     attempt: RuntimeNodeAttempt,
     workspacePath: string,
-    automaticArtifacts: Record<string, string>
+    automaticArtifacts: Record<string, string>,
+    mode: "required" | "available" = "required"
   ): Promise<Record<string, string>> {
     const artifacts: Record<string, string> = { ...automaticArtifacts };
 
     for (const [name, definition] of Object.entries(node.declared_artifacts)) {
-      const materialized = await this.materializeArtifactDefinition(
-        name,
-        definition,
-        attempt.execution_dir,
-        workspacePath
-      );
-      artifacts[name] = materialized;
+      try {
+        artifacts[name] = await this.materializeArtifactDefinition(name, definition, attempt.execution_dir, workspacePath);
+      } catch (error) {
+        // Preserve usable partial outputs when the original attempt already failed.
+        if (mode === "required") throw error;
+      }
     }
 
     return artifacts;
@@ -269,40 +314,25 @@ export class ArtifactWriter {
     workspacePath: string
   ): Promise<string> {
     const artifactsRoot = resolveExecutionArtifactsDirectory(executionDir);
-
-    if (definition.from === "output_dir") {
-      const outputPath = resolveSubpathWithinRoot(
-        artifactsRoot,
-        definition.path,
-        `Artifact "${name}" path`
-      );
-
-      try {
-        await access(outputPath);
-        return outputPath;
-      } catch {
-        throw new Error(`Required output_dir artifact "${name}" is missing at ${definition.path}.`);
-      }
-    }
-
-    const sourcePath = resolveSubpathWithinRoot(
-      workspacePath,
-      definition.path,
-      `Artifact "${name}" path`
-    );
-    const destinationPath = resolveSubpathWithinRoot(
-      artifactsRoot,
-      definition.path,
-      `Materialized artifact "${name}" path`
-    );
-
+    const fromOutput = definition.from === "output_dir";
+    const sourcePath = resolveSubpathWithinRoot(fromOutput ? artifactsRoot : workspacePath, definition.path, `Artifact "${name}" path`);
     try {
-      await access(sourcePath);
-      await mkdir(dirname(destinationPath), { recursive: true });
-      await copyFile(sourcePath, destinationPath);
-      return destinationPath;
-    } catch {
-      throw new Error(`Required workspace artifact "${name}" is missing at ${definition.path}.`);
+      const source = await realpath(sourcePath);
+      const file = await lstat(source);
+      if (!file.isFile()) throw new Error(`Artifact "${name}" must be a regular file.`);
+      const workspace = await realpath(workspacePath);
+      const output = await realpath(artifactsRoot);
+      if (!source.startsWith(workspace + sep) && !(fromOutput && source.startsWith(output + sep))) {
+        throw new Error(`Artifact "${name}" resolves outside its workspace and output directory.`);
+      }
+      if (fromOutput && file.nlink === 1 && !(await lstat(sourcePath)).isSymbolicLink()) {
+        await prepareArtifactParent(artifactsRoot, sourcePath);
+        return sourcePath;
+      }
+      return await copyArtifactFile(source, artifactsRoot, definition.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      throw new Error(`Required ${definition.from} artifact "${name}" is missing at ${definition.path}.`);
     }
   }
 }

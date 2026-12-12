@@ -244,7 +244,7 @@ describe("supervisor causal context", () => {
             })
         ]));
     });
-    it("treats a failed check as a symptom and targets the nearest upstream worker", () => {
+    it("treats a failed check as a symptom and targets its live upstream agent", () => {
         const attempts = createAttemptRegistry();
         attempts.by_compiled_id.set("validate", [failedCheckAttempt]);
         const topology = buildSchedulerTopology(graph);
@@ -274,6 +274,159 @@ describe("supervisor causal context", () => {
                 status: "passed"
             })
         ]);
+    });
+    it.each([
+        ["explicit input across repos", "other", "current", "implement"],
+        ["one same-repo agent", "other", "none", "a-local"],
+        ["ambiguous same-repo agents", "main", "none", "validate"],
+        ["historical input", "main", "pinned", "validate"],
+        ["unavailable producer", "main", "skipped", "validate"]
+    ] as const)("routes parallel check recovery with %s", (_, repo, selector, expected) => {
+        const local = { ...implementNode, authored_id: "a-local", compiled_id: "a-local" };
+        const check = { ...validateNode, deps: [local.compiled_id, implementNode.compiled_id],
+            context: selector === "none" ? [] : validateNode.context.map(item =>
+                selector === "pinned" ? { ...item, attempt: 1 } : item) };
+        const joined = {
+            ...graph,
+            nodes: [local, { ...implementNode, repo }, check],
+            edges: [...graph.edges.slice(0, 1), { ...graph.edges[0]!, edge_id: "local__validate", from: local.compiled_id }]
+        };
+        const context = buildSupervisorCausalContext({
+            graph: joined, topology: buildSchedulerTopology(joined), attempts: createAttemptRegistry(),
+            nodeStatuses: new Map([
+                [local.compiled_id, "passed"], ["implement", selector === "skipped" ? "skipped" : "passed"], ["validate", "failed"]
+            ]),
+            symptomNode: check, symptomAttempt: failedCheckAttempt, classification, repeatedFingerprintCount: 1
+        });
+        expect(context.selected_target.target_compiled_id).toBe(expected);
+    });
+    it("preserves the producer after a parallel consumer has already used the accepted output", () => {
+        const context = buildSupervisorCausalContext({
+            graph, topology: buildSchedulerTopology(graph), attempts: createAttemptRegistry(),
+            nodeStatuses: new Map([["implement", "passed"], ["ship", "passed"], ["validate", "failed"]]),
+            symptomNode: validateNode, symptomAttempt: failedCheckAttempt, classification, repeatedFingerprintCount: 1
+        });
+        expect(context.selected_target.target_compiled_id).toBe("validate");
+    });
+    it.each(["workspace", "artifacts", "shared checks"] as const)("offers every safe parallel owner for investigation (%s)", mode => {
+        const workers = ["left", "right"].map(id => ({ ...implementNode, authored_id: id, compiled_id: id }));
+        const gate = { ...validateNode, compiled_id: "gate", authored_id: "gate", context: [], deps: ["left", "right"] };
+        const check = { ...validateNode, deps: mode === "shared checks" ? ["gate"] : ["left", "right"],
+            context: mode === "artifacts" ? workers.map(node => ({
+                name: node.authored_id, node: node.authored_id, ref: node.authored_id + ".summary",
+                artifact: "summary", what: "Current summary.", why: "Compare reports."
+            })) : [] };
+        const joined = {
+            ...graph, nodes: [...workers, ...(mode === "shared checks" ? [gate] : []), check],
+            edges: [
+                ...workers.map(worker => ({ ...graph.edges[0]!, from: worker.compiled_id,
+                    edge_id: worker.compiled_id, to: mode === "shared checks" ? "gate" : "validate" })),
+                ...(mode === "shared checks" ? [{ ...graph.edges[0]!, from: "gate" }] : [])
+            ],
+            authored_to_compiled: { left: ["left"], right: ["right"], gate: ["gate"], validate: ["validate"] }
+        };
+        const attempts = createAttemptRegistry();
+        for (const worker of workers) {
+            attempts.by_compiled_id.set(worker.compiled_id, [{
+                ...failedShipAttempt, authored_id: worker.authored_id, compiled_id: worker.compiled_id,
+                execution_id: worker.authored_id + "-1", status: "passed", outcome: "passed"
+            }]);
+        }
+        const context = buildSupervisorCausalContext({
+            graph: joined, topology: buildSchedulerTopology(joined), attempts,
+            nodeStatuses: new Map([["left", "passed"], ["right", "passed"], ["gate", "passed"], ["validate", "failed"]]),
+            symptomNode: check, symptomAttempt: failedCheckAttempt, classification, repeatedFingerprintCount: 1
+        });
+        expect(context.selected_target).toMatchObject({ target_compiled_id: "validate", requires_investigation: true });
+        const candidates = context.target_candidates.filter(target => target.operation === "repair_upstream_node");
+        expect(candidates.map(target => target.target_prior_execution_id)).toEqual(["left-1", "right-1"]);
+        expect(candidates.every(target => target.requires_investigation && target.confidence === "medium")).toBe(true);
+    });
+    it.each(["passed", "running", "ready"] as const)("excludes only the owner with a %s non-replayable consumer", status => {
+        const other = { ...implementNode, compiled_id: "other", authored_id: "other" };
+        const check = { ...validateNode, context: [], deps: ["implement", "other"] };
+        const joined = {
+            ...graph, nodes: [implementNode, other, shipNode, check],
+            edges: [...graph.edges, { ...graph.edges[0]!, from: "other", edge_id: "other__validate" }]
+        };
+        const context = buildSupervisorCausalContext({
+            graph: joined, topology: buildSchedulerTopology(joined), attempts: createAttemptRegistry(),
+            nodeStatuses: new Map([["implement", "passed"], ["ship", status], ["other", "passed"], ["validate", "failed"]]),
+            symptomNode: check, symptomAttempt: failedCheckAttempt, classification, repeatedFingerprintCount: 1
+        });
+        expect(context.target_candidates.map(target => target.target_compiled_id)).toEqual(["validate", "other"]);
+        expect(context.selected_target.target_compiled_id).toBe("other");
+    });
+    it.each(["pinned check", "other repeat", "earlier cycle", "read-only", "managed publisher"])(
+        "excludes an unsafe producer behind a passed check (%s)", mode => {
+            const worker: CompiledAgentNode = {
+                ...implementNode,
+                ...(mode === "other repeat" || mode === "earlier cycle" ? { repeat_scope_id: "loop" } : {}),
+                ...(mode === "read-only" ? { effective_policy: { ...policy, sandbox: "read-only" } } : {}),
+                ...(mode === "managed publisher" ? { lowered_from: "pattern_work_list" } : {})
+            };
+            const repeat = mode === "earlier cycle" ? { repeat_scope_id: "loop" } : {};
+            const gate = {
+                ...validateNode, ...repeat, authored_id: "gate", compiled_id: "gate",
+                context: mode === "pinned check" ? validateNode.context.map(item => ({ ...item, attempt: 1 })) : []
+            };
+            const check = { ...validateNode, ...repeat, context: [], deps: ["gate"] };
+            const joined = {
+                ...graph, nodes: [worker, gate, check],
+                edges: [{ ...graph.edges[0]!, to: "gate" }, { ...graph.edges[1]!, from: "gate", to: "validate" }]
+            };
+            const attempts = createAttemptRegistry();
+            attempts.by_compiled_id.set("implement", [{
+                ...failedShipAttempt, compiled_id: "implement", authored_id: "implement", status: "passed", outcome: "passed", iteration_index: 1
+            }]);
+            attempts.by_compiled_id.set("gate", [{
+                ...failedCheckAttempt, compiled_id: "gate", authored_id: "gate", status: "passed", outcome: "passed", iteration_index: 2
+            }]);
+            const context = buildSupervisorCausalContext({
+                graph: joined, topology: buildSchedulerTopology(joined), attempts,
+                nodeStatuses: new Map([["implement", "passed"], ["gate", "passed"], ["validate", "failed"]]),
+                symptomNode: check, symptomAttempt: { ...failedCheckAttempt, ...repeat, iteration_index: 2 },
+                classification, repeatedFingerprintCount: 1
+            });
+            expect(context.target_candidates.map(target => target.target_compiled_id)).toEqual(["validate"]);
+        }
+    );
+    it("stays local when safe owners cannot all fit in the bounded diagnosis", () => {
+        const workers = Array.from({ length: 9 }, (_, index) => ({
+            ...implementNode, compiled_id: "worker" + index, authored_id: "worker" + index
+        }));
+        const check = { ...validateNode, context: [], deps: workers.map(worker => worker.compiled_id) };
+        const joined = {
+            ...graph, nodes: [...workers, check],
+            edges: workers.map(worker => ({ ...graph.edges[0]!, from: worker.compiled_id, edge_id: worker.compiled_id }))
+        };
+        const context = buildSupervisorCausalContext({
+            graph: joined, topology: buildSchedulerTopology(joined), attempts: createAttemptRegistry(),
+            nodeStatuses: new Map(workers.map(worker => [worker.compiled_id, "passed" as const])),
+            symptomNode: check, symptomAttempt: failedCheckAttempt, classification, repeatedFingerprintCount: 1
+        });
+        expect(context.target_candidates.map(target => target.target_compiled_id)).toEqual(["validate"]);
+    });
+    it("keeps a failed check local when reaching a worker would cross a successful exec", () => {
+        const publish = {
+            ...implementNode, kind: "exec" as const, authored_id: "publish", compiled_id: "publish",
+            command: "publish", args: [], on_failure: "fail" as const, deps: ["implement"]
+        };
+        const check = { ...validateNode, deps: ["publish"] };
+        const published = {
+            ...graph,
+            nodes: [implementNode, publish, check],
+            edges: [
+                { ...graph.edges[0]!, edge_id: "implement__publish", to: "publish" },
+                { ...graph.edges[0]!, edge_id: "publish__validate", from: "publish" }
+            ]
+        };
+        const context = buildSupervisorCausalContext({
+            graph: published, topology: buildSchedulerTopology(published), attempts: createAttemptRegistry(),
+            nodeStatuses: new Map([["implement", "passed"], ["publish", "passed"], ["validate", "failed"]]),
+            symptomNode: check, symptomAttempt: failedCheckAttempt, classification, repeatedFingerprintCount: 1
+        });
+        expect(context.selected_target.target_compiled_id).toBe("validate");
     });
     it("marks repeated fingerprints as requiring causal investigation", () => {
         const attempts = createAttemptRegistry();

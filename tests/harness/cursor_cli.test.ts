@@ -137,7 +137,7 @@ describe("cursor cli harness", () => {
     }
   });
 
-  it("includes stderr in structured output failures", async () => {
+  it("includes stderr in structured output failures and skips retries beyond the deadline", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-cursor-stderr-"));
     const repoDir = join(tempRoot, "repo");
     const executionDir = join(tempRoot, "execution");
@@ -153,7 +153,7 @@ describe("cursor cli harness", () => {
     try {
       const result = await createCursorCliHarness({
         binary: binary_path,
-        sandboxUnavailableMaxRetries: 0
+        sandboxUnavailableRetryDelayMs: 20000
       }).run({
         runId: "run-stderr",
         executionId: "exec-stderr",

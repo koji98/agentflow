@@ -624,6 +624,11 @@ describe("artifacts projection", () => {
                     summary: "Supervisor intervention retry 2/4: transient supervisor recovery failure."
                 }),
                 expect.objectContaining({
+                    event_type: "supervisor.intervention.failed",
+                    compiled_id: fixture.compiledCheckId,
+                    summary: expect.stringContaining("without a new material delta")
+                }),
+                expect.objectContaining({
                     event_type: "check.evaluated",
                     severity: "warning",
                     compiled_id: fixture.compiledCheckId,

@@ -4,8 +4,18 @@ import { constants } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import type { RuntimeNodeAttempt } from "../attempts.js";
+import type { WorkspaceBackendBinding } from "./types.js";
 
 const execFileAsync = promisify(execFile);
+
+export async function workspaceRoots(bindings: WorkspaceBackendBinding[]): Promise<Map<string, string>> {
+  return new Map(await Promise.all(bindings.map(async binding => {
+    // Capture reports missing workspaces per repo, even when another repo is still usable.
+    const root = await realpath(binding.workspace_path).catch(() => resolve(binding.workspace_path));
+    return [binding.repo_alias, root] as const;
+  })));
+}
 
 export async function fingerprintFile(path: string, followLink = false): Promise<string> {
   const stat = await lstat(path);
@@ -28,6 +38,28 @@ export async function fingerprintFile(path: string, followLink = false): Promise
   } finally {
     await handle.close();
   }
+}
+
+export async function fingerprintArtifacts(artifacts: Record<string, string>): Promise<Record<string, string>> {
+  const fingerprints: Record<string, string> = {};
+  for (const [name, path] of Object.entries(artifacts)) {
+    fingerprints[name] = await fingerprintFile(path, true);
+  }
+  return fingerprints;
+}
+
+export async function changedArtifact(attempt: RuntimeNodeAttempt, requested?: string): Promise<string | undefined> {
+  const expected = attempt.metadata.artifact_fingerprints;
+  if (!expected || typeof expected !== "object") return requested ?? Object.keys(attempt.artifacts)[0];
+  const names = requested ? [requested] : new Set([...Object.keys(expected), ...Object.keys(attempt.artifacts)]);
+  for (const name of names) {
+    const digest = (expected as Record<string, unknown>)[name];
+    const path = attempt.artifacts[name];
+    if (!path || typeof digest !== "string" || await fingerprintFile(path).catch(() => undefined) !== digest) {
+      return name;
+    }
+  }
+  return undefined;
 }
 
 /** Git controls membership. Hash actual bytes so filters, stat caches and an existing untracked path cannot hide edits. */

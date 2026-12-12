@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { access, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -8,7 +7,8 @@ import { resolveSubpathWithinRoot } from "../../path_rules.js";
 import {
   resolveExecutionArtifactsDirectory,
   resolveExecutionHumanDebugToolDirectory,
-  resolveExecutionRuntimeCompletionPacketPath
+  resolveExecutionRuntimeCompletionPacketPath,
+  resolveMilestoneStatePath
 } from "../../artifacts/paths.js";
 import {
   artifactMetadataFields,
@@ -364,20 +364,8 @@ function runtimeLogPath(runRoot: string, runtimeDir?: string): string {
   return join(runtimeDir ?? join(runRoot, "runtime"), "log.jsonl");
 }
 
-function safeRuntimeStateSegment(value: string): string {
-  const sanitized = value
-    .replace(/[^A-Za-z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "") || "execution";
-  if (sanitized.length <= 120) {
-    return sanitized;
-  }
-  const hash = createHash("sha1").update(value).digest("hex").slice(0, 16);
-  const prefix = sanitized.slice(0, 96).replace(/_+$/g, "") || "execution";
-  return `${prefix}_${hash}`;
-}
-
 function milestonePath(runRoot: string, executionId: string, runtimeDir?: string): string {
-  return join(runtimeDir ?? join(runRoot, "runtime"), "milestones", `${safeRuntimeStateSegment(executionId)}.json`);
+  return resolveMilestoneStatePath(runtimeDir ?? join(runRoot, "runtime"), executionId);
 }
 
 function helpersRootPath(options: BuildCompletionPacketOptions): string {

@@ -96,6 +96,7 @@ export function createGraphCliInvocation(
   options: {
     graphPath: string;
     label?: string;
+    reuseConfig?: boolean;
   }
 ): string {
   const args = [
@@ -109,7 +110,10 @@ export function createGraphCliInvocation(
     args.push("--label", shellQuote(options.label));
   }
 
-  return args.join(" ");
+  const command = args.join(" ");
+  return options.reuseConfig
+    ? `Reuse the same --config-file and --config values with ${command}`
+    : command;
 }
 
 export function createResumeCliInvocation(runRoot: string): string {

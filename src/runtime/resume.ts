@@ -1,4 +1,5 @@
 import { readInterruptedAttempt, type InterruptedAttempt } from "./interrupted_attempt.js";
+import { changedArtifact } from "./workspace/fingerprint.js";
 import type {
   CompiledExecutableNode,
   CompiledGraph,
@@ -7,6 +8,7 @@ import type {
 import type { RuntimeEventEnvelope } from "./events.js";
 import {
   createAttemptRegistry,
+  outcomeVerifierFailed,
   reserveAttemptIndexes,
   type AttemptRegistry,
   type RuntimeNodeAttempt
@@ -115,6 +117,7 @@ async function collectInvalidatedCompiledIds(options: {
   prior_graph: CompiledGraph;
   graph: CompiledGraph;
   prior_state: RuntimeStateSnapshot;
+  attempts_by_compiled_id: Map<string, RuntimeNodeAttempt[]>;
 }): Promise<{
   invalidated_compiled_ids: Set<string>;
   restarted_repeat_scope_ids: Set<string>;
@@ -159,12 +162,28 @@ async function collectInvalidatedCompiledIds(options: {
       fingerprintCompiledNode(priorNode) !== fingerprintCompiledNode(node)
     ) {
       invalidated_compiled_ids.add(node.compiled_id);
+      continue;
+    }
+    if (options.prior_state.node_statuses[node.compiled_id] === "passed") {
+      const latest = options.prior_state.latest_execution_by_compiled_id[node.compiled_id];
+      const prior = options.attempts_by_compiled_id.get(node.compiled_id)?.find(attempt => attempt.execution_id === latest?.execution_id);
+      if (!prior || prior.outcome !== "passed" || await changedArtifact(prior)) {
+        invalidated_compiled_ids.add(node.compiled_id);
+      }
     }
   }
 
   for (const scope of repeatScopes) {
     const priorScope = priorRepeatScopesById.get(scope.scope_id);
-    const priorStatus = options.prior_state.repeat_scopes[scope.scope_id]?.status;
+    const prior = options.prior_state.repeat_scopes[scope.scope_id];
+    const repair = options.prior_state.supervisor.project_review?.repair;
+    // A project repair reopens the last accepted Deep Work cycle after the
+    // supervisor has spent its intervention. Keep its plan and cycle number
+    // across interruption only while that same plan is still valid.
+    const repairing = prior?.status === "running" && prior.active_iteration_index === prior.latest_iteration_index &&
+      repair?.publisher && scope.compiled_node_ids.includes(repair.owner) &&
+      scope.body_entry_node_ids.every(id => options.prior_state.node_statuses[id] === "passed" &&
+        options.prior_state.latest_execution_by_compiled_id[id]?.iteration_index === prior.active_iteration_index);
     const hasIncompletePriorNodeState = scope.compiled_node_ids.some(
       (compiledId) => options.prior_state.node_statuses[compiledId] !== "passed"
     );
@@ -173,7 +192,7 @@ async function collectInvalidatedCompiledIds(options: {
       !priorScope ||
       fingerprintRepeatScope(priorScope) !== fingerprintRepeatScope(scope);
 
-    if (runContractChanged || changed || priorStatus !== "passed" || hasIncompletePriorNodeState) {
+    if (runContractChanged || changed || (!repairing && (prior?.status !== "passed" || hasIncompletePriorNodeState))) {
       restartRepeatScope(scope);
     }
   }
@@ -287,7 +306,8 @@ async function buildResumeAttemptRegistry(options: {
   } = await collectInvalidatedCompiledIds({
     prior_graph: options.prior_graph,
     graph: options.graph,
-    prior_state: options.prior_state
+    prior_state: options.prior_state,
+    attempts_by_compiled_id
   });
 
   const compatibleNodes = new Map(options.graph.nodes
@@ -351,7 +371,8 @@ async function buildResumeAttemptRegistry(options: {
       continue;
     }
 
-    if (status !== "canceled" || latest?.status !== "canceled" || selected?.status !== "canceled" ||
+    if (!selected || !latest || status !== latest.status || status !== selected.status ||
+        !(status === "canceled" || (status === "failed" && outcomeVerifierFailed(selected))) ||
         node.kind !== "agent" || node.managed_runtime || !compatibleRecoveryTargets.has(node.compiled_id) ||
         selected.kind !== node.kind || selected.repo_alias !== node.repo ||
         selected.authored_id !== node.authored_id || selected.attempt_index !== latest.attempt_index) {
@@ -359,6 +380,7 @@ async function buildResumeAttemptRegistry(options: {
     }
 
     verification_candidates.set(node.compiled_id, selected);
+    if (status !== "canceled") continue;
     const rejected = nodeAttempts.find(attempt =>
       attempt.status === "failed" && attempt.attempt_index === selected.attempt_index - 1 &&
       options.events.some(event =>
@@ -484,6 +506,17 @@ export async function createResumedRuntimeSession(options: {
         : {}),
       escalations: options.prior_state.supervisor.escalations.map((escalation) => ({ ...escalation }))
     };
+    // A pass belongs to the prior delivery. Keep unresolved witnesses for rechecks.
+    if (session.supervisor.project_review?.passed) delete session.supervisor.project_review;
+    const review = session.supervisor.project_review;
+    if (review?.repair) {
+      const { owner, publisher, checks } = review.repair;
+      // A graph edit can turn a former sibling into the owner's prerequisite.
+      if (![owner, ...checks, ...(publisher ? [publisher] : [])].every(id => compatibleRecoveryTargets.has(id))) {
+        const { repair, ...priorReview } = review;
+        session.supervisor.project_review = priorReview;
+      }
+    }
   }
   session.next_event_seq = Math.max(
     options.prior_state.snapshot_seq + 1,
@@ -510,6 +543,8 @@ export async function createResumedRuntimeSession(options: {
 
     const existing = options.prior_state.repeat_scopes[scope.scope_id];
     const shouldRestart = restarted_repeat_scope_ids.has(scope.scope_id);
+    const repairing = !shouldRestart && existing?.status === "running" &&
+      !preserved_compiled_ids.has(scope.until_compiled_id);
 
     session.repeat_scopes.set(scope.scope_id, {
       repeat_scope_id: scope.scope_id,
@@ -517,8 +552,8 @@ export async function createResumedRuntimeSession(options: {
       max_attempts: scope.max_attempts,
       until_compiled_id: scope.until_compiled_id,
       latest_iteration_index: shouldRestart ? 0 : (existing?.latest_iteration_index ?? 0),
-      active_iteration_index: undefined,
-      status: shouldRestart ? "pending" : "passed"
+      active_iteration_index: repairing ? existing.latest_iteration_index : undefined,
+      status: shouldRestart ? "pending" : repairing ? "running" : "passed"
     });
   }
 

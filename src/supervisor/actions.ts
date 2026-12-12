@@ -7,7 +7,7 @@ import {
   resolveInterventionDirectory
 } from "../artifacts/paths.js";
 import type { CompiledAgentNode } from "../graph/compiled.js";
-import type { EffectiveSupervisorPolicy } from "../graph/profiles.js";
+import { reviewTimeoutSeconds, type EffectiveSupervisorPolicy } from "../graph/profiles.js";
 import type { HarnessName } from "../graph/schema.js";
 import { listAttemptsForCompiledNode, type RuntimeNodeAttempt } from "../runtime/attempts.js";
 import { writePromptDiagnostics } from "../runtime/harness/prompt_diagnostics.js";
@@ -154,7 +154,7 @@ function buildRepairInvocation(options: {
     contextManifest: options.context_manifest,
     outputDir: options.artifacts_root,
     artifacts: options.node.declared_artifacts,
-    timeoutSec: supervisorPolicy?.timeout_sec ?? options.node.effective_policy.timeout_sec,
+    timeoutSec: Math.min(supervisorPolicy?.timeout_sec ?? options.node.effective_policy.timeout_sec, reviewTimeoutSeconds),
     signal: options.signal,
     ...(options.tool_bin_dir ? { toolBinDir: options.tool_bin_dir } : {}),
     ...(options.tool_env ? { toolEnv: options.tool_env } : {}),
@@ -384,7 +384,7 @@ export async function runRepairArtifactIntervention(options: {
       ? { reasoning_effort: options.supervisor_policy?.reasoning_effort ?? options.node.effective_policy.reasoning_effort }
       : {}),
     sandbox,
-    timeout_sec: options.supervisor_policy?.timeout_sec ?? options.node.effective_policy.timeout_sec,
+    timeout_sec: Math.min(options.supervisor_policy?.timeout_sec ?? options.node.effective_policy.timeout_sec, reviewTimeoutSeconds),
     context_packet_path: options.context_packet_path,
     context_manifest_path: options.context_manifest_path,
     credential_specs: options.session.graph?.credential_specs ?? {}

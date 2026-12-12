@@ -58,6 +58,12 @@ The normal supervisor still handles internal runtime failures. Criterion misses 
 
 If the independent verifier rejects a worker, Deep Work carries the exact failing cases into later cycles until the completion gate passes. When the same cases fail again, the supervisor reviews the repair before another full cycle starts. Recurrence is based on each case’s requirement, input, and expected result, so changes to the verifier’s explanation or category do not reset it.
 
+When the supervisor repairs a worker after the scorecard rejects its output, every criterion runs again on the repaired result. The new scorecard uses those fresh observations, including checks that passed before the repair.
+
+Final project review can also send a missed graph requirement back to the generate-and-validate agent. This costs a supervisor intervention and reopens the last passing cycle with its existing plan. An interrupted repair can resume that cycle when the plan and graph are unchanged. The repair grants no extra cycles. All criteria and the completion gate must run again before the runtime rebuilds the packet and promotes fresh drafts. Affected checks rerun before project review rechecks the original failure.
+
+Automatic project repair is available only when the generated finalizer and ordinary checks can safely rerun. A downstream authored `exec`, agent, checkpoint, or another managed loop prevents automatic replay. Keep external effects behind a separately authorized handoff when a final review may need to revise the work.
+
 The completion criteria panel is not the first validation attempt. The generate-and-validate agent should already have tried to validate the candidate and fix clear validation failures before yielding to the criteria panel.
 
 ## Phase Overrides

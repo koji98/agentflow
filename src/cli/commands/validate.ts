@@ -639,16 +639,14 @@ export const validateCommand = {
       };
     }
 
-    const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, graphPath, {
-      ...(configCollection.config_overrides
-        ? { config_overrides: configCollection.config_overrides }
-        : {})
-    });
+    const configOptions = configCollection.config_overrides ? { config_overrides: configCollection.config_overrides } : {};
+    const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, graphPath, configOptions);
     const pathResolution = createGraphPathResolution(
       currentWorkingDirectory,
       graphPath,
       loaded.absolute_path
     );
+    const graphInvocation = { graphPath: loaded.absolute_path, reuseConfig: Boolean(configOptions.config_overrides) };
 
     if (!loaded.document) {
       return {
@@ -702,9 +700,7 @@ export const validateCommand = {
           supported_workspace_backends: workspaceBackends,
           next_steps: {
             graph_help: "agentflow graph-help",
-            retry_validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            retry_validate: createGraphCliInvocation("validate", graphInvocation)
           }
         }
       };
@@ -715,6 +711,7 @@ export const validateCommand = {
       launch,
       loaded.lowered_managed_nodes,
       {
+        ...configOptions,
         ...(loaded.resolved_plugins ? { resolved_plugins: loaded.resolved_plugins } : {}),
         ...(loaded.resolved_skill_sources ? { resolved_skill_sources: loaded.resolved_skill_sources } : {}),
         graph_dir: dirname(loaded.absolute_path)
@@ -764,9 +761,7 @@ export const validateCommand = {
             : {}),
           next_steps: {
             graph_help: "agentflow graph-help",
-            retry_validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            retry_validate: createGraphCliInvocation("validate", graphInvocation)
           }
         }
       };
@@ -906,9 +901,7 @@ export const validateCommand = {
       findings,
       checks,
       next_steps: {
-        run: createGraphCliInvocation("run", {
-          graphPath: loaded.absolute_path
-        }),
+        run: createGraphCliInvocation("run", graphInvocation),
         graph_help: "agentflow graph-help"
       }
     };

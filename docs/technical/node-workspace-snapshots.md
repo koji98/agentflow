@@ -1,6 +1,6 @@
 # Node Workspace Snapshots
 
-Agentflow captures a per-attempt git snapshot for every `agent` and `exec` node so the runtime has audit evidence for what the workspace looked like before and after an attempt. These snapshots feed delivery, resume, apply, debugging, and outcome verification, but they are provenance evidence rather than a perfect statement of node intent.
+Agentflow captures a per-attempt Git snapshot for every `agent`, `exec`, and `check` node. These snapshots record the state before and after an attempt for delivery, resume, apply, debugging, and outcome verification.
 
 ## Goals
 
@@ -38,7 +38,7 @@ The captured diff is not always the same thing as "what this node intentionally 
 - the node switches branches or rebases onto a newer base,
 - upstream commits are incorporated during the attempt,
 - hooks or generators rewrite files,
-- `inplace` parallel nodes share a repo,
+- parallel commands share a repo,
 - work spans repos outside the node's primary workspace.
 
 In those cases, the diff remains useful for audit and investigation, but declared artifacts, milestone evidence, command evidence, commit ranges, or PR base/head facts are usually stronger supervision evidence.
@@ -51,9 +51,13 @@ Snapshot files are created during attempt execution and are immutable once writt
 
 A restarted worker captures a new baseline. A verifier continuing a matching runtime submission reads its original captured evidence and independently rechecks the live workspace fingerprint.
 
-## Inplace + Parallel Caveat
+## Parallel access
 
-Nodes assigned to the same repo alias share its workspace during a run. A worktree isolates the run from the source checkout. Concurrent changes to the same workspace may appear in more than one attempt's diff. Use the final run patch for the combined result. For a worktree this patch is relative to its launch commit and includes commits made by workers as well as pending edits.
+Each repo alias gets one workspace per run. Both backends use the physical path to identify a shared checkout. The scheduler protects the workspace of each agent or AI check and any referenced workspace files or globs from other nodes that can write there, including local commands. The protection lasts through outcome verification. The scheduler also protects a node that publishes a workspace file. Two aliases for the same checkout share the same change history for delivery.
+
+Read-only agents, isolated research attempts, and workers on independent checkouts can overlap within the graph's concurrency limits. Explicitly parallel commands without protected inputs can still run together and their diffs may overlap. Use a sequence when one command depends on another's edits. The final run patch combines committed and pending edits relative to the launch commit.
+
+When project review requests a repair, a passing check in a parallel branch may depend on the same checkout. The supervisor schedules those checks and their downstream checks again after the repair, including across an interrupted run. If revalidating a sibling branch would require replaying a publication, human decision, or managed cycle, the supervisor excludes that repair target.
 
 ## Limits And Failure Modes
 

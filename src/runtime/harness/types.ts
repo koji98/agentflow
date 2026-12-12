@@ -33,7 +33,7 @@ export interface ArtifactRepairPromptContext {
 }
 
 export interface AgentInvocation {
-  promptKind?: "agent" | "ai_check" | "artifact_repair" | "outcome_verification" | "supervisor_evidence" | "delivery_curator";
+  promptKind?: "agent" | "ai_check" | "artifact_repair" | "outcome_verification" | "supervisor_evidence" | "project_diagnosis" | "delivery_curator";
   runId: string;
   executionId: string;
   repoAlias: string;
@@ -62,6 +62,8 @@ export interface AgentInvocation {
   outputDir: string;
   artifacts: Record<string, ArtifactDefinition>;
   timeoutSec: number;
+  idleTimeoutSec?: number | undefined;
+  commandIdleTimeoutSec?: number | undefined;
   signal: AbortSignal | undefined;
   onStdoutChunk?: (chunk: string) => void;
   onStderrChunk?: (chunk: string) => void;
@@ -568,6 +570,13 @@ export function renderHarnessPrompt(invocation: AgentInvocation): string {
   const skillContract = formatSkillContract(invocation.skills);
   const cliContract = formatCliContract(invocation.cli);
 
+  if (invocation.promptKind === "project_diagnosis") {
+    if (invocation.sandbox !== "read-only" || invocation.tools?.length || !invocation.rubric) {
+      throw new Error("Project diagnosis requires a read-only supervisor prompt without plugin tools.");
+    }
+    return invocation.rubric;
+  }
+
   if (invocation.promptKind === "outcome_verification") {
     if (invocation.sandbox !== "read-only") {
       throw new Error("outcome_verification prompts must run in a read-only sandbox.");
@@ -732,7 +741,7 @@ export function renderHarnessPrompt(invocation: AgentInvocation): string {
   return [
     "## Role",
     "You are working one graph node as part of a larger mission.",
-    "Meet this node's success contract, including implied edge cases. Keep changes within its scope.",
+    "Use native tools to plan, test the user journey and repair within scope. After compaction run `af orient` and reconcile milestones with files.",
     "",
     ...nodeTask,
     "",

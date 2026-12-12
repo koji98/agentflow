@@ -23,7 +23,7 @@ Use `agentflow-authoring` when no graph exists yet. Use `agentflow-operations` f
 1. Read the graph and intended workflow brief if available.
 2. Review contract shape: top-level intent, node intent, constraints, acceptance criteria, repos, profiles, supervision, and delivery; see `references/review-rubric.md`.
 3. Review whether authored fields will compile into strong AI prompts for each prompt-backed node type, including prompt-facing prose purity and graph-semantics leakage; use `references/prompt-translation-review.md`.
-4. Review composition fit against the assurance profile and final user outcome.
+4. Trace the end user's journey across every handoff. Require a reason to split a coherent owner. Check that each graph obligation has observable evidence and a responsible worker with enough authority to fix it. Put final checks after parallel work joins.
 5. Review deterministic checks for stable-outcome discipline; use `references/anti-patterns.md` to identify brittle graph designs.
 6. Review artifacts, context, and downstream refs.
 7. Review authority: sandbox, tools, credentials, profile isolation, and human gates.

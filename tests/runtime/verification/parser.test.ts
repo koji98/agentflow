@@ -23,6 +23,21 @@ const failingFenced = "```json\n" + JSON.stringify({
 }) + "\n```";
 
 describe("parseOutcomeVerificationResponse", () => {
+  it("requires each approved project obligation exactly once with an existing source on a pass", () => {
+    const contract = { requirements: { goal: "Fix the total", acceptance_1: criterion }, sources: { S1: "worker" }, repair_targets: [] };
+    const row = { id: "goal", source: "S1", evidence: "Observed the signed total at the CLI." };
+    const second = { ...row, id: "acceptance_1" };
+    const verify = (coverage: unknown) => parseOutcomeVerificationResponse(
+      JSON.stringify({ passed: true, summary: "OK", findings: [], coverage }), requirements, [], contract
+    );
+    for (const invalid of [undefined, [], [row], [row, row], [row, second, second], [row, { ...second, source: "S2" }],
+      [row, { ...second, id: "invented" }], [row, { ...second, evidence: " " }]]) {
+      expect(verify(invalid).ok).toBe(false);
+    }
+    expect(verify([second, row])).toMatchObject({ ok: true, data: { coverage: [second, row] } });
+    expect(parseOutcomeVerificationResponse(failingFenced, requirements, [], contract).ok).toBe(true);
+  });
+
   it("parses a strict fenced JSON pass response", () => {
     const result = parse(passingFenced);
     if (!result.ok) {

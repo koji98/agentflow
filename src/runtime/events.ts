@@ -8,6 +8,7 @@ export const runtimeEventTypes = [
   "repeat.iteration.started",
   "node.started",
   "managed.progress",
+  "supervisor.diagnosis.started",
   "supervisor.decision",
   "supervisor.intervention.started",
   "supervisor.intervention.retry",
@@ -90,7 +91,7 @@ export interface VerificationRecordedPayload {
 }
 
 export interface VerificationPhasePayload {
-  verifier_kind: "exec" | "check" | "outcome";
+  verifier_kind: "exec" | "check" | "outcome" | "project";
   passed?: boolean;
   summary?: string;
   check_kind?: "deterministic" | "ai";

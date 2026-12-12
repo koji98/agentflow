@@ -27,7 +27,7 @@ import type { DeliverySourcePacket } from "../../src/runtime/delivery/curation.j
 import { createCodexCliHarness } from "../../src/runtime/harness/codex_cli.js";
 import { renderHarnessPrompt, type HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { evaluateGraphReadiness } from "../../src/runtime/readiness.js";
-import { markExecutorRuntimeReady, markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
+import { markExecutorRuntimeReady, markInvocationRuntimeReady, projectCoverage } from "../helpers/agentflow-runtime.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
 const execFileAsync = promisify(execFile);
 async function initGitRepo(repoDir: string): Promise<void> {
@@ -113,11 +113,12 @@ async function pathExists(path: string): Promise<boolean> {
         return false;
     }
 }
-const PASSING_VERIFIER_JSON = [
+const passingVerifierJson = (invocation: Parameters<HarnessAdapter["run"]>[0]) => [
     "```json",
     JSON.stringify({
         passed: true,
         summary: "Test verifier accepts all agent outputs.",
+        ...projectCoverage(invocation),
         findings: [],
         blockers: []
     }, null, 2),
@@ -129,7 +130,7 @@ function createHarness(kind: HarnessAdapter["kind"], run: HarnessAdapter["run"],
             return {
                 status: "passed",
                 exitCode: 0,
-                transcript: { last_message: PASSING_VERIFIER_JSON }
+                transcript: { last_message: passingVerifierJson(invocation) }
             };
         }
         if (invocation.promptKind === "delivery_curator") {
@@ -465,7 +466,7 @@ describe("runtime engine", () => {
         await expect(access((angleAttempt?.metadata.ephemeral_investigation_workspace as { workspace_path: string }).workspace_path)).rejects.toThrow();
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("repairs an upstream worker when a downstream check is the failed symptom", async () => {
+    it("rechecks intermediate gates before retrying the failed check after an upstream repair", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-causal-supervisor-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run");
@@ -507,6 +508,12 @@ describe("runtime engine", () => {
                                 description: "Implementation summary."
                             }
                         }
+                    },
+                    {
+                        type: "check",
+                        id: "exists",
+                        check_kind: "deterministic",
+                        command: "placeholder"
                     },
                     {
                         type: "check",
@@ -558,9 +565,9 @@ describe("runtime engine", () => {
                     await markExecutorRuntimeReady(context, result);
                     return result;
                 },
-                check: async ({ workspace_path }) => {
+                check: async ({ workspace_path, node }) => {
                     const value = await readFile(join(workspace_path, "result.txt"), "utf8").catch(() => "");
-                    const passed = value.trim() === "ok";
+                    const passed = node.authored_id === "exists" ? value.length > 0 : value.trim() === "ok";
                     return {
                         status: passed ? "passed" : "failed",
                         outcome: passed ? "passed" : "failed",
@@ -577,8 +584,11 @@ describe("runtime engine", () => {
             }
         });
         expect(run.outcome).toBe("passed");
-        expect(run.attempts.filter((attempt) => attempt.authored_id === "implement")).toHaveLength(2);
-        expect(run.attempts.filter((attempt) => attempt.authored_id === "validate")).toHaveLength(2);
+        expect(run.events.filter(event => event.type === "node.started").map(event => event.compiled_id)).toEqual([
+            "root__implement", "root__exists", "root__validate", "root__implement", "root__exists", "root__validate"
+        ]);
+        expect(run.events.find(event => event.type === "supervisor.retry_scheduled")?.payload)
+            .toMatchObject({ invalidated_checks: ["root__exists"] });
         expect(run.events.map((event) => event.type)).toEqual(expect.arrayContaining([
             "supervisor.intervention.completed",
             "supervisor.retry_scheduled",

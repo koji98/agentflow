@@ -43,7 +43,7 @@ describe("validate:real-harness contract", () => {
         "run.completed event",
         "agent_response artifact"
       ],
-      scenarios: ["smoke", "supervisor-recovery"],
+      scenarios: ["smoke", "supervisor-recovery", "project-recovery"],
       supportedHarnesses: [
         {
           kind: "codex-cli",
@@ -75,11 +75,88 @@ describe("validate:real-harness contract", () => {
     expect(parseRealHarnessOptions(["--harness=all"], {})).toEqual({ kinds: ["codex-cli", "cursor-cli"], scenario: "smoke" });
     expect(parseRealHarnessOptions(["--scenario", "supervisor-recovery", "--harness", "codex-cli"], {}))
       .toEqual({ kinds: ["codex-cli"], scenario: "supervisor-recovery" });
+    expect(parseRealHarnessOptions(["--scenario", "project-recovery", "--harness", "codex-cli"], {}))
+      .toEqual({ kinds: ["codex-cli"], scenario: "project-recovery" });
     expect(parseRealHarnessOptions([], { AGENTFLOW_REAL_HARNESS_SCENARIO: "supervisor-recovery" }).scenario).toBe("supervisor-recovery");
     expect(() => parseRealHarnessOptions(["--harness", "unknown-cli"], {})).toThrow('Unsupported harness "unknown-cli"');
     expect(() => parseRealHarnessOptions(["--scenario", "unknown"], {})).toThrow('Unsupported scenario "unknown"');
     expect(() => parseRealHarnessOptions(["--typo"], {})).toThrow();
   });
+
+  it("requires project repair and fresh evidence before testing the applied ledger patch", async () => {
+    const { assertProjectRecovery, createRecoveryFixture, probeDeliveredLedger, realHarnessSpecs } =
+      await import("../../scripts/validate-real-harness.mjs");
+    const { normalizeAuthoredGraphDocument } = await import("../../src/graph/normalize.js");
+    const { compileAuthoredGraph } = await import("../../src/graph/compile.js");
+    const { resolveLaunchConfig } = await import("../../src/graph/profiles.js");
+    const { runCompiledGraph } = await import("../../src/runtime/core/engine.js");
+    const { markInvocationRuntimeReady, projectCoverage } = await import("../helpers/agentflow-runtime.js");
+    const { createPassingDeliveryHarness } = await import("../helpers/delivery-curation.js");
+    const { applyCommand } = await import("../../src/cli/commands/apply.js");
+    const fixture = await createRecoveryFixture(realHarnessSpecs[0], "project-recovery");
+    try {
+      const graph = JSON.parse(await readFile(fixture.graphPath, "utf8"));
+      const normalized = normalizeAuthoredGraphDocument(graph);
+      expect(normalized.diagnostics).toEqual([]);
+      const launch = resolveLaunchConfig(normalized.document!);
+      const compilation = compileAuthoredGraph(normalized.document!, launch, normalized.lowered_managed_nodes);
+      expect(compilation.diagnostics).toEqual([]);
+      const implementation = [
+        'import { readFileSync } from "node:fs";',
+        'console.log(JSON.parse(readFileSync(process.argv[2], "utf8")).reduce((a,b) => a+b, 0));'
+      ].join("\n");
+      const curator = createPassingDeliveryHarness();
+      const run = await runCompiledGraph({
+        run_root: join(fixture.runsRoot, "test"), compiled_graph: compilation.compiled_graph!,
+        repo_sources: { main: fixture.repoDir },
+        harnesses: { "codex-cli": {
+          ...curator,
+          async run(invocation) {
+            if (invocation.promptKind === "delivery_curator") return curator.run(invocation);
+            const cli = join(invocation.repoPath, "total.mjs");
+            const ok = (last_message: string) => ({ status: "passed" as const, exitCode: 0, transcript: { last_message } });
+            if (invocation.promptKind === "agent") {
+              await writeFile(cli, implementation);
+              await markInvocationRuntimeReady(invocation);
+              return ok("Implemented signed totals.");
+            }
+            if (invocation.promptKind === "supervisor_evidence") return ok("{}");
+            const project = invocation.executionId.startsWith("project-review-");
+            const input = "node total.mjs ledger.json";
+            if (project && (await readFile(cli, "utf8")).includes("console.log(15)")) {
+              return ok(JSON.stringify({
+                passed: false, summary: "Incorrect signed total.", repair_node: "root__deliver",
+                findings: [{
+                  severity: "blocker", category: "incorrect_output", evidence: "The CLI always prints 15.",
+                  recommendation: "Restore signed summation.",
+                  witness: { criterion: graph.intent.acceptance_criteria[0], input, expected: "10", observed: "15" }
+                }]
+              }));
+            }
+            return ok(JSON.stringify({
+              passed: true, summary: "Ledger sums correctly.", findings: [], ...projectCoverage(invocation),
+              ...(project ? { rechecks: [{ id: "W1", input, status: "satisfied", observed: "10", evidence: "Checked ledger." }] } : {})
+            }));
+          }
+        } }
+      });
+      expect(run.outcome).toBe("passed");
+      const review = run.state.supervisor.project_review!;
+      assertProjectRecovery(run.events, review);
+      const stale = { contract: { sources: { ...review.contract!.sources, S2: "stale" } } };
+      expect(() => assertProjectRecovery(run.events, stale)).toThrow("fresh passing check");
+      expect(() => assertProjectRecovery(run.events.filter(e => e.type !== "supervisor.retry_scheduled"), review))
+        .toThrow("supervisor repair");
+      const apply = await applyCommand.run({ "run-root": run.run_root, repo: "main", target: fixture.repoDir }, fixture.launchRoot);
+      expect(apply.output).toMatchObject({ status: "passed", changed_files: ["total.mjs"] });
+      await probeDeliveredLedger(fixture.repoDir);
+      expect(await readFile(join(fixture.repoDir, "ledger.json"), "utf8")).toBe("[12,-5,3]\n");
+      await writeFile(join(fixture.repoDir, "total.mjs"), "console.log(10)");
+      await expect(probeDeliveredLedger(fixture.repoDir)).rejects.toThrow("wrong sum");
+    } finally {
+      await rm(fixture.tempRoot, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   it("allows the real Codex smoke model to be overridden", async () => {
     const scriptModule = await import("../../scripts/validate-real-harness.mjs");

@@ -33,6 +33,8 @@ export interface EffectiveNodePolicy {
   sandbox?: SandboxMode;
   skip_git_repo_check?: boolean;
   timeout_sec: number;
+  idle_timeout_sec?: number;
+  command_idle_timeout_sec?: number;
   artifact_repair?: Required<ArtifactRepairPolicy>;
 }
 
@@ -61,7 +63,14 @@ export interface LaunchOverrides {
 
 // Last-resort runaway guard for node/harness processes. This is intentionally long:
 // graph progress should be bounded by node goals and completion checks, not a short wall-clock budget.
-export const builtInTimeoutSeconds = 21600;
+export const builtInTimeoutSeconds = 6 * 60 * 60;
+export const reviewTimeoutSeconds = 10 * 60;
+export const helperTimeoutSeconds = 30 * 60;
+export const workerTimeouts = {
+  timeout_sec: 72 * 60 * 60,
+  idle_timeout_sec: 60 * 60,
+  command_idle_timeout_sec: builtInTimeoutSeconds
+};
 export const builtInCodexReasoningEffort: ReasoningEffort = "medium";
 export const builtInCodexApprovalPolicy = "never";
 export const builtInCodexHarnessConfig: CodexHarnessConfig = {
@@ -364,7 +373,6 @@ export function resolveNodePolicy(
     });
   }
 
-  const timeout_sec = builtInTimeoutSeconds;
   const artifact_repair =
     node.type === "agent"
       ? {
@@ -447,7 +455,7 @@ export function resolveNodePolicy(
       ...(reasoning_effort ? { reasoning_effort } : {}),
       ...(sandbox ? { sandbox } : {}),
       ...(skip_git_repo_check !== undefined ? { skip_git_repo_check } : {}),
-      timeout_sec,
+      ...(node.type === "agent" ? workerTimeouts : { timeout_sec: isAiCheck(node) ? reviewTimeoutSeconds : builtInTimeoutSeconds }),
       ...(artifact_repair ? { artifact_repair } : {})
     },
     diagnostics,

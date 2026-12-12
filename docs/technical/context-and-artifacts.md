@@ -131,6 +131,10 @@ Nodes declare durable handoffs under `artifacts`. An artifact definition says wh
 - `from: "workspace"`: the file must exist under the node workspace path.
 - `content_type`: optional expected MIME type such as `text/markdown`, `application/json`, `image/png`, or `application/pdf`. When present, runtime verifies it against detected bytes or known file evidence.
 
+The runtime materializes each handoff as a regular file in the attempt's artifact directory. A link to a file inside the workspace or output directory becomes a copy that survives worktree cleanup. A link outside those roots, a directory in place of a file, or a symlinked destination directory fails materialization.
+
+Each passed attempt records fingerprints for its handoffs. The runtime checks them before resolving a downstream reference and again at delivery. Resume invalidates a missing or changed handoff before reusing any downstream results, so the producer and its dependents run again.
+
 Artifacts are bytes-first. Markdown and JSON artifacts still receive text checks such as empty, placeholder, exact required content, forbidden content, and JSON parsing. Screenshots, PDFs, traces, videos, archives, and other binary artifacts are validated as non-empty byte artifacts with detected content type, media kind, size, SHA-256, and cheap preview metadata when available. Agents can stream artifact bytes through `af artifact write <name>` or copy an existing workspace/output file with `af artifact write <name> --file <path>`.
 
 When binary artifact content matters to acceptance criteria, the worker should also record textual validation evidence in milestones or a text handoff that explains what the binary proves. Agentflow never inlines base64 or raw binary into prompts.

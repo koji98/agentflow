@@ -628,7 +628,7 @@ function buildDeliverySourcePacket(options: {
     },
     counts: {
       final_attempts: model.final_attempts.length,
-      active_failures: model.active_failures.length + model.active_blocking_observations.length,
+      active_failures: model.active_failures.length + model.active_blocking_observations.length + Number(evidence.project_review?.passed === false),
       recovered_issues: model.recovered_issues.length,
       supervisor_interventions: evidence.interventions.length,
       changed_files: manifest.workspace_changed_file_count
@@ -650,6 +650,15 @@ function buildDeliverySourcePacket(options: {
       files: entry.changed_files
     })),
     validation: {
+      ...(evidence.project_review ? { project_review: {
+        passed: evidence.project_review.passed,
+        summary: sanitizeDeliveryEvidenceText(evidence.project_review.summary),
+        evidence: (evidence.project_review.coverage ?? []).map(row => ({
+          requirement: evidence.project_review?.contract?.requirements[row.id] ?? row.id,
+          execution_id: evidence.project_review?.contract?.sources[row.source] ?? row.source,
+          observation: sanitizeDeliveryEvidenceText(row.evidence)
+        }))
+      } } : {}),
       milestone_validation_logs: model.milestone_validation_logs.map((log) => ({
         execution_id: log.execution_id,
         ...attemptPathForExecution(evidence, deliveryDir, log.execution_id),
@@ -672,6 +681,10 @@ function buildDeliverySourcePacket(options: {
     },
     failures: {
       active: [
+        ...(evidence.project_review?.passed === false ? [{
+          node: "project-review", execution_id: "project-review", status: "failed",
+          summary: sanitizeDeliveryEvidenceText(evidence.project_review.summary)
+        }] : []),
         ...model.active_failures.map((entry) => sourceFailure(entry, deliveryDir)),
         ...model.active_blocking_observations.map((observation) => ({
           node: observation.observation_id,
@@ -761,6 +774,11 @@ function renderDeliverySourceMarkdown(source: DeliverySourcePacket): string {
     "",
     "## Validation",
     "",
+    ...(source.validation.project_review ? [
+      `Project review ${source.validation.project_review.passed ? "passed" : "failed"}. ${source.validation.project_review.summary}`,
+      ...source.validation.project_review.evidence.map(row => `- ${row.requirement} — ${row.observation} (${row.execution_id})`),
+      ""
+    ] : []),
     ...(source.validation.milestone_validation_logs.length > 0
       ? [
           "| Source | Attempt | Result | Command | Summary |",
@@ -1431,7 +1449,7 @@ async function buildManifest(
       verifications_failed: evidence.outcome_verifications.filter((entry) => !entry.passed).length
     },
     intervention_count: evidence.interventions.length,
-    active_failure_count: model.active_failures.length + model.active_blocking_observations.length,
+    active_failure_count: model.active_failures.length + model.active_blocking_observations.length + Number(evidence.project_review?.passed === false),
     recovered_issue_count: model.recovered_issues.length,
     workspace_changed_file_count: evidence.workspace_changes.reduce(
       (sum, artifact) => sum + artifact.changed_files.length,
@@ -1453,6 +1471,7 @@ function buildValidationLedger(evidence: DeliveryEvidence, model: DeliveryModel)
     graph_id: evidence.graph_id,
     run_id: evidence.run_id,
     status: evidence.status,
+    project_review: evidence.project_review,
     active_failures: model.active_failures.map((entry) => ({
       authored_id: entry.attempt.authored_id,
       compiled_id: entry.attempt.compiled_id,

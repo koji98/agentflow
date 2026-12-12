@@ -9,6 +9,7 @@ import { resolveLaunchConfig } from "../../src/graph/profiles.js";
 import { resolveExecutionArtifactsDirectory, resolveExecutionRuntimeContextPath } from "../../src/artifacts/paths.js";
 import { closeNodeAttempt, createAttemptRegistry, openNodeAttempt } from "../../src/runtime/attempts.js";
 import { resolveExecutionContext } from "../../src/runtime/context/resolve.js";
+import { fingerprintArtifacts } from "../../src/runtime/workspace/fingerprint.js";
 import type { SupervisorRecoveryEnvelope } from "../../src/supervisor/types.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
 const TEST_INTENT = {
@@ -27,6 +28,12 @@ function compileGraph(document: Parameters<typeof normalizeAuthoredGraphDocument
     expect(compilation.diagnostics).toEqual([]);
     expect(compilation.compiled_graph).toBeDefined();
     return compilation.compiled_graph!;
+}
+async function closeFixtureAttempt(...[registry, id, result]: Parameters<typeof closeNodeAttempt>) {
+    closeNodeAttempt(registry, id, {
+        ...result,
+        metadata: { ...result.metadata, artifact_fingerprints: await fingerprintArtifacts(result.artifacts ?? {}) }
+    });
 }
 describe("context resolution", () => {
     it("materializes checkpoint review_from artifacts without requiring duplicate authored context", async () => {
@@ -94,14 +101,14 @@ describe("context resolution", () => {
         const draftPath = join(resolveExecutionArtifactsDirectory(draftExecutionDir), "draft.md");
         await mkdir(resolveExecutionArtifactsDirectory(draftExecutionDir), { recursive: true });
         await writeFile(draftPath, "Scenario: checkpoint review\nValidation: ready\n", "utf8");
-        closeNodeAttempt(attempts, draftAttempt.execution_id, {
+        await closeFixtureAttempt(attempts, draftAttempt.execution_id, {
             status: "passed",
             outcome: "passed",
             artifacts: {
                 draft: draftPath
             }
         });
-        const resolved = await resolveExecutionContext({
+        const resolveReview = () => resolveExecutionContext({
             compiled_graph: graph,
             node: checkpointNode,
             execution_id: "exec__review_draft__attempt_1",
@@ -112,12 +119,15 @@ describe("context resolution", () => {
             },
             attempts
         });
+        const resolved = await resolveReview();
         const reviewMaterial = resolved.packet.materials.find((material) => "ref" in material.source && material.source.node === "write_draft" && material.source.artifact === "draft");
         expect(reviewMaterial).toEqual(expect.objectContaining({
             key: "checkpoint_review_draft",
             description: expect.stringContaining("checkpoint's review_from reference")
         }));
         await expect(readFile(reviewMaterial!.pointer_path, "utf8")).resolves.toContain("Scenario: checkpoint review");
+        await writeFile(draftPath, "Replacement handoff.");
+        await expect(resolveReview()).rejects.toThrow('Artifact "write_draft.draft" changed');
         await rm(tempRoot, { recursive: true, force: true });
     });
     it("materializes the supervisor recovery envelope ahead of authored context", async () => {
@@ -366,7 +376,7 @@ describe("context resolution", () => {
         const consumeNode = graph.nodes.find((node) => node.authored_id === "consume")!;
         const attempts = createAttemptRegistry();
         const sourceAttempt = openNodeAttempt(attempts, sourceNode, upstreamDir);
-        closeNodeAttempt(attempts, sourceAttempt.execution_id, {
+        await closeFixtureAttempt(attempts, sourceAttempt.execution_id, {
             status: "passed",
             outcome: "passed",
             result_path: join(upstreamDir, "result.json"),
@@ -575,7 +585,7 @@ describe("context resolution", () => {
             repeat_scope_id: repeatScopeId,
             iteration_index: 1
         });
-        closeNodeAttempt(attempts, priorImplement.execution_id, {
+        await closeFixtureAttempt(attempts, priorImplement.execution_id, {
             status: "passed",
             outcome: "passed",
             result_path: join(implementDir, "result.json"),
@@ -588,7 +598,7 @@ describe("context resolution", () => {
             repeat_scope_id: repeatScopeId,
             iteration_index: 1
         });
-        closeNodeAttempt(attempts, priorVerify.execution_id, {
+        await closeFixtureAttempt(attempts, priorVerify.execution_id, {
             status: "failed",
             outcome: "failed",
             result_path: join(verifyDir, "result.json"),
@@ -815,7 +825,7 @@ describe("context resolution", () => {
             repeat_scope_id: repeatScopeId,
             iteration_index: 1
         });
-        closeNodeAttempt(attempts, firstAttempt.execution_id, {
+        await closeFixtureAttempt(attempts, firstAttempt.execution_id, {
             status: "passed",
             outcome: "passed",
             artifacts: { report: reportOne }
@@ -824,7 +834,7 @@ describe("context resolution", () => {
             repeat_scope_id: repeatScopeId,
             iteration_index: 2
         });
-        closeNodeAttempt(attempts, secondAttempt.execution_id, {
+        await closeFixtureAttempt(attempts, secondAttempt.execution_id, {
             status: "failed",
             outcome: "failed",
             artifacts: { report: reportTwoFailed }
@@ -833,7 +843,7 @@ describe("context resolution", () => {
             repeat_scope_id: repeatScopeId,
             iteration_index: 2
         });
-        closeNodeAttempt(attempts, thirdAttempt.execution_id, {
+        await closeFixtureAttempt(attempts, thirdAttempt.execution_id, {
             status: "passed",
             outcome: "passed",
             artifacts: { report: reportTwoLatest }
@@ -945,7 +955,7 @@ describe("context resolution", () => {
             repeat_scope_id: repeatScopeId,
             iteration_index: 1
         });
-        closeNodeAttempt(attempts, produceIter1.execution_id, {
+        await closeFixtureAttempt(attempts, produceIter1.execution_id, {
             status: "passed",
             outcome: "passed",
             artifacts: { report: reportOne }
@@ -954,7 +964,7 @@ describe("context resolution", () => {
             repeat_scope_id: repeatScopeId,
             iteration_index: 2
         });
-        closeNodeAttempt(attempts, produceIter2.execution_id, {
+        await closeFixtureAttempt(attempts, produceIter2.execution_id, {
             status: "passed",
             outcome: "passed",
             artifacts: { report: reportTwo }
@@ -977,7 +987,7 @@ describe("context resolution", () => {
         const previousMaterial = resolvedSecond.packet.materials.find((item) => item.key === "previous_report");
         expect(previousMaterial).toBeDefined();
         expect(await readFile(previousMaterial!.pointer_path, "utf8")).toBe("iteration 1 output\n");
-        closeNodeAttempt(attempts, diffIter2.execution_id, {
+        await closeFixtureAttempt(attempts, diffIter2.execution_id, {
             status: "passed",
             outcome: "passed",
             artifacts: {}
@@ -1416,7 +1426,7 @@ describe("context resolution", () => {
         const consumerNode = graph.nodes.find((node) => node.authored_id === "consumer")!;
         const attempts = createAttemptRegistry();
         const producerAttempt = openNodeAttempt(attempts, producerNode, producerDir);
-        closeNodeAttempt(attempts, producerAttempt.execution_id, {
+        await closeFixtureAttempt(attempts, producerAttempt.execution_id, {
             status: "passed",
             outcome: "passed",
             artifacts: {

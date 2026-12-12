@@ -1,9 +1,11 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { constants, mkdirSync } from "node:fs";
 import { open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { AgentInvocation } from "./types.js";
+import { helperTimeoutSeconds } from "../../graph/profiles.js";
+import { createProcessTerminationController, useProcessGroup } from "../process_control.js";
 import {
   decideAfCommand,
   normalizeAfCommandPolicy,
@@ -64,14 +66,14 @@ async function readAfPolicy(metadataPath: string | undefined): Promise<AfCommand
   }
 }
 
-export function startSpawnBroker(invocation: AgentInvocation, envOverrides: NodeJS.ProcessEnv = {}): { stop(): void } {
+export function startSpawnBroker(invocation: AgentInvocation, envOverrides: NodeJS.ProcessEnv = {}): { stop(): Promise<void> } {
   const runtimeDir = invocation.runtimeDir;
   const afRunner = invocation.toolEnv?.AGENTFLOW_AF_RUNNER;
   const afCli = invocation.toolEnv?.AGENTFLOW_AF_CLI;
   const afBrokerDir = invocation.toolEnv?.AGENTFLOW_AF_BROKER_DIR;
 
   if (!runtimeDir || !afRunner || !afCli) {
-    return { stop() {} };
+    return { async stop() {} };
   }
   const runtimeDirValue = runtimeDir;
   const afRunnerValue = afRunner;
@@ -86,7 +88,24 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
 
   const launched = new Set<string>();
   const handledAfRequests = new Set<string>();
+  const children = new Map<ChildProcess, Promise<void>>();
+  const lifetime = new AbortController();
   let stopped = false;
+
+  function ownChild(child: ChildProcess) {
+    const termination = createProcessTerminationController(child, {
+      signal: lifetime.signal,
+      // The helper has its own limit. Allow it to publish the failure record.
+      timeoutSec: Math.min(invocation.timeoutSec || helperTimeoutSeconds, helperTimeoutSeconds + 5)
+    });
+    children.set(child, new Promise(resolve => {
+      child.once("close", () => {
+        termination.dispose();
+        children.delete(child);
+        resolve();
+      });
+    }));
+  }
 
   async function runAfBrokerRequest(request: AfBrokerRequest): Promise<void> {
     if (!afBrokerDirValue || handledAfRequests.has(request.id)) {
@@ -126,6 +145,7 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
       }
     }
 
+    if (stopped) return;
     const result = await new Promise<{
       exit_code: number;
       stdout: string;
@@ -137,6 +157,7 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
         [afCliValue, ...request.argv],
         {
           cwd: invocation.repoPath,
+          detached: useProcessGroup,
           env: {
             ...process.env,
             ...invocation.toolEnv,
@@ -146,6 +167,7 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
           stdio: ["pipe", "pipe", "pipe"]
         }
       );
+      ownChild(child);
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
       child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
@@ -165,10 +187,11 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
           stderr: Buffer.concat(stderrChunks).toString("utf8")
         });
       });
+      child.stdin.on("error", error => stderrChunks.push(Buffer.from(error.message)));
       child.stdin.end(stdin);
     });
 
-    await writeFile(responsePath, `${JSON.stringify(result, null, 2)}\n`, "utf8");
+    if (!stopped) await writeFile(responsePath, `${JSON.stringify(result, null, 2)}\n`, "utf8");
   }
 
   async function pollAfBroker(): Promise<void> {
@@ -225,7 +248,8 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
 
       const sessionPath = join(helpersDir, entry, "session.json");
       const session = await readHelperSession(sessionPath);
-      if (!session || session.status !== "starting" || session.started_at || !session.parent_metadata_path) {
+      if (stopped || launched.has(entry) || !session || session.status !== "starting" || session.started_at ||
+          !session.parent_metadata_path || session.parent_metadata_path !== invocation.toolEnv?.AGENTFLOW_RUNTIME_METADATA) {
         return;
       }
 
@@ -244,7 +268,7 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
         ],
         {
           cwd: invocation.repoPath,
-          detached: true,
+          detached: useProcessGroup,
           stdio: "ignore",
           env: {
             ...process.env,
@@ -254,7 +278,8 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
           }
         }
       );
-      child.unref();
+      ownChild(child);
+      child.on("error", error => invocation.onStderrChunk?.(`Helper ${session.agent_id} launch failed. ${error.message}\n`));
     }));
   }
 
@@ -264,11 +289,15 @@ export function startSpawnBroker(invocation: AgentInvocation, envOverrides: Node
   void poll();
 
   return {
-    stop() {
+    async stop() {
       stopped = true;
       clearInterval(timer);
+      lifetime.abort();
+      await Promise.all(children.values());
       if (afBrokerDirValue) {
-        void rm(afBrokerDirValue, { recursive: true, force: true });
+        await rm(afBrokerDirValue, { recursive: true, force: true }).catch(error => {
+          invocation.onStderrChunk?.(`Broker directory cleanup failed. ${error.message}\n`);
+        });
       }
     }
   };

@@ -26,7 +26,8 @@ sequenceDiagram
   Harness-->>Runtime: result, stdout/stderr, final response
   Runtime->>Supervisor: observe checkpoint health
   Supervisor-->>Runtime: continue, repair causal target, or request authority
-  Runtime->>Delivery: write terminal delivery package
+  Runtime->>Runtime: verify final graph requirements and route safe repairs
+  Runtime->>Delivery: capture accepted work and write terminal delivery package
   Delivery-->>Human: review brief, run learnings, audit index
 ```
 
@@ -118,19 +119,28 @@ flowchart TD
   cone --> target["Rank recovery targets"]
   target --> budget{"Recovery budget and typed authority state available?"}
   budget -- no --> authority["Typed authority pause or contractual failure"]
-  budget -- yes --> repair["Repair nearest intent-aligned target"]
+  budget -- yes --> decision{"Needs project diagnosis?"}
+  decision -- yes --> inspect["Compare eligible owners against the current project"]
+  inspect -- unsupported --> stop["Stop and record the unresolved gap"]
+  inspect -- supported --> repair["Prepare correction under the owner's existing permissions"]
+  decision -- no --> repair
   repair --> delta{"Material delta recorded?"}
-  delta -- no --> investigate["Widen causal search or change tactic"]
-  investigate --> cone
+  delta -- no --> stop
   delta -- yes --> rerun["Rerun failed gate"]
   rerun --> healthy
 ```
 
+Difficult recovery choices emit `supervisor.diagnosis.started` before the read-only model call. A recovery decision uses `project-state.json` for context. When the supervisor consults a model to select an owner, `diagnosis.md` and `diagnosis.json` record its request and validated decision or error. The project state links the selected worker's next result and the original symptom's next result separately. See [session ownership](architecture.md#session-ownership-and-recovery-decisions).
+
 Supervisor decisions are written to event streams, `supervisor-timeline.jsonl`, `interventions.jsonl`, and state. Budget-spending recovery chains attach machine state under the symptom attempt's `runtime/supervisor/` directory and raw diagnostic evidence under `human-debug/interventions/`. If the selected recovery target is upstream, the target writes normal attempt folders and the chain links the symptom, target, material delta, and rerun gate.
+
+For a failed check, the supervisor follows passed edges through other checks in the same execution scope. A reference to a current agent artifact can identify a producer across repositories. Otherwise writable agents in the checked repository can own the repair. Two to eight eligible owners require a diagnosis citing the failed check and the chosen execution. If that decision is unsupported, the run stops. A larger candidate set, pinned historical inputs and paths across an `exec` or checkpoint keep the failure at the check. The runtime excludes producers whose output is already in use by an active consumer or has been consumed by another agent, command or checkpoint. A verifier outage or typed authority request stays local to the node that reported it.
+
+Before committing an upstream retry, the scheduler marks previously passed downstream checks pending and records their IDs in `supervisor.retry_scheduled`. It keeps old attempts for audit. Once the producer passes, the scheduler evaluates gates in dependency order. In a Deep Work repair this regrades the criteria in the current iteration before rebuilding the scorecard.
 
 Failure routing is structured-control-plane only. The classifier reads trusted typed `AuthorityRequest` records, runtime-owned `failure_code` metadata, structured completion packets, outcome-verifier categories, repeated failure fingerprints, and node kind. Stdout, stderr, agent responses, verifier summaries, helper prose, and debug tool files can explain evidence, but they do not choose recovery class or pause a run.
 
-For recovery-oriented actions, the supervisor records a failure fingerprint, writes requirement evidence maps, causal case files, target rankings, recovery chains, recovery plans, runtime overlays, and material deltas as machine state, emits `supervisor.retry_scheduled`, sleeps before re-queueing, and injects a compact `agent/supervisor-recovery.md` brief into the selected target's next attempt prompt and context. A retry without a material delta is blocked so the supervisor does not spend budget repeating the same failed tactic. Generic retry advice and target changes without evidence are not material deltas. The default retry delay is 10 seconds with exponential backoff capped at 2 minutes; `AGENTFLOW_RETRY_BASE_DELAY_MS` and `AGENTFLOW_RETRY_MAX_DELAY_MS` override the values.
+For recovery-oriented actions, the supervisor records a failure fingerprint, writes requirement evidence maps, causal case files, target rankings, recovery chains, recovery plans, runtime overlays, and material deltas as machine state, emits `supervisor.retry_scheduled`, queues the owner with a dispatch time, and injects a compact `agent/supervisor-recovery.md` brief into the selected target's next attempt prompt and context. A retry without a material delta is blocked so the supervisor does not spend budget repeating the same failed tactic. Generic retry advice and target changes without evidence are not material deltas. Retry delays apply to the scheduled owner. Independent branches can still complete or dispatch during the wait, and cancellation wakes the scheduler. The default retry delay is 10 seconds with exponential backoff capped at 2 minutes. `AGENTFLOW_RETRY_BASE_DELAY_MS` and `AGENTFLOW_RETRY_MAX_DELAY_MS` override the values.
 
 Recovery envelopes include a runtime-owned resume decision. Resume points are `continue_from_prior_progress`, `continue_from_milestone`, `repair_artifacts`, `rerun_verification`, `repair_validation_strategy`, `repair_workspace`, `fresh_retry`, or `fail_contract_gap`; restart boundaries identify the actual retry surface: verification, artifact repair, milestone, work-list item, managed-pattern phase, node attempt, or upstream target. `fresh_retry` is reserved for cases where prior progress is absent, unsafe, irrelevant, or explicitly rejected by structured verifier evidence such as wrong-direction or contaminated-progress categories. For an agent node, the [outcome verifier](outcome-verification.md) retries transient failures on the completed worker evidence within the current attempt. Exhaustion stops the run, including inside a repeat. Siblings that finish while the run is stopping still record their results without scheduling further recovery.
 
@@ -147,17 +157,21 @@ Launch and resume take an exclusive operating-system lock on the run root throug
 When a supervisor decision or recovery plan requires operator authority, the runtime atomically writes the paused state before publishing the decision or intervention. The snapshot retains the decision ID, target execution, allowed resume actions, and remaining supervisor budget across an interruption.
 
 1. Load the prior run root and run state.
-2. Re-load and recompile the current graph.
+2. Re-load and recompile the current graph with its saved launch overrides.
 3. Compare the prior compiled graph and current compiled graph.
 4. Preserve completed attempts only when the graph intent, supervision contract, and node contracts remain compatible.
 5. Invalidate affected nodes and dependent work when contracts changed.
 6. Continue the scheduler loop from the reconstructed session.
 
+`runs list --graph` and `resume --graph --latest` locate runs by path before any graph interpolation. When overrides were supplied, `compiled_graph.json` records their key structure and SHA-256 digest under `launch.config_overrides`. Resume selects exactly those fields from the merged config in `authored_graph.json` and checks the digest before loading the current graph. A missing or inconsistent saved value blocks resume. The current graph supplies all remaining defaults and the schema used for validation.
+
 Node compatibility includes prompt-affecting support and execution contract fields: repo, dependencies, intent, effective policy, context pointers, selected skills, CLI hints, managed tool grants/config, declared artifacts, commands/checks, and managed lowering metadata. Raw pointed file contents, glob matches, instruction files, and debug/provenance files do not by themselves invalidate completed nodes unless the compiled graph contract changes.
 
 With the same graph-level policy, node contract edits and repeat restarts discard incompatible automatic recovery instructions and their failure fingerprints. Resume checks each upstream repair directive against its target and original symptom, even if the run stopped before it recorded the recovery chain. When a chain exists, its resume destination must also remain compatible. The runtime retains intervention history, spent budget and unrelated compatible recovery work.
 
-If the supervisor had scheduled a repair of a previously passed producer, resume runs that repair before retrying the failed downstream node. Passed intermediate steps retain their results. A newer passed producer execution supersedes a directive naming its older attempt.
+If the supervisor had scheduled a repair of a previously passed producer, resume runs that repair and its invalidated checks before retrying the failed downstream node. A newer passed producer execution supersedes a directive naming its older attempt.
+
+For an interrupted [Deep Work](../product/patterns/deep-work.md) project repair, the rejected review records the execution worker, generated finalizer and affected checks. If the repeat is still running and the approved plan remains valid in the active cycle, resume retains its cycle number and spent intervention. The scheduler finishes any pending criteria and the scorecard before rebuilding the publication. A changed plan, invalidated repeat input or incompatible graph uses ordinary restart rules.
 
 For a canceled, compatible compiled agent node without a managed runtime, resume can supply a read-first pointer to historical evidence from the snapshot-selected execution. The previous attempt stays outside the downstream artifact registry. An already scheduled supervisor action takes precedence. Repeat-scope restarts and invalidated node contracts use ordinary startup. A continuation worker must still produce its own evidence, satisfy the completion gate, and pass independent outcome verification. If a crash leaves a known execution without an attempt record, resume reserves its identifier and starts a fresh attempt.
 

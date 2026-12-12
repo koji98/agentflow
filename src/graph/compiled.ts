@@ -21,6 +21,7 @@ import type {
 import type { CheckKind, ExecutableNodeKind } from "./schema.js";
 import type { EffectiveNodePolicy, EffectiveSupervisorPolicy, LaunchResolution } from "./profiles.js";
 import type { CredentialSpecMap } from "../auth/types.js";
+import type { ConfigOverrideSnapshot } from "./config.js";
 
 export interface CompiledExecutableNodeBase {
   compiled_id: string;
@@ -163,7 +164,9 @@ export interface CompiledGraph {
   intent: GraphIntent;
   supervision: SupervisionPolicy;
   supervisor_effective_policy?: EffectiveSupervisorPolicy;
-  launch: Pick<LaunchResolution, "launch_profile" | "workspace_backend">;
+  launch: Pick<LaunchResolution, "launch_profile" | "workspace_backend"> & {
+    config_overrides?: ConfigOverrideSnapshot;
+  };
   entry_node_ids: string[];
   nodes: CompiledExecutableNode[];
   edges: CompiledEdge[];

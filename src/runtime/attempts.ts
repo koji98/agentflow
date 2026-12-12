@@ -33,6 +33,12 @@ export interface RuntimeNodeAttempt {
   managed_items?: { contract_hash: string; accepted_attempt_paths: string[]; repair_witnesses?: ItemRepairWitnesses };
 }
 
+export function outcomeVerifierFailed(attempt: RuntimeNodeAttempt): boolean {
+  return attempt.metadata.failure_code === "verifier_unavailable" ||
+    (attempt.metadata.failure_code === "verification_substrate_failure" &&
+      attempt.metadata.outcome_verification !== undefined);
+}
+
 export type AttemptSelector =
   | "latest"
   | "latest_passed"

@@ -10,7 +10,9 @@ import {
   mergeConfig,
   parseConfigOverridesFromCli,
   readConfigValue,
+  restoreConfigOverrides,
   rewriteConfigPlaceholders,
+  snapshotConfigOverrides,
   validateConfigAgainstSchema
 } from "../../src/graph/config.js";
 import { loadAuthoredGraphDocument } from "../../src/graph/validate.js";
@@ -143,6 +145,15 @@ describe("graph config helpers", () => {
     expect(
       mergeConfig({ a: { b: 1, c: 2 } }, { a: { c: 3, d: 4 } })
     ).toEqual({ a: { b: 1, c: 3, d: 4 } });
+  });
+
+  it("restores exactly the launch overrides and rejects missing or changed values", () => {
+    const overrides = { target: { enabled: false, options: {}, count: 0 }, labels: ["one"], note: null };
+    const merged = mergeConfig({ target: { options: { theme: "dark" }, enabled: false, ttl: 5 } }, overrides);
+    const snapshot = snapshotConfigOverrides(overrides);
+    expect(restoreConfigOverrides(merged, snapshot)).toEqual(overrides);
+    expect(() => restoreConfigOverrides(undefined, snapshot)).toThrow();
+    expect(() => restoreConfigOverrides({ ...merged, labels: [] }, snapshot)).toThrow();
   });
 });
 

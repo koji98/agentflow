@@ -4,6 +4,7 @@ import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { assertProjectReview } from "./assert-project-review.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
@@ -367,7 +368,7 @@ function renderResponse() {
   if (stdin.includes("Agentflow delivery curator")) {
     return renderDeliveryCuration();
   }
-  return '{"passed":true,"summary":"codex smoke ok","findings":[]}';
+  return JSON.stringify({ passed: true, summary: "codex smoke ok", findings: [], coverage: Object.keys(JSON.parse(stdin.match(/^Project requirements: (.+)$/mu)?.[1] ?? "{}")).map(id => ({ id, source: "S1", evidence: "Verified fixture " + id })) });
 }
 `;
 
@@ -526,7 +527,7 @@ function renderResponse() {
   if (prompt.includes("Agentflow delivery curator")) {
     return renderDeliveryCuration();
   }
-  return JSON.stringify({ passed: true, summary: "cursor smoke ok", findings: [] });
+  return JSON.stringify({ passed: true, summary: "cursor smoke ok", findings: [], coverage: Object.keys(JSON.parse(prompt.match(/^Project requirements: (.+)$/mu)?.[1] ?? "{}")).map(id => ({ id, source: "S1", evidence: "Verified fixture " + id })) });
 }
 `;
 
@@ -556,7 +557,7 @@ async function createRunSmokeFixture(harnessKind, workspaceBackend) {
       goal: `Run the built CLI smoke graph through ${harnessKind}.`,
       acceptance_criteria: [
         "The harness adapter launches successfully.",
-        "The runtime writes terminal run and delivery artifacts."
+        "The adapter returns a captured final response."
       ],
       constraints: ["Do not perform external side effects during smoke validation."]
     },
@@ -598,7 +599,7 @@ async function createRunSmokeFixture(harnessKind, workspaceBackend) {
             goal: `Run the ${harnessKind} smoke test.`,
             acceptance_criteria: [
               "The harness launches successfully and returns a passing smoke result.",
-              "The run records terminal artifacts for smoke validation."
+              "The node returns its final response for smoke validation."
             ],
             constraints: ["Do not perform external side effects."]
           }
@@ -932,6 +933,8 @@ async function checkBuiltCliSmoke() {
           if (state.status !== "passed") {
             throw new Error(`run state.status must equal "passed" for ${harnessKind}/${workspaceBackend}.`);
           }
+
+          await assertProjectReview(dirname(stateFile), state);
 
           if (workspaceBackend === "worktree") {
             const repoWorkspaces = expectRecord(

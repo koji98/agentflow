@@ -56,7 +56,9 @@ describe("graph profile resolution", () => {
                 }
             },
             reasoning_effort: builtInCodexReasoningEffort,
-            timeout_sec: builtInTimeoutSeconds,
+            timeout_sec: 72 * 60 * 60,
+            idle_timeout_sec: 60 * 60,
+            command_idle_timeout_sec: 6 * 60 * 60,
             artifact_repair: builtInAgentArtifactRepairPolicy,
             sandbox: "workspace-write"
         }));

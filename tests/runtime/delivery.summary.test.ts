@@ -35,6 +35,26 @@ function deliveryFailedEvent(): RuntimeEventEnvelope {
 }
 
 describe("run delivery diagnostics", () => {
+  it("reports the failed repair without resurfacing an obsolete attempt", () => {
+    const state = {
+      status: "failed",
+      supervisor: { project_review: { passed: false, summary: "Missing total." } },
+      latest_execution_by_compiled_id: { "compiled-1": { execution_id: "exec-1" } },
+      node_statuses: { "compiled-1": "failed" }
+    } as unknown as RuntimeStateSnapshot;
+    const attempts = [
+      attemptWithError("Repair could not read the ledger."),
+      { ...attemptWithError("Old error."), execution_id: "invalidated" }
+    ];
+    expect(selectPrimaryRunDiagnostic(attempts, [], state)).toEqual({
+      label: "work_list_items", summary: "Repair could not read the ledger."
+    });
+    state.node_statuses["compiled-1"] = "passed";
+    expect(selectPrimaryRunDiagnostic(attempts, [], state)).toEqual({
+      label: "project-review", summary: "Missing total."
+    });
+  });
+
   it("keeps the node failure as primary when delivery curation also fails", () => {
     const diagnostic = selectPrimaryRunDiagnostic(
       [attemptWithError("Declared artifact \"item_handoffs\" is empty.")],

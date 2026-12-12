@@ -2,9 +2,9 @@
 
 Agentflow is a local-first supervised loop runtime for agent workflows in real repositories.
 
-You write a graph that states the intent, authority, context, tools, validation, and artifacts for the work. Agentflow turns that graph into an explicit loop: graph contract -> agent attempt -> mechanical completion -> fresh verification -> causal recovery -> delivery evidence. It validates the contract, runs substantial nodes through agent harnesses such as Codex CLI or Cursor CLI, supervises failures, and produces a durable delivery package for review.
+Approve a graph that says what a user must be able to do, where the worker may act, what must stay unchanged, and how to tell whether the project is done. Give one Codex CLI or Cursor CLI worker a coherent outcome it can plan, implement, test and repair. Add independent checks for behavior that matters to the user.
 
-Agentflow exists because long-running agent work needs more than an ad hoc prompt. Teams need the original intent preserved, the right context pointed to clearly, failures repaired without losing the thread, and final evidence organized so a human can review the result.
+Agentflow watches for stalled work, preserves progress, and routes failures back to an authorized owner. Before delivery a fresh reviewer checks the integrated result against every graph requirement. The [project handoff guide](docs/product/loop-model.md) covers when to split work, how repair works, and which decisions still require a person.
 
 ```mermaid
 flowchart LR
@@ -14,7 +14,9 @@ flowchart LR
   harnessNode --> artifactNode["Artifacts and logs: what happened"]
   checksNode --> supervisorNode["Supervisor: observe, repair, or request authority"]
   artifactNode --> supervisorNode
-  supervisorNode --> deliveryNode["Delivery package: review-ready evidence"]
+  supervisorNode --> reviewNode["Project review: evidence for every requirement"]
+  reviewNode -- repair --> harnessNode
+  reviewNode -- accepted --> deliveryNode["Delivery package: review-ready evidence"]
 ```
 
 ## What It Is
@@ -55,13 +57,16 @@ flowchart TD
   attempt --> harness["Harness execution\nCodex CLI or Cursor CLI"]
   harness --> verify["Outcome verification\nartifacts, response, diff, logs"]
   verify --> passed{"Passed?"}
-  passed -- yes --> next["Next node or delivery"]
+  passed -- yes --> next{"Any work left?"}
+  next -- yes --> schedule
+  next -- no --> review{"Project accepted?"}
+  review -- no --> supervisor
   passed -- no --> supervisor["Supervisor recovery\ncausal cone, target, material delta"]
   supervisor --> target{"Recovery target"}
   target -- current or upstream node --> attempt
-  target -- authority boundary --> delivery["Paused delivery evidence"]
-  target -- impossible runtime invariant --> delivery
-  next --> delivery
+  target -- authority boundary --> stop["Paused or failed with evidence"]
+  target -- exhausted or unsafe --> stop
+  review -- yes --> delivery["Capture and verify delivery"]
 ```
 
 Agentflow keeps three contracts separate:

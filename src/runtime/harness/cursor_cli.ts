@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 
 import { getHarnessCapabilities } from "../../graph/harness_capabilities.js";
 import { createAuthorityRequest } from "../authority.js";
-import { createProcessTerminationController } from "../process_control.js";
+import { createProcessTerminationController, useProcessGroup } from "../process_control.js";
+import { harnessDiagnostics } from "./diagnostics.js";
 import { startSpawnBroker } from "./spawn_broker.js";
 import { writePromptDiagnostics } from "./prompt_diagnostics.js";
 import {
@@ -45,6 +47,7 @@ function isTrustCheckPrompt(invocation: AgentInvocation): boolean {
     invocation.promptKind === "ai_check" ||
     invocation.promptKind === "outcome_verification" ||
     invocation.promptKind === "supervisor_evidence" ||
+    invocation.promptKind === "project_diagnosis" ||
     invocation.promptKind === "delivery_curator"
   );
 }
@@ -204,7 +207,7 @@ function buildCursorArgs(
   const args = [
     "-p",
     "--output-format",
-    "json",
+    invocation.promptKind === "agent" ? "stream-json" : "json",
     "--workspace",
     invocation.repoPath,
     "--sandbox",
@@ -364,11 +367,13 @@ export function createCursorCliHarness(
       const metadataArgs = redactPromptArg(args);
       const sandboxUnavailableMaxRetries = normalizeRetryCount(options.sandboxUnavailableMaxRetries);
       const sandboxUnavailableRetryDelayMs = normalizeRetryDelayMs(options.sandboxUnavailableRetryDelayMs);
+      const deadline = invocation.timeoutSec > 0 ? Date.now() + invocation.timeoutSec * 1000 : Infinity;
 
       const runOnce = () => new Promise<HarnessResult>((resolve, reject) => {
         const spawnBroker = startSpawnBroker(invocation);
         const child = spawn(binary, args, {
           cwd: invocation.repoPath,
+          detached: useProcessGroup,
           env: {
             ...buildHarnessSpawnEnv(invocation),
             ...(cursorConfig ? { CURSOR_CONFIG_DIR: cursorConfig.config_dir } : {})
@@ -376,36 +381,48 @@ export function createCursorCliHarness(
           stdio: ["ignore", "pipe", "pipe"]
         });
         const stdoutChunks: Buffer[] = [];
-        const stderrChunks: Buffer[] = [];
-        const termination = createProcessTerminationController(child);
-        active_processes.set(invocation.executionId, () => termination.requestCancel());
-        const timeout =
-          invocation.timeoutSec > 0
-            ? setTimeout(() => {
-                termination.requestTimeout();
-              }, invocation.timeoutSec * 1000)
-            : undefined;
-        const onAbort = () => {
-          termination.requestCancel();
-        };
-
-        invocation.signal?.addEventListener("abort", onAbort, { once: true });
-        child.stdout.on("data", (chunk: Buffer) => {
+        const diagnostics = harnessDiagnostics(invocation);
+        const termination = createProcessTerminationController(child, {
+          ...invocation, timeoutSec: Number.isFinite(deadline) ? Math.max(1, deadline - Date.now()) / 1000 : 0
+        });
+        active_processes.set(invocation.executionId, termination.requestCancel);
+        const writeStdout = (chunk: Buffer) => {
           stdoutChunks.push(chunk);
           invocation.onStdoutChunk?.(chunk.toString("utf8"));
-        });
-        child.stderr.on("data", (chunk: Buffer) => {
-          stderrChunks.push(chunk);
-          invocation.onStderrChunk?.(chunk.toString("utf8"));
-        });
-        child.on("error", (error) => {
-          if (timeout) {
-            clearTimeout(timeout);
-          }
-
+        };
+        let sessionId: string | undefined;
+        if (invocation.promptKind === "agent") {
+          createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", line => {
+            const event = parseJsonRecord(line);
+            if (!event) {
+              diagnostics.write(Buffer.from("[cursor-cli invalid JSON event]\n"));
+              return;
+            }
+            sessionId ??= extractNativeSessionId(event);
+            if (event.type === "result") {
+              writeStdout(Buffer.from(line));
+              return;
+            }
+            // Observe the lifecycle without recording reasoning, tool arguments or results.
+            if (event.type === "tool_call" || event.type === "assistant" || event.type === "thinking") {
+              const command = event.type === "tool_call" && typeof event.call_id === "string" &&
+                isPlainRecord(event.tool_call) && "shellToolCall" in event.tool_call
+                ? { id: event.call_id, started: event.subtype !== "completed" }
+                : undefined;
+              termination.progress(command);
+            }
+            if (event.type !== "thinking") {
+              const detail = { type: event.type, subtype: event.subtype, session_id: sessionId };
+              diagnostics.write(Buffer.from(JSON.stringify(detail) + "\n"));
+            }
+          });
+        } else {
+          child.stdout.on("data", writeStdout);
+        }
+        child.stderr.on("data", diagnostics.write);
+        child.on("error", async (error) => {
           termination.dispose();
-          spawnBroker.stop();
-          invocation.signal?.removeEventListener("abort", onAbort);
+          await spawnBroker.stop();
           active_processes.delete(invocation.executionId);
           reject(
             normalizeHarnessLaunchError(
@@ -416,20 +433,15 @@ export function createCursorCliHarness(
             )
           );
         });
-        child.on("close", (code) => {
-          if (timeout) {
-            clearTimeout(timeout);
-          }
-
+        child.on("close", async (code) => {
           termination.dispose();
-          spawnBroker.stop();
-          invocation.signal?.removeEventListener("abort", onAbort);
+          await spawnBroker.stop();
           active_processes.delete(invocation.executionId);
           const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-          const stderr = Buffer.concat(stderrChunks).toString("utf8");
+          const stderr = diagnostics.text();
           const exitCode = typeof code === "number" ? code : 1;
           const cursorOutput = normalizeCursorOutput(stdout, exitCode);
-          const nativeSessionId = extractNativeSessionId(cursorOutput.output_json);
+          const nativeSessionId = sessionId ?? extractNativeSessionId(cursorOutput.output_json);
           const structuredOutputError =
             !termination.state.canceled && !termination.state.timed_out
               ? cursorOutput.error
@@ -477,8 +489,7 @@ export function createCursorCliHarness(
                     cursor_cli_config_path: cursorConfig.cli_config_path
                   }
                 : {}),
-              timed_out: termination.state.timed_out,
-              force_killed: termination.state.force_killed,
+              ...termination.state,
               ...(authorityRequests.length > 0 ? { authority_requests: authorityRequests } : {}),
               ...(sandboxUnavailable
                 ? {
@@ -516,6 +527,7 @@ export function createCursorCliHarness(
         if (
           sandboxUnavailable &&
           result.status !== "canceled" &&
+          Date.now() + sandboxUnavailableRetryDelayMs < deadline &&
           sandboxUnavailableRetries < sandboxUnavailableMaxRetries
         ) {
           sandboxUnavailableRetries += 1;
@@ -542,6 +554,7 @@ export function createCursorCliHarness(
             };
           }
 
+          if (Date.now() >= deadline) return result;
           continue;
         }
 

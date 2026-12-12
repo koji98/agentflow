@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { resolveRunArtifactPaths } from "../../artifacts/paths.js";
 import type { RuntimeNodeAttempt } from "../attempts.js";
 import { snapshotWorkspaceForNode } from "./node-snapshot.js";
-import { fingerprintFile } from "./fingerprint.js";
+import { changedArtifact, workspaceRoots } from "./fingerprint.js";
 import { createDigest } from "../context/digests.js";
 import type { RuntimeSession, WorkspaceChangeArtifacts } from "../session.js";
 import type { WorkspaceBackendBinding } from "./types.js";
@@ -68,7 +68,7 @@ async function readWorkspacePatch(binding: WorkspaceBackendBinding, runRoot: str
   return { diff, changedFiles, tree: snapshot.tree_sha, status: snapshot.status_text };
 }
 
-async function checkVerifiedDelivery(attempts: RuntimeNodeAttempt[], finalIds: Set<string>, tree: string) {
+async function checkVerifiedDelivery(attempts: RuntimeNodeAttempt[], finalIds: Set<string>, tree?: string) {
   const drift = new Map<string, string>();
   const ordered = [...attempts].sort((a, b) => (a.ended_at ?? "").localeCompare(b.ended_at ?? ""));
   const verified = ordered.filter(attempt => finalIds.has(attempt.execution_id) && typeof attempt.metadata.verified_tree === "string").at(-1);
@@ -89,15 +89,9 @@ async function checkVerifiedDelivery(attempts: RuntimeNodeAttempt[], finalIds: S
   }
   for (const attempt of attempts) {
     if (!finalIds.has(attempt.execution_id)) continue;
-    const expected = attempt.metadata.verified_artifact_fingerprints;
-    if (!expected || typeof expected !== "object") continue;
-    for (const [name, digest] of Object.entries(expected)) {
-      const path = attempt.artifacts[name];
-      if (!path || await fingerprintFile(path, true).catch(() => undefined) !== digest) {
-        drift.set(attempt.compiled_id, `submitted artifact "${name}" changed`);
-        break;
-      }
-    }
+    if (attempt.status !== "passed") continue;
+    const name = await changedArtifact(attempt);
+    if (name) drift.set(attempt.compiled_id, `submitted artifact "${name}" changed`);
   }
   return drift;
 }
@@ -140,13 +134,13 @@ async function captureOneWorkspaceChange(
       writeFile(changed_files_file, `${JSON.stringify(changedFiles, null, 2)}\n`, "utf8")
     ]);
     artifact.patch_sha256 = createDigest(diff);
+    artifact.tree_sha = tree;
   } catch (error) {
     const capture_error_file = join(outputDir, "capture-error.txt");
     artifact.capture_error_file = capture_error_file;
     if (!artifact.revalidate_nodes) {
-      const bound = attempts.filter(attempt => finalIds.has(attempt.execution_id) &&
-        (attempt.metadata.verified_tree || attempt.metadata.verified_artifact_fingerprints));
-      if (bound.length) artifact.revalidate_nodes = bound.map(attempt => attempt.compiled_id);
+      const drift = await checkVerifiedDelivery(attempts, finalIds);
+      if (drift.size) artifact.revalidate_nodes = [...drift.keys()];
     }
     artifact.changed_files = [];
     await Promise.all([
@@ -166,9 +160,12 @@ export async function captureWorkspaceChanges(
   session?: Pick<RuntimeSession, "attempts" | "latest_execution_by_compiled_id">
 ): Promise<Record<string, WorkspaceChangeArtifacts>> {
   const history = session ? [...session.attempts.by_compiled_id.values()].flat() : [];
+  const roots = await workspaceRoots(bindings);
   const finalIds = new Set(Array.from(session?.latest_execution_by_compiled_id.values() ?? [], attempt => attempt.execution_id));
   const captured = await Promise.all(bindings.map(binding =>
-    captureOneWorkspaceChange(runRoot, binding, history.filter(attempt => attempt.repo_alias === binding.repo_alias), finalIds)
+    captureOneWorkspaceChange(runRoot, binding, history.filter(attempt =>
+      roots.get(attempt.repo_alias) === roots.get(binding.repo_alias)
+    ), finalIds)
   ));
 
   return Object.fromEntries(captured.map((artifact) => [artifact.repo_alias, artifact]));

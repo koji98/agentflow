@@ -1,3 +1,4 @@
+import type { ProjectReview } from "./verification/project.js";
 import type { InterruptedAttempt } from "./interrupted_attempt.js";
 import type { WorkspaceBackendBinding } from "./workspace/types.js";
 import type { CompiledExecutableNode, CompiledGraph, CompiledRepeatScope } from "../graph/compiled.js";
@@ -34,6 +35,7 @@ export interface WorkspaceChangeArtifacts {
   status_file: string;
   diff_file: string;
   patch_sha256?: string;
+  tree_sha?: string;
   revalidate_nodes?: string[];
   changed_files_file: string;
   changed_files: string[];
@@ -123,6 +125,7 @@ export interface FailedSoftVerificationSummary extends VerificationRecordedPaylo
 }
 
 export interface RuntimeSupervisorState {
+  project_review?: ProjectReview;
   operator_guidance?: { compiled_id: string; decision_id: string; note: string };
   status: "healthy" | "intervening" | "paused" | "exhausted";
   intervention_count: number;

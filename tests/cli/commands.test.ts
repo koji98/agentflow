@@ -51,7 +51,7 @@ process.stdin.on("end", () => {
   };
   const bullet = (items, empty) => items.length > 0 ? items.map((item) => "- " + item) : ["- " + empty];
   if (prompt.includes("You are an external outcome verifier")) {
-    finish("\`\`\`json\\n" + JSON.stringify({ passed: true, summary: "Mock verifier accepts the attempt.", findings: [], blockers: [] }, null, 2) + "\\n\`\`\`\\n");
+    finish("\`\`\`json\\n" + JSON.stringify({ passed: true, summary: "Mock verifier accepts the attempt.", coverage: Object.keys(JSON.parse(prompt.match(/^Project requirements: (.+)$/mu)?.[1] ?? "{}")).map(id => ({ id, source: "S1", evidence: "Verified fixture " + id })), findings: [], blockers: [] }, null, 2) + "\\n\`\`\`\\n");
     return;
   }
   if (prompt.includes("You are the delivery curator")) {
@@ -1932,6 +1932,7 @@ process.exit(0);
         const dryRun = await executeCli(["resume", "--run-root", firstPayload.run_root, "--dry-run"], tempRoot);
         const dryRunPayload = JSON.parse(dryRun.stdout);
         const attemptsBeforeResume = await readRunExecutionAttempts(firstPayload.run_root);
+        expect(attemptsBeforeResume.filter(attempt => attempt.authored_id === "write_seed")).toHaveLength(1);
         expect(dryRun.exitCode).toBe(0);
         expect(dryRunPayload.command).toBe("resume");
         expect(dryRunPayload.status).toBe("dry_run");
@@ -1992,7 +1993,7 @@ process.exit(0);
             preserved_node_count: 1,
             restarted_node_count: 2
         }));
-        expect(attempts.filter((attempt) => attempt.authored_id === "write_seed")).toHaveLength(2);
+        expect(attempts.filter((attempt) => attempt.authored_id === "write_seed")).toHaveLength(1);
         expect(attempts.filter((attempt) => attempt.authored_id === "gate_resume")).toHaveLength(3);
         expect(attempts.filter((attempt) => attempt.authored_id === "after_resume")).toHaveLength(1);
         expect(resumedProgress).toContain(`agentflow: RUN      resume · from=failed · preserved=1 restarted=2 · workspace=${backend}`);
@@ -2055,6 +2056,74 @@ process.exit(0);
             await rm(root, { recursive: true, force: true });
         }
     });
+    it("keeps approved launch config through latest, preview and repeated resume while recompiling edited defaults", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-cli-config-"));
+        try {
+            vi.stubEnv("AGENTFLOW_CODEX_CLI_BIN", await getSharedMockCodexCli());
+            vi.stubEnv("AGENTFLOW_RUNS_ROOT", join(root, "runs"));
+            vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+            const repo = join(root, "repo");
+            const graph = join(root, "graph.json");
+            const config = join(root, "launch.json");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const writeGraph = (format: string) => writeFile(graph, JSON.stringify({
+                version: "1", graph_id: "resume-config",
+                intent: { goal: "Process {{config.target.name}}.", acceptance_criteria: ["Pass the requested gate."] },
+                repos: { main: { path: "./repo" } },
+                profiles: { default: {}, supervisor: { harness: "codex-cli", sandbox: "read-only" } },
+                supervision: { profile: "supervisor", max_total_interventions: 0 },
+                config: { target: { name: "default", format }, labels: [] },
+                config_schema: { type: "object", required: ["customer"] },
+                graph: { type: "sequence", id: "root", steps: [{
+                    type: "check", check_kind: "deterministic", id: "gate", command: process.execPath,
+                    args: ["-e", "const fs=require('node:fs'); fs.writeFileSync('observed', JSON.stringify(process.argv.slice(1))); process.exit(fs.existsSync('ready') ? 0 : 1)",
+                        "{{config.target.name}}", "{{config.target.format}}", "{{config.customer}}", "{{config.labels}}"]
+                }] }
+            }));
+            await writeGraph("first");
+            await writeFile(config, JSON.stringify({ customer: "alpha", target: { name: "file" }, unused: "private-note" }));
+            const flags = ["--graph", graph, "--config-file", "launch.json", "--config", "target.name=approved", "--config", 'labels=["x","y"]'];
+            const validation = await executeCli(["validate", ...flags, "--show-compiled"], root);
+            expect(validation.exitCode).toBe(0);
+            const validated = JSON.parse(validation.stdout);
+            expect(validated.next_steps.run).toContain("Reuse the same --config-file and --config");
+            expect(validated.next_steps.run).not.toContain("approved");
+            expect(validation.stdout).not.toContain("private-note");
+            expect(validated.compiled_graph.intent.goal).toBe("Process approved.");
+
+            const launched = JSON.parse((await executeCli(["run", ...flags], root)).stdout);
+            expect(launched.status).toBe("failed");
+            const observed = async () => JSON.parse(await readFile(join(repo, "observed"), "utf8"));
+            expect(await observed()).toEqual(["approved", "first", "alpha", '["x","y"]']);
+            await rm(config);
+            await writeGraph("updated");
+            const listing = await executeCli(["runs", "list", "--graph", graph], root);
+            expect(JSON.parse(listing.stdout).runs.map((run: { run_id: string }) => run.run_id)).toEqual([launched.run_id]);
+            const resume = ["resume", "--run-root", launched.run_root];
+            expect((await executeCli([...resume, "--dry-run"], root)).exitCode).toBe(0);
+            const again = await executeCli(["resume", "--graph", graph, "--latest"], root);
+            expect(JSON.parse(again.stdout).run_root).toBe(launched.run_root);
+            expect(await observed()).toEqual(["approved", "updated", "alpha", '["x","y"]']);
+
+            const saved = join(launched.run_root, "authored_graph.json");
+            const intact = await readFile(saved, "utf8");
+            const modified = JSON.parse(intact);
+            modified.config.target.name = "substituted";
+            await writeFile(saved, JSON.stringify(modified));
+            await writeFile(join(repo, "ready"), "");
+            const refused = await executeCli(resume, root);
+            expect(refused.exitCode).toBe(1);
+            expect(JSON.parse(refused.stdout).message).toContain("Cannot verify the original graph config overrides");
+            await writeFile(saved, intact);
+            const finished = await executeCli(resume, root);
+            expect(finished.exitCode).toBe(0);
+            expect(await observed()).toEqual(["approved", "updated", "alpha", '["x","y"]']);
+        } finally {
+            vi.unstubAllEnvs();
+            await rm(root, { recursive: true, force: true });
+        }
+    }, 60000);
     it("recompiles the original graph on resume and invalidates changed passed work", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-cli-resume-recompile-"));
         const repoDir = join(tempRoot, "repo");
@@ -2143,7 +2212,7 @@ process.exit(0);
         expect(resumedPayload.restarted_node_count).toBe(3);
         expect(await readFile(join(repoDir, "seed.txt"), "utf8")).toBe("seed-updated\n");
         expect(await readFile(join(repoDir, "done.txt"), "utf8")).toBe("seed-updated\n");
-        expect(attempts.filter((attempt) => attempt.authored_id === "write_seed")).toHaveLength(3);
+        expect(attempts.filter((attempt) => attempt.authored_id === "write_seed")).toHaveLength(2);
         expect(attempts.filter((attempt) => attempt.authored_id === "gate_resume")).toHaveLength(3);
         expect(attempts.filter((attempt) => attempt.authored_id === "after_resume")).toHaveLength(1);
         await rm(tempRoot, { recursive: true, force: true });
@@ -2296,7 +2365,7 @@ process.exit(0);
         expect(await readFile(join(repoDir, "loop.txt"), "utf8")).toBe("seed-updated\n");
         expect(await readFile(join(repoDir, "done.txt"), "utf8")).toBe("seed-updated\n");
         expect(attempts.filter((attempt) => attempt.authored_id === "write_seed")).toHaveLength(2);
-        expect(attempts.filter((attempt) => attempt.authored_id === "prepare_loop_output")).toHaveLength(3);
+        expect(attempts.filter((attempt) => attempt.authored_id === "prepare_loop_output")).toHaveLength(2);
         expect(attempts.filter((attempt) => attempt.authored_id === "verify_loop")).toHaveLength(2);
         expect(attempts.filter((attempt) => attempt.authored_id === "gate_resume")).toHaveLength(3);
         expect(attempts.filter((attempt) => attempt.authored_id === "finalize")).toHaveLength(1);
@@ -2500,7 +2569,7 @@ process.exit(0);
         expect(await readFile(join(repoDir, "loop.txt"), "utf8")).toBe("seed-updated\n");
         expect(await readFile(join(repoDir, "done.txt"), "utf8")).toBe("seed-updated\n");
         expect(attempts.filter((attempt) => attempt.authored_id === "write_seed")).toHaveLength(1);
-        expect(attempts.filter((attempt) => attempt.authored_id === "prepare_loop_output")).toHaveLength(3);
+        expect(attempts.filter((attempt) => attempt.authored_id === "prepare_loop_output")).toHaveLength(2);
         expect(attempts.filter((attempt) => attempt.authored_id === "verify_loop")).toHaveLength(2);
         expect(attempts.filter((attempt) => attempt.authored_id === "gate_resume")).toHaveLength(3);
         expect(attempts.filter((attempt) => attempt.authored_id === "finalize")).toHaveLength(1);

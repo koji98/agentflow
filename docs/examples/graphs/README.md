@@ -14,7 +14,16 @@ The examples live under `docs/examples/graphs/`, so graphs that target this repo
 }
 ```
 
-Included examples:
+For an unattended handoff, start with [the ledger project](ledger-project.graph.json). One worker owns implementation, tests and usage instructions in a Git worktree. Two repeatable checks run its tests and independently exercise the user's command. The supervisor compares the final result to the graph, including error handling and the scope of changes. The graph uses the installed Codex model by default. Choose a supported model on both profiles before launch.
+
+```bash
+agentflow validate --strict --graph docs/examples/graphs/ledger-project.graph.json
+agentflow run --graph docs/examples/graphs/ledger-project.graph.json
+```
+
+The [opt-in live regression scenario](../../technical/codex-permissions.md#test-a-handoff) exercises the same handoff shape with a deliberately introduced defect in a disposable repository.
+
+Other examples
 
 - `fake-plan.json`: small read-only primitive graph.
 - `feature-showcase.json`: primitive graph covering profiles, parallelism, repeat, checks, artifacts, and delivery.

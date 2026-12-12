@@ -10,9 +10,13 @@ import { getHarnessCapabilities } from "../../src/graph/harness_capabilities.js"
 import { normalizeAuthoredGraphDocument } from "../../src/graph/normalize.js";
 import { resolveLaunchConfig } from "../../src/graph/profiles.js";
 import { resolveExecutionRuntimeCompletionPacketPath } from "../../src/artifacts/paths.js";
-import { runCompiledGraph } from "../../src/runtime/core/engine.js";
+import { RunWriteLock } from "../../src/artifacts/owner.js";
+import { readExecutionManifest } from "../../src/artifacts/reader.js";
+import { resumeCompiledGraph, runCompiledGraph } from "../../src/runtime/core/engine.js";
+import { createResumedRuntimeSession } from "../../src/runtime/resume.js";
+import { resumeWorkspaceFromManifest } from "../../src/runtime/workspace/resume.js";
 import type { AgentInvocation, HarnessAdapter } from "../../src/runtime/harness/types.js";
-import { markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
+import { markInvocationRuntimeReady, projectCoverage } from "../helpers/agentflow-runtime.js";
 import { createPassingDeliveryHarness } from "../helpers/delivery-curation.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
 const execFileAsync = promisify(execFile);
@@ -66,6 +70,7 @@ function buildHarness(override?: (invocation: AgentInvocation) => Promise<Awaite
                     JSON.stringify({
                         passed: true,
                         summary: "Private managed helper output is sufficient for the lowered node contract.",
+                        ...projectCoverage(invocation),
                         findings: []
                     }),
                     "```"
@@ -364,6 +369,132 @@ describe("managed supervision monitoring", () => {
         } finally {
             await rm(root, { recursive: true, force: true });
         }
+    });
+    it("regrades every deep-work criterion against the supervised repair in the exhausted cycle", async () => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-repaired-scorecard-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = compileGraph({
+                version: "1", graph_id: "repaired-scorecard", repos: { main: { path: "." } },
+                defaults: { workspace_backend: "inplace" },
+                supervision: { profile: "supervisor", max_total_interventions: 1 },
+                profiles: { default: { harness: "codex-cli", sandbox: "workspace-write" } },
+                graph: { type: "sequence", id: "root", steps: [{
+                    type: "pattern_deep_work", id: "export_report", runtime: { repo: "main" },
+                    completion: { max_cycles: 1, pass_threshold: 1, criteria: [
+                        { id: "compatibility", kind: "command", command: "test -f README.md", required: true, weight: 0.5 },
+                        { id: "report", kind: "command", command: "test -f report-ready", required: true, weight: 0.5 }
+                    ] }
+                }] }
+            });
+            const harness = buildHarness(async invocation => {
+                if (invocation.managedPrompt?.phase === "execute" && invocation.supervisorRecoveryEnvelope) {
+                    await writeFile(join(repo, "report-ready"), "ready\n");
+                }
+                return undefined;
+            });
+            const run = await runCompiledGraph({
+                run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness }
+            });
+            expect(run.outcome).toBe("passed");
+            const criteria = run.attempts.filter(attempt => attempt.authored_id.includes("__criterion_"));
+            expect(criteria).toHaveLength(4);
+            expect(criteria.every(attempt => attempt.iteration_index === 1)).toBe(true);
+            const gates = run.attempts.filter(attempt => attempt.authored_id.endsWith("__completion_gate"));
+            expect(gates.map(attempt => attempt.outcome)).toEqual(["failed", "passed"]);
+        } finally { await rm(root, { recursive: true, force: true }); }
+    });
+    it.each(["repair", "interrupted", "regression", "downstream exec"])("bounds final project repair for Deep Work (%s)", async mode => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-deep-project-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const criterion = "The report contains both sections.";
+            const repairable = mode !== "downstream exec";
+            const accepted = repairable && mode !== "regression";
+            const graph = compileGraph({
+                version: "1", graph_id: "deep-project", repos: { main: { path: "." } },
+                intent: { goal: "Publish the report.", acceptance_criteria: [criterion] },
+                defaults: { workspace_backend: "inplace" },
+                supervision: { profile: "supervisor", max_total_interventions: 1 },
+                profiles: { default: { harness: "codex-cli", sandbox: "workspace-write" } },
+                graph: { type: "sequence", id: "root", steps: [{
+                    type: "pattern_deep_work", id: "publish_report", runtime: { repo: "main" },
+                    completion: { max_cycles: 1, pass_threshold: 1, criteria: [
+                        { id: "exists", kind: "command", command: "test -f report", required: true, weight: 0.5 },
+                        { id: "nonempty", kind: "command", command: "test -s report", required: true, weight: 0.5 }
+                    ] }
+                }, { type: "check", id: "inspect", check_kind: "deterministic", command: "true" },
+                ...(!repairable ? [{ type: "exec" as const, id: "send", command: "true" }] : [])] }
+            });
+            const owner = graph.nodes.find(node => node.managed_prompt?.phase === "execute")!;
+            const targets: string[][] = [];
+            const harness = buildHarness(async invocation => {
+                const report = join(repo, "report");
+                if (invocation.managedPrompt?.phase === "execute") {
+                    const repaired = mode === "regression" ? "" : "first and second";
+                    await writeFile(report, invocation.supervisorRecoveryEnvelope ? repaired : "first");
+                }
+                if (!invocation.executionId.startsWith("project-review-")) return;
+                const index = JSON.parse(await readFile(invocation.contextPacketPath, "utf8"));
+                targets.push(index.acceptance.repair_targets);
+                if (await readFile(report, "utf8") === "first") {
+                    return harnessOk(invocation, JSON.stringify({
+                        passed: false, summary: "Missing the second section.", repair_node: owner.compiled_id,
+                        findings: [{ severity: "blocker", category: "incorrect_output", evidence: "Only the first section exists.",
+                            recommendation: "Restore the second section.",
+                            witness: { criterion, input: "report", expected: "first and second", observed: "first" } }]
+                    }));
+                }
+                return harnessOk(invocation, JSON.stringify({
+                    passed: true, summary: "Both sections are present.", ...projectCoverage(invocation), findings: [],
+                    rechecks: [{ id: "W1", input: "report", status: "satisfied", observed: "Both sections are present.",
+                        evidence: "The report contains first and second." }]
+                }));
+            });
+            const options = { run_root: join(root, "run"), compiled_graph: graph, repo_sources: { main: repo },
+                harnesses: { "codex-cli": harness } };
+            const controller = new AbortController();
+            let run = await runCompiledGraph({ ...options, signal: controller.signal, on_event: event => {
+                if (event.type === "supervisor.retry_scheduled" && mode === "interrupted") controller.abort();
+            } });
+            if (mode === "interrupted") {
+                expect(run.outcome).toBe("canceled");
+                const manifest = await readExecutionManifest(run.run_root);
+                const resumed = await createResumedRuntimeSession({
+                    run_root: run.run_root, graph, prior_graph: graph, manifest,
+                    prior_state: run.state, attempts: run.attempts, events: run.events
+                });
+                using lock = await RunWriteLock.tryAcquire(run.run_root);
+                run = await resumeCompiledGraph({
+                    ...options, resumed_session: resumed.session, previous_status: "canceled", prior_events: run.events,
+                    workspace: await resumeWorkspaceFromManifest(manifest, run.run_root),
+                    preserved_node_count: resumed.preserved_node_count, restarted_node_count: resumed.restarted_node_count
+                }, lock!);
+            }
+            expect(targets).toHaveLength(accepted ? 2 : 1);
+            for (const ids of targets) expect(ids).toEqual(repairable ? [owner.compiled_id] : []);
+            expect(run.outcome).toBe(accepted ? "passed" : "failed");
+            expect(run.state.supervisor.intervention_count).toBe(repairable ? 1 : 0);
+            expect(run.state.supervisor.budget_remaining.max_total_interventions).toBe(repairable ? 0 : 1);
+            expect(run.events.filter(event => event.type === "repeat.iteration.started")).toHaveLength(1);
+            for (const node of graph.nodes) {
+                const starts = run.events.filter(event => event.type === "node.started" && event.compiled_id === node.compiled_id);
+                const rerun = node.repeat_scope_id ? repairable && node.managed_prompt?.phase !== "plan" : accepted;
+                expect(starts, node.authored_id).toHaveLength(rerun ? 2 : 1);
+                if (node.repeat_scope_id) expect(starts.every(event => event.iteration_index === 1)).toBe(true);
+            }
+            if (accepted) {
+                const publication = run.attempts.filter(a => a.authored_id === "publish_report").at(-1)!;
+                const packet = JSON.parse(await readFile(publication.artifacts.packet!, "utf8"));
+                expect(packet.work_notes_path).toBe(run.attempts.filter(a => a.compiled_id === owner.compiled_id).at(-1)!.artifacts.work_notes);
+                expect(packet.completion_scorecard_path).toBe(run.attempts.filter(a => a.authored_id.endsWith("__completion_gate")).at(-1)!.artifacts.completion_scorecard);
+            }
+        } finally { await rm(root, { recursive: true, force: true }); }
     });
     it("emits managed completion evidence and invokes supervisor when a deep-work loop exhausts", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-managed-supervision-"));

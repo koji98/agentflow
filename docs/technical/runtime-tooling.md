@@ -95,13 +95,33 @@ Codex read-only and workspace launches use the `agentflow_judge_permissions` per
 
 In Cursor isolated mode, Agentflow creates a generated `CURSOR_CONFIG_DIR`, writes the Agentflow workspace and sandbox permissions, then merges declared `cursor.config` and `cursor.permissions`. Cursor `inherit_user` cannot combine with declared `cursor.config` or `cursor.permissions` because Agentflow would have no generated config file to merge into.
 
-If Cursor reports that sandbox mode is enabled but unavailable on the host, the Cursor harness treats it as a transient launch failure once: it waits 7 minutes and retries the same launch command. If the retry still fails, Agentflow records a trusted harness configuration failure, not an agent-recoverable task failure. The supervisor must not keep retrying the same node or silently disable sandboxing. Disable Cursor sandboxing only through the authored launch profile, for example by choosing a profile whose authority intentionally maps to disabled sandbox behavior.
+If Cursor reports that sandbox mode is enabled but unavailable on the host, the Cursor harness can wait seven minutes and retry the same launch command once within the original deadline. If the deadline leaves too little time or the retry still fails, the supervisor treats the configuration error as terminal. The authored launch profile controls sandbox permissions.
 
 `isolation: "inherit_user"` is the normal worker parity mode. Codex runs keep the user's `CODEX_HOME`; Cursor runs keep the user's `CURSOR_CONFIG_DIR` and ambient CLI config. Agentflow still supplies required workspace, sandbox, output, context, runtime CLI, and plugin-tool environment. Use `isolation: "isolated"` when reproducibility is more important than native harness parity.
 
 Verifier, AI-check, supervisor-evidence, and delivery-curator invocations always force isolated no-external-tool harness config, even if their profile asks to inherit user config. Codex trust checks keep only the profile's explicit network choice; other native config remains isolated. Those prompts are runtime trust checks, not worker capability nodes.
 
-Primitive worker attempts record native harness metadata when the CLI exposes it, including session or chat ids. Agentflow treats those ids as audit/debug evidence only. Retries start a fresh native harness session and continue from Agentflow-owned evidence: `events.jsonl`, artifacts, milestones, attempt memory, supervisor recovery decisions, and `af orient`.
+## Worker lifecycle
+
+Worker processes stream native events through `codex exec --json` or Cursor's `--output-format stream-json`. Agentflow keeps progress diagnostics separate from the final response and captures the session ID when available. Codex item activity, Cursor messages, thinking or tool activity, and the execution's milestone ledger reset the idle timer. Diagnostic stderr and connection retries alone cannot keep a stalled attempt alive. The compiled agent policy exposes three limits.
+
+| Limit | Default | Applies to |
+| --- | --- | --- |
+| `idle_timeout_sec` | 1 hour | Worker waiting for progress |
+| `command_idle_timeout_sec` | 6 hours | Worker with an outstanding shell command, including silent tests |
+| `timeout_sec` | 72 hours | Worker wall time, even when activity continues |
+
+Codex also treats an active loop as stalled when at least twelve consecutive commands produce the identical failing command, exit code and output across the full idle window. A different result, successful command, edit or tool operation breaks the streak. Deliberate polling should use a bounded wait with an explicit finish condition.
+
+Other tasks have separate limits. AI checks, outcome verification calls and artifact repairs have ten minutes each. Supervisor evidence calls and delivery curation have five minutes per call. Helper work has thirty minutes. Deterministic checks and exec commands retain a six-hour limit, including command criteria in managed work lists.
+
+Live observers receive the diagnostic stream. The final worker stderr artifact retains the last 8 MiB and records how many bytes it omitted. Codex command events preserve the exit code, up to 2,048 characters of command text and the last 4,096 characters of output. The verifier selects up to ten recent completed commands for its evidence excerpt. A structured Codex model catalog rejection ends the attempt with `harness_configuration_unsupported` so an operator can select an accessible model before resuming.
+
+Timeout failures identify the expired limit. On POSIX the runtime starts harnesses, broker children, deterministic checks and exec commands in dedicated process groups. Cancellation and timeout signal the group and escalate to a forced stop after 500 ms. If the leader exits while another process holds output pipes open, the runtime allows five seconds for the pipes to drain before reporting failure. Each group has an independent guard listening on a private pipe. Unexpected CLI death closes the pipe and triggers group termination even on SIGKILL. Normal completion disarms the guard. Processes that detach into another group can outlive the signal. Windows termination targets the direct child. Each broker runs helpers belonging to its own attempt and stops outstanding children before the worker returns.
+
+If a Codex worker emits a `turn.failed` stream disconnect, Agentflow can [resume the exact thread](https://learn.chatgpt.com/docs/non-interactive-mode#resume-a-non-interactive-session) inside the same attempt. The UUID must come from `thread.started`. An incomplete stream, an outstanding item, an answer file with content, a completed turn, cancellation or timeout prevents reconnection. Agentflow waits 500 ms and then 2 seconds for at most two continuations, preserving the workspace, permissions, environment, tool receipts, broker, wall deadline and isolated home. The continuation asks the worker to reconcile durable progress and avoid repeating external actions. The worker's native metadata records the continuation count. A different thread ID fails the attempt.
+
+Supervisor retries use fresh native sessions and continue from artifacts, milestones, attempt memory, supervisor recovery decisions and `af orient`. Run-level resume reconstructs work from the run root. Each new submission still passes through completion and verification.
 
 ## Generated Tool Directory
 

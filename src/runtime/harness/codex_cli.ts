@@ -1,13 +1,16 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { getHarnessCapabilities } from "../../graph/harness_capabilities.js";
 import { builtInCodexApprovalPolicy } from "../../graph/profiles.js";
-import { createProcessTerminationController } from "../process_control.js";
+import { createProcessTerminationController, useProcessGroup } from "../process_control.js";
 import { captureMcpReceipt, maxToolReceipts, type NativeToolReceipts } from "../verification/tool_receipts.js";
+import { harnessDiagnostics } from "./diagnostics.js";
 import { startSpawnBroker } from "./spawn_broker.js";
 import {
   buildCodexPermissionArgs,
@@ -52,6 +55,7 @@ function isTrustCheckPrompt(invocation: AgentInvocation): boolean {
     invocation.promptKind === "ai_check" ||
     invocation.promptKind === "outcome_verification" ||
     invocation.promptKind === "supervisor_evidence" ||
+    invocation.promptKind === "project_diagnosis" ||
     invocation.promptKind === "delivery_curator"
   );
 }
@@ -245,7 +249,7 @@ function buildCodexArgs(
     pushAddDir(globalArgs, invocation.runtimeDir);
   }
   const commandArgs = ["exec", "--output-last-message", last_message_path];
-  const jsonEvents = invocation.promptKind === "agent" && Object.keys(harnessConfig.codex?.mcp_servers ?? {}).length > 0;
+  const jsonEvents = invocation.promptKind === "agent";
   if (jsonEvents) commandArgs.push("--json");
   if (harnessConfig.isolation === "isolated") {
     commandArgs.push("--ignore-user-config", "--ignore-rules");
@@ -288,10 +292,123 @@ function formatNativeHarnessMetadata(options: {
   };
 }
 
+interface CodexTurn {
+  threadId?: string;
+  completed: boolean;
+  inaccessibleModel?: boolean;
+  error?: string;
+  lastAssistantMessage?: string;
+  pendingItems: Set<string>;
+  repeatedFailure?: { digest: string; first: number; count: number };
+  incompleteStream: boolean;
+}
+
+function observeEvent(
+  line: string,
+  turn: CodexTurn,
+  receipts: NativeToolReceipts,
+  termination: ReturnType<typeof createProcessTerminationController>,
+  idleTimeoutSec?: number
+): string | undefined {
+  const event = parseJsonRecord(line);
+  if (!event || typeof event.type !== "string") {
+    turn.incompleteStream = true;
+    return "[codex-cli invalid JSON event]";
+  }
+  if (event.type === "thread.started" && typeof event.thread_id === "string") {
+    if (turn.threadId) turn.incompleteStream = true;
+    turn.threadId = event.thread_id;
+  }
+  if (event.type === "turn.completed") turn.completed = true;
+  if (event.type === "turn.failed") {
+    const message = (event.error as { message?: unknown } | undefined)?.message;
+    turn.error = typeof message === "string" && message ? message.slice(0, 1000) : "Codex turn failed.";
+    const response = typeof message === "string" ? parseJsonRecord(message) : undefined;
+    const error = response?.error as Record<string, unknown> | undefined;
+    turn.inaccessibleModel = response?.status === 400 && response.type === "error" &&
+      error?.type === "invalid_request_error" && error.code === "model_not_found" &&
+      error.subreason === "model_not_in_accessible_catalog";
+  }
+  const item = event.item as Record<string, unknown> | undefined;
+  if (event.type === "item.started" || event.type === "item.completed" || event.type === "item.updated") {
+    if (!item || typeof item.id !== "string") {
+      turn.incompleteStream = true;
+    } else {
+      const started = event.type !== "item.completed";
+      if (started) turn.pendingItems.add(item.id);
+      else turn.pendingItems.delete(item.id);
+      termination.progress(item.type === "command_execution" ? { id: item.id, started } : undefined);
+    }
+  }
+  if (event.type === "item.completed" && item?.type === "agent_message" && typeof item.text === "string") {
+    turn.lastAssistantMessage = item.text;
+  }
+  if (event.type === "item.completed" && item && !["command_execution", "agent_message", "reasoning"].includes(String(item.type))) {
+    delete turn.repeatedFailure;
+  }
+  if (item?.type === "mcp_tool_call") {
+    const receipt = event.type === "item.completed" && captureMcpReceipt(item);
+    if (!receipt) return;
+    if (receipts.calls.length < maxToolReceipts) receipts.calls.push(receipt);
+    else receipts.omitted++;
+    return JSON.stringify({ type: item.type, server: receipt.server, tool: receipt.tool, status: receipt.status });
+  }
+  if (item?.type === "command_execution") {
+    const command = typeof item.command === "string" ? item.command : "";
+    const output = typeof item.aggregated_output === "string" ? item.aggregated_output : "";
+    // Lively event streams can still be stuck. Only count consecutive, identical
+    // failures with no intervening successful command, tool or file edit.
+    if (event.type === "item.completed" && idleTimeoutSec) {
+      if (command && typeof item.exit_code === "number" && item.exit_code !== 0) {
+        const digest = createHash("sha256").update(JSON.stringify([command, item.exit_code, output])).digest("hex");
+        if (turn.repeatedFailure?.digest !== digest) {
+          turn.repeatedFailure = { digest, first: Date.now(), count: 1 };
+        } else {
+          const failure = turn.repeatedFailure;
+          failure.count++;
+          if (failure.count >= 12 && Date.now() - failure.first >= idleTimeoutSec * 1000) {
+            termination.requestStall(`Worker stalled after ${failure.count} identical command failures over at least ${idleTimeoutSec}s.`);
+          }
+        }
+      } else {
+        delete turn.repeatedFailure;
+      }
+    }
+    return JSON.stringify({
+      type: event.type,
+      item: {
+        type: item.type, id: item.id, status: item.status, exit_code: item.exit_code,
+        command: command.length > 2048 ? command.slice(0, 2048) + " [truncated]" : command,
+        aggregated_output: output.length > 4096 ? "[truncated]\n" + output.slice(-4096) : output
+      }
+    });
+  }
+  if (item && !["agent_message", "error"].includes(String(item.type))) {
+    return JSON.stringify({ type: event.type, item_type: item.type, status: item.status });
+  }
+  return line.length > 8192 ? line.slice(0, 8192) + " [truncated]" : line;
+}
+
+const continuationDelaysMs = [500, 2_000];
+const continuationPrompt = [
+  "Continue this same Agentflow attempt after a stream disconnect. Keep the original contract and permissions.",
+  "Reconcile progress against the workspace, published artifacts, af orient and milestone evidence before acting.",
+  "Preserve completed work. Never repeat an external action that succeeded or whose outcome is uncertain.",
+  "If the outcome is uncertain, inspect it without mutation and report any remaining uncertainty."
+].join("\n");
+
+function resumableThread(turn: CodexTurn): string | undefined {
+  if (turn.completed || turn.incompleteStream || turn.pendingItems.size || !turn.error) return;
+  if (!/^stream disconnected before completion(?:[:.]|$)/iu.test(turn.error)) return;
+  // Only a native thread.started UUID is a resume target. A response, diagnostic,
+  // tool result, or user-supplied thread name cannot select a session.
+  if (/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(turn.threadId ?? "")) return turn.threadId;
+}
+
 export function createCodexCliHarness(
   options: CodexCliHarnessOptions = {}
 ): HarnessAdapter {
-  const active_processes = new Map<string, () => void>();
+  const activeProcesses = new Map<string, AbortController>();
   const binary = resolveCliBinary(options.binary, "AGENTFLOW_CODEX_CLI_BIN", "codex");
 
   return {
@@ -331,163 +448,121 @@ export function createCodexCliHarness(
         return { status: "canceled", exitCode: 1, ...(warning ? { stderr: warning } : {}) };
       }
       const spawnBroker = startSpawnBroker(invocation, { [codexNetworkAccessEnv]: String(networkAccess) });
-
-      return new Promise<HarnessResult>((resolve, reject) => {
-        const child = spawn(binary, args, {
+      const controller = new AbortController();
+      const signal = invocation.signal ? AbortSignal.any([controller.signal, invocation.signal]) : controller.signal;
+      activeProcesses.set(invocation.executionId, controller);
+      const deadline = invocation.timeoutSec > 0 ? Date.now() + invocation.timeoutSec * 1000 : Infinity;
+      const env = buildCodexSpawnEnv(invocation, networkAccess, codexHome?.path);
+      const stdoutChunks: Buffer[] = [];
+      const diagnostics = harnessDiagnostics(invocation);
+      const writeStdout = (chunk: Buffer) => {
+        stdoutChunks.push(chunk);
+        invocation.onStdoutChunk?.(chunk.toString("utf8"));
+      };
+      const receipts: NativeToolReceipts = {
+        runId: invocation.runId, executionId: invocation.executionId, calls: [], omitted: 0
+      };
+      const runTurn = async (threadId?: string) => {
+        const turn: CodexTurn = { completed: false, pendingItems: new Set(), incompleteStream: false };
+        const launchArgs = threadId ? [...args.slice(0, -1), "resume", threadId, "-"] : args;
+        const child = spawn(binary, launchArgs, {
           cwd: invocation.repoPath,
-          env: buildCodexSpawnEnv(invocation, networkAccess, codexHome?.path),
+          detached: useProcessGroup,
+          env,
           stdio: ["pipe", "pipe", "pipe"]
         });
-        const stdoutChunks: Buffer[] = [];
-        const stderrChunks: Buffer[] = [];
-        const termination = createProcessTerminationController(child);
-        active_processes.set(invocation.executionId, () => termination.requestCancel());
-        const timeout =
-          invocation.timeoutSec > 0
-            ? setTimeout(() => {
-                termination.requestTimeout();
-              }, invocation.timeoutSec * 1000)
-            : undefined;
-        const onAbort = () => {
-          termination.requestCancel();
-        };
-
-        invocation.signal?.addEventListener("abort", onAbort, { once: true });
-        const writeStdout = (chunk: Buffer) => {
-          stdoutChunks.push(chunk);
-          invocation.onStdoutChunk?.(chunk.toString("utf8"));
-        };
-        const writeStderr = (chunk: Buffer) => {
-          stderrChunks.push(chunk);
-          invocation.onStderrChunk?.(chunk.toString("utf8"));
-        };
-        const receipts: NativeToolReceipts = {
-          runId: invocation.runId, executionId: invocation.executionId, calls: [], omitted: 0
-        };
-        let threadId: string | undefined;
-        let lastAssistantMessage: string | undefined;
-        let turnCompleted = false;
-        let turnError: string | undefined;
+        const termination = createProcessTerminationController(child, {
+          ...invocation, signal, timeoutSec: Number.isFinite(deadline) ? Math.max(1, deadline - Date.now()) / 1000 : 0
+        });
         if (jsonEvents) {
-          // Keep diagnostics separate from the final answer. Strip raw MCP payloads
-          // before any chunk reaches live observers or the persisted transcript.
-          createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
-            const event = parseJsonRecord(line);
-            if (!event) {
-              writeStderr(Buffer.from("[codex-cli invalid JSON event]\n"));
-              return;
+          // Strip raw MCP payloads before any event reaches observers or logs.
+          createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", line => {
+            const diagnostic = observeEvent(line, turn, receipts, termination, invocation.idleTimeoutSec);
+            if (threadId && turn.threadId && turn.threadId !== threadId) {
+              turn.error = "Codex resumed a different thread.";
+              termination.requestCancel();
             }
-            if (event.type === "thread.started" && typeof event.thread_id === "string") threadId = event.thread_id;
-            if (event.type === "turn.completed") turnCompleted = true;
-            if (event.type === "turn.failed") {
-              const message = (event.error as { message?: unknown } | undefined)?.message;
-              if (typeof message === "string") turnError = message.slice(0, 1000);
-            }
-            const item = event.item as Record<string, unknown> | undefined;
-            if (event.type === "item.completed") {
-              lastAssistantMessage = item?.type === "agent_message" && typeof item.text === "string" ? item.text : undefined;
-            }
-            if (item?.type === "mcp_tool_call") {
-              const receipt = event.type === "item.completed" && captureMcpReceipt(item);
-              if (!receipt) return;
-              if (receipts.calls.length < maxToolReceipts) receipts.calls.push(receipt);
-              else receipts.omitted++;
-              line = JSON.stringify({ type: item.type, server: receipt.server, tool: receipt.tool, status: receipt.status });
-            } else if (item && !["agent_message", "command_execution", "error"].includes(String(item.type))) {
-              line = JSON.stringify({ type: event.type, item_type: item.type, status: item.status });
-            }
-            writeStderr(Buffer.from((line.length > 8192 ? line.slice(0, 8192) + " [truncated]" : line) + "\n"));
+            if (diagnostic) diagnostics.write(Buffer.from(diagnostic + "\n"));
           });
         } else {
           child.stdout.on("data", writeStdout);
         }
-        child.stderr.on("data", writeStderr);
-        child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-          stderrChunks.push(Buffer.from(`\n[codex-cli stdin error] ${error.message}\n`));
-        });
-        child.on("error", (error) => {
-          if (timeout) {
-            clearTimeout(timeout);
-          }
-
-          termination.dispose();
-          spawnBroker.stop();
-          void cleanupIsolatedCodexHome(codexHome);
-          invocation.signal?.removeEventListener("abort", onAbort);
-          active_processes.delete(invocation.executionId);
-          reject(
-            normalizeHarnessLaunchError(
-              error,
-              "codex-cli",
-              binary,
-              "AGENTFLOW_CODEX_CLI_BIN"
-            )
-          );
-        });
-        child.on("close", async (code) => {
-          if (timeout) {
-            clearTimeout(timeout);
-          }
-
-          termination.dispose();
-          spawnBroker.stop();
-          const cleanupWarning = await cleanupIsolatedCodexHome(codexHome);
-          invocation.signal?.removeEventListener("abort", onAbort);
-          active_processes.delete(invocation.executionId);
-          const stderr = [
-            Buffer.concat(stderrChunks).toString("utf8"),
-            cleanupWarning
-          ].filter(Boolean).join("\n");
-          let last_message: string | undefined;
-
-          try {
-            last_message = await readFile(last_message_path, "utf8");
-          } catch {
-            last_message = undefined;
-          }
-
-          if (!last_message && turnCompleted) last_message = lastAssistantMessage;
-          if (jsonEvents && last_message) writeStdout(Buffer.from(last_message));
-          const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-          const output_json = parseJsonRecord(last_message) ?? parseJsonRecord(stdout);
-          const stdout_json = parseJsonRecord(stdout);
-          const nativeSessionId = threadId ?? extractNativeSessionId(output_json, stdout_json);
-
-          resolve({
-            ...(receipts.calls.length ? { toolReceipts: receipts } : {}),
-            status:
-              termination.state.canceled
-                ? "canceled"
-                : code === 0 && !termination.state.timed_out
-                  ? "passed"
-                  : "failed",
-            exitCode: typeof code === "number" ? code : 1,
-            ...(stdout ? { stdout } : {}),
-            ...(stderr ? { stderr } : {}),
-            metadata: {
-              ...(turnError ? { error: turnError } : {}),
-              binary,
-              args,
-              native_harness: formatNativeHarnessMetadata({
-                harnessConfig,
-                sessionId: nativeSessionId
-              }),
-              timed_out: termination.state.timed_out,
-              force_killed: termination.state.force_killed
-            },
-            transcript: {
-              last_message_path,
-              ...(last_message ? { last_message } : {})
-            },
-            ...(output_json ? { outputJson: output_json } : {})
+        child.stderr.on("data", diagnostics.write);
+        child.stdin.on("error", error => diagnostics.write(Buffer.from(`\n[codex-cli stdin error] ${error.message}\n`)));
+        try {
+          const code = await new Promise<number | null>((resolve, reject) => {
+            child.once("error", error => reject(normalizeHarnessLaunchError(error, "codex-cli", binary, "AGENTFLOW_CODEX_CLI_BIN")));
+            child.once("close", resolve);
+            child.stdin.end(threadId ? continuationPrompt : prompt);
           });
-        });
+          if (threadId && turn.threadId !== threadId) turn.error = "Codex could not confirm the original thread.";
+          if (code === 0 && turn.threadId && !turn.completed && !turn.error) {
+            turn.error = "Codex closed the worker stream before confirming turn completion.";
+          }
+          const answer = await readFile(last_message_path, "utf8").catch(() => undefined);
+          return { turn, code, answer, state: termination.state };
+        } finally {
+          termination.dispose();
+        }
+      };
 
-        child.stdin.end(prompt);
-      });
+      let result;
+      let continuations = 0;
+      try {
+        result = await runTurn();
+        for (const delayMs of continuationDelaysMs) {
+          const threadId = resumableThread(result.turn);
+          if (!threadId || signal.aborted || result.state.timed_out || result.state.canceled ||
+              result.answer || Date.now() + delayMs >= deadline) break;
+          diagnostics.write(Buffer.from(`[codex-cli] Resuming interrupted worker thread ${threadId} in ${delayMs}ms.\n`));
+          await delay(delayMs, undefined, { signal }).catch(error => {
+            if (!signal.aborted) throw error;
+          });
+          if (signal.aborted || Date.now() >= deadline) break;
+          continuations++;
+          result = await runTurn(threadId);
+        }
+      } finally {
+        activeProcesses.delete(invocation.executionId);
+        await spawnBroker.stop();
+        const warning = await cleanupIsolatedCodexHome(codexHome);
+        if (warning) diagnostics.write(Buffer.from("\n" + warning));
+      }
+      const { turn, code, answer, state } = result;
+      const last_message = answer || (turn.completed ? turn.lastAssistantMessage : undefined);
+      if (jsonEvents && last_message) writeStdout(Buffer.from(last_message));
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = diagnostics.text();
+      const outputJson = parseJsonRecord(last_message) ?? parseJsonRecord(stdout);
+      const nativeSessionId = turn.threadId ?? extractNativeSessionId(outputJson, parseJsonRecord(stdout));
+      const passed = code === 0 && !turn.error && !state.timed_out && !state.canceled;
+      return {
+        ...(receipts.calls.length ? { toolReceipts: receipts } : {}),
+        status: signal.aborted ? "canceled" : passed ? "passed" : "failed",
+        exitCode: code ?? 1,
+        ...(stdout ? { stdout } : {}),
+        ...(stderr ? { stderr } : {}),
+        metadata: {
+          ...(turn.error ? { error: turn.error } : {}),
+          ...(turn.inaccessibleModel ? {
+            failure_code: "harness_configuration_unsupported",
+            failure_details: { harness: "codex-cli", model: invocation.model, reason: "model_not_in_accessible_catalog" },
+            error: `Codex cannot access model "${invocation.model ?? "auto"}". Select an available model in the graph profile before resuming.`
+          } : {}),
+          binary,
+          args,
+          native_harness: {
+            ...formatNativeHarnessMetadata({ harnessConfig, sessionId: nativeSessionId }),
+            ...(continuations ? { continuations } : {})
+          },
+          ...state
+        },
+        transcript: { last_message_path, ...(last_message ? { last_message } : {}) },
+        ...(outputJson ? { outputJson } : {})
+      };
     },
     async cancel(executionId: string): Promise<void> {
-      active_processes.get(executionId)?.();
+      activeProcesses.get(executionId)?.abort();
     }
   };
 }

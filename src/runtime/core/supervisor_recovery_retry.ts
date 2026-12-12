@@ -29,6 +29,7 @@ function summarizeError(error: unknown): string {
 
 export async function runSupervisorRecoveryCycleWithBackoff<T>(options: {
   maxAttempts: number;
+  signal?: AbortSignal | undefined;
   run: () => Promise<T>;
   delayForAttempt: (failedAttempt: number) => number;
   sleep: (delayMs: number) => Promise<void>;
@@ -41,6 +42,7 @@ export async function runSupervisorRecoveryCycleWithBackoff<T>(options: {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
+      options.signal?.throwIfAborted();
       return {
         status: "passed",
         value: await options.run(),
@@ -52,7 +54,7 @@ export async function runSupervisorRecoveryCycleWithBackoff<T>(options: {
       const summary = summarizeError(error);
       errors.push(summary);
 
-      if (attempt >= maxAttempts) {
+      if (attempt >= maxAttempts || options.signal?.aborted) {
         return {
           status: "failed",
           attempts: attempt,
