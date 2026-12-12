@@ -39,6 +39,7 @@ import {
   type ContextDiscoveryCache
 } from "./provenance.js";
 import { RuntimeFailureError } from "../failure.js";
+import { changedArtifact } from "../workspace/fingerprint.js";
 import { renderAttemptEvidenceMarkdown } from "../attempt_evidence.js";
 import {
   globPatternToRegExp,
@@ -986,6 +987,13 @@ async function materializeArtifactContext(
     });
   }
 
+  if (selected.status === "passed" && await changedArtifact(selected, reference.artifact)) {
+    throw contextFailure("unresolved_context", `Artifact "${reference.ref}" changed or disappeared after its producer passed.`, {
+      node: reference.node,
+      artifact: reference.artifact,
+      execution_id: selected.execution_id
+    });
+  }
   const contents = await readFile(sourcePath);
   const key = reference.name;
   appendPointerItem(

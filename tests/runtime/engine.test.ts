@@ -27,7 +27,7 @@ import type { DeliverySourcePacket } from "../../src/runtime/delivery/curation.j
 import { createCodexCliHarness } from "../../src/runtime/harness/codex_cli.js";
 import { renderHarnessPrompt, type HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { evaluateGraphReadiness } from "../../src/runtime/readiness.js";
-import { markExecutorRuntimeReady, markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
+import { markExecutorRuntimeReady, markInvocationRuntimeReady, projectCoverage } from "../helpers/agentflow-runtime.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
 const execFileAsync = promisify(execFile);
 async function initGitRepo(repoDir: string): Promise<void> {
@@ -113,11 +113,12 @@ async function pathExists(path: string): Promise<boolean> {
         return false;
     }
 }
-const PASSING_VERIFIER_JSON = [
+const passingVerifierJson = (invocation: Parameters<HarnessAdapter["run"]>[0]) => [
     "```json",
     JSON.stringify({
         passed: true,
         summary: "Test verifier accepts all agent outputs.",
+        ...projectCoverage(invocation),
         findings: [],
         blockers: []
     }, null, 2),
@@ -129,7 +130,7 @@ function createHarness(kind: HarnessAdapter["kind"], run: HarnessAdapter["run"],
             return {
                 status: "passed",
                 exitCode: 0,
-                transcript: { last_message: PASSING_VERIFIER_JSON }
+                transcript: { last_message: passingVerifierJson(invocation) }
             };
         }
         if (invocation.promptKind === "delivery_curator") {
@@ -465,7 +466,7 @@ describe("runtime engine", () => {
         await expect(access((angleAttempt?.metadata.ephemeral_investigation_workspace as { workspace_path: string }).workspace_path)).rejects.toThrow();
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("repairs an upstream worker when a downstream check is the failed symptom", async () => {
+    it("rechecks intermediate gates before retrying the failed check after an upstream repair", async () => {
         const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-causal-supervisor-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run");
@@ -507,6 +508,12 @@ describe("runtime engine", () => {
                                 description: "Implementation summary."
                             }
                         }
+                    },
+                    {
+                        type: "check",
+                        id: "exists",
+                        check_kind: "deterministic",
+                        command: "placeholder"
                     },
                     {
                         type: "check",
@@ -558,9 +565,9 @@ describe("runtime engine", () => {
                     await markExecutorRuntimeReady(context, result);
                     return result;
                 },
-                check: async ({ workspace_path }) => {
+                check: async ({ workspace_path, node }) => {
                     const value = await readFile(join(workspace_path, "result.txt"), "utf8").catch(() => "");
-                    const passed = value.trim() === "ok";
+                    const passed = node.authored_id === "exists" ? value.length > 0 : value.trim() === "ok";
                     return {
                         status: passed ? "passed" : "failed",
                         outcome: passed ? "passed" : "failed",
@@ -577,8 +584,11 @@ describe("runtime engine", () => {
             }
         });
         expect(run.outcome).toBe("passed");
-        expect(run.attempts.filter((attempt) => attempt.authored_id === "implement")).toHaveLength(2);
-        expect(run.attempts.filter((attempt) => attempt.authored_id === "validate")).toHaveLength(2);
+        expect(run.events.filter(event => event.type === "node.started").map(event => event.compiled_id)).toEqual([
+            "root__implement", "root__exists", "root__validate", "root__implement", "root__exists", "root__validate"
+        ]);
+        expect(run.events.find(event => event.type === "supervisor.retry_scheduled")?.payload)
+            .toMatchObject({ invalidated_checks: ["root__exists"] });
         expect(run.events.map((event) => event.type)).toEqual(expect.arrayContaining([
             "supervisor.intervention.completed",
             "supervisor.retry_scheduled",
@@ -1915,7 +1925,7 @@ describe("runtime engine", () => {
                     harness: "codex-cli"
                 },
                 supervisor: {
-                    harness: "cursor-cli",
+                    harness: "codex-cli",
                     sandbox: "read-only"
                 }
             },
@@ -1946,7 +1956,10 @@ describe("runtime engine", () => {
                 ]
             }
         });
-        const harness = createHarness("codex-cli", async (invocation) => {
+        const harnesses: { "codex-cli"?: HarnessAdapter } = {};
+        harnesses["codex-cli"] = createHarness("codex-cli", async (invocation) => {
+            // Simulate losing access to Codex between submission and independent verification.
+            delete harnesses["codex-cli"];
             await writeFile(join(invocation.outputDir, "handoff.md"), "handoff\n");
             return {
                 status: "passed",
@@ -1962,9 +1975,7 @@ describe("runtime engine", () => {
             repo_sources: {
                 main: repoDir
             },
-            harnesses: {
-                "codex-cli": harness
-            }
+            harnesses
         });
         const attempt = run.attempts.find((candidate) => candidate.authored_id === "worker")!;
         expect(run.outcome).toBe("failed");
@@ -1973,14 +1984,14 @@ describe("runtime engine", () => {
                 type: "verification.completed",
                 payload: expect.objectContaining({
                     passed: false,
-                    summary: expect.stringContaining('Outcome verification requires harness "cursor-cli"')
+                    summary: expect.stringContaining('Outcome verification requires harness "codex-cli"')
                 })
             }),
             expect.objectContaining({
                 type: "outcome.verified",
                 payload: expect.objectContaining({
                     passed: false,
-                    verifier_harness: "cursor-cli",
+                    verifier_harness: "codex-cli",
                     parse_status: "unparseable"
                 })
             })
@@ -3950,15 +3961,15 @@ describe("runtime engine", () => {
         ]));
         await rm(tempRoot, { recursive: true, force: true });
     });
-    it("does not retry unsupported Cursor sandbox launch configuration", async () => {
-        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-runtime-cursor-sandbox-unsupported-"));
+    it("does not retry an unavailable Codex model", async () => {
+        const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-runtime-codex-model-unavailable-"));
         const repoDir = join(tempRoot, "repo");
         const runRoot = join(tempRoot, "run");
         await mkdir(repoDir, { recursive: true });
         await initGitRepo(repoDir);
         const graph = compileGraph({
             version: "1",
-            graph_id: "runtime-cursor-sandbox-unsupported",
+            graph_id: "runtime-codex-model-unavailable",
             supervision: { profile: "supervisor", max_total_interventions: 3 },
             repos: {
                 main: {
@@ -3971,7 +3982,7 @@ describe("runtime engine", () => {
             },
             profiles: {
                 default: {
-                    harness: "cursor-cli"
+                    harness: "codex-cli"
                 }
             },
             graph: {
@@ -4001,14 +4012,14 @@ describe("runtime engine", () => {
             }
         });
         let launches = 0;
-        const harness = createHarness("cursor-cli", async () => {
+        const harness = createHarness("codex-cli", async () => {
             launches += 1;
             return {
                 status: "failed",
                 exitCode: 1,
-                stderr: "Sandbox mode is enabled but not available on this system. Run with sandbox disabled.",
+                stderr: "The requested Codex model is unavailable.",
                 metadata: {
-                    error: "Cursor CLI structured output failed: stdout was not a JSON object.\nCursor CLI stderr:\nSandbox mode is enabled but not available on this system. Run with sandbox disabled.",
+                    error: "The requested Codex model is unavailable.",
                     failure_code: "harness_configuration_unsupported"
                 }
             };
@@ -4020,7 +4031,7 @@ describe("runtime engine", () => {
                 main: repoDir
             },
             harnesses: {
-                "cursor-cli": harness
+                "codex-cli": harness
             }
         });
         const attempts = run.attempts.filter((attempt) => attempt.authored_id === "writer");

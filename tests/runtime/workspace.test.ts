@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -8,6 +8,7 @@ import type { AuthoredGraphDocument } from "../../src/graph/authored.js";
 import { compileAuthoredGraph } from "../../src/graph/compile.js";
 import { normalizeAuthoredGraphDocument } from "../../src/graph/normalize.js";
 import { resolveLaunchConfig } from "../../src/graph/profiles.js";
+import { resolveExecutionArtifactsDirectory } from "../../src/artifacts/paths.js";
 import { captureWorkspaceChanges } from "../../src/runtime/workspace/changes.js";
 import { initializeWorktreeWorkspace } from "../../src/runtime/workspace/worktree.js";
 import { runCompiledGraph } from "../../src/runtime/core/engine.js";
@@ -91,6 +92,50 @@ function createWorkspaceDocument(workspaceBackend: "inplace" | "worktree", repos
     };
 }
 describe("workspace backends", () => {
+    it.each(["linked file", "linked directory", "outside file"])("materializes a durable handoff from a worktree or fails closed (%s)", async kind => {
+        const root = await mkdtemp(join(tmpdir(), "agentflow-worktree-handoff-"));
+        try {
+            const repo = join(root, "repo");
+            await mkdir(repo);
+            await initGitRepo(repo);
+            const graph = compileGraph(createWorkspaceDocument("worktree"));
+            const producer = graph.nodes[0]!;
+            graph.supervision.max_total_interventions = 0;
+            producer.declared_artifacts = {
+                guide: kind === "linked directory"
+                    ? { from: "workspace", path: "docs/guide.md", description: "A copy of the guide." }
+                    : { from: "output_dir", path: "guide.md", description: "A copy of the guide." }
+            };
+            await writeFile(join(root, "guide.md"), "unrelated");
+            const run = await runCompiledGraph({
+                compiled_graph: graph, repo_sources: { main: repo }, run_root: join(root, "run"),
+                harnesses: { "codex-cli": createPassingDeliveryHarness() },
+                executors: { exec: async context => {
+                    const output = resolveExecutionArtifactsDirectory(context.execution_dir);
+                    if (kind === "linked directory") {
+                        await mkdir(join(context.workspace_path, "docs"));
+                        await writeFile(join(context.workspace_path, "docs", "guide.md"), "new guide");
+                        await symlink(root, join(output, "docs"), "dir");
+                    } else {
+                        const source = kind === "linked file" ? join(context.workspace_path, "README.md") : join(root, "guide.md");
+                        await symlink(source, join(output, "guide.md"));
+                    }
+                    return { status: "passed", outcome: "passed", stdout: "", stderr: "", result: {} };
+                } }
+            });
+            expect(await readFile(join(root, "guide.md"), "utf8")).toBe("unrelated");
+            if (kind === "linked file") {
+                expect(run.outcome).toBe("passed");
+                await expectWorktreeCleaned(repo, join(root, "run", "workspaces", "main"));
+                const path = run.attempts[0]!.artifacts.guide!;
+                expect((await lstat(path)).isFile()).toBe(true);
+                expect(await readFile(path, "utf8")).toBe("seed\n");
+            } else {
+                expect(run.outcome).toBe("failed");
+                expect(run.attempts[0]!.artifacts.guide).toBeUndefined();
+            }
+        } finally { await rm(root, { recursive: true, force: true }); }
+    });
     it("delivers the executable mode and file bytes even when Git normally hides the edit", async () => {
         const root = await mkdtemp(join(tmpdir(), "agentflow-hidden-edit-"));
         try {

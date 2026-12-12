@@ -1,3 +1,4 @@
+import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants } from "node:fs";
@@ -6,6 +7,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { assertProjectReview } from "./assert-project-review.mjs";
 import { parseArgs, promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -17,28 +19,13 @@ const jsonMode = argv.includes("--json");
 const commandTimeoutMs = 20 * 60 * 1000;
 const builtCliRelativePath = "dist/cli/index.js";
 
-export const realHarnessSpecs = [
-  {
-    kind: "codex-cli",
-    envVar: "AGENTFLOW_CODEX_CLI_BIN",
-    defaultBinary: "codex",
-    modelEnvVar: "AGENTFLOW_CODEX_MODEL",
-    defaultModel: "auto",
-    sandbox: "workspace-write"
-  },
-  {
-    kind: "cursor-cli",
-    envVar: "AGENTFLOW_CURSOR_CLI_BIN",
-    defaultBinary: "agent",
-    modelEnvVar: "AGENTFLOW_CURSOR_MODEL",
-    defaultModel: "auto",
-    sandbox: "workspace-write"
-  }
-];
-
 export const realHarnessContract = {
   builtCliRelativePath,
-  selectionEnvVar: "AGENTFLOW_REAL_HARNESS",
+  harness: "codex-cli",
+  binaryEnvVar: "AGENTFLOW_CODEX_CLI_BIN",
+  defaultBinary: "codex",
+  modelEnvVar: "AGENTFLOW_CODEX_MODEL",
+  defaultModel: "auto",
   smokeGraph: {
     workspaceBackend: "inplace",
     nodeKind: "agent"
@@ -50,14 +37,10 @@ export const realHarnessContract = {
     "run.completed event",
     "agent_response artifact"
   ],
-  scenarios: ["smoke", "supervisor-recovery"],
-  supportedHarnesses: realHarnessSpecs.map((spec) => ({
-    kind: spec.kind,
-    envVar: spec.envVar,
-    defaultBinary: spec.defaultBinary,
-    modelEnvVar: spec.modelEnvVar
-  }))
+  scenarios: ["smoke", "supervisor-recovery", "project-recovery"]
 };
+
+const { harness } = realHarnessContract;
 
 export function extractSummaryDiagnostics(summaryText) {
   const lines = summaryText
@@ -102,7 +85,7 @@ export function summarizeHarnessFailure(options) {
     details.push(`run_root: ${options.runRoot}`);
   }
 
-  return `${options.harnessKind} smoke failed against ${options.detectedBinaryPath}: ${details.join(" | ")}`;
+  return `${harness} ${options.scenario ?? "smoke"} failed against ${options.detectedBinaryPath}: ${details.join(" | ")}`;
 }
 
 function stripAnsi(text) {
@@ -233,53 +216,30 @@ export function executableCandidates(binary, env = process.env) {
   return pathEntries.flatMap((entry) => pathExtensions.map((extension) => join(entry, `${binary}${extension}`)));
 }
 
-function normalizeRequestedHarness(value) {
-  const trimmed = value.trim();
-
-  if (trimmed === "all" || trimmed === "*") {
-    return realHarnessSpecs.map((spec) => spec.kind);
-  }
-
-  if (!trimmed) {
-    return [];
-  }
-
-  return trimmed.split(",").map((item) => item.trim()).filter(Boolean);
-}
-
 export function parseRealHarnessOptions(args = argv, env = process.env) {
   const { values } = parseArgs({
     args,
     options: {
-      harness: { type: "string", multiple: true },
       scenario: { type: "string" },
       json: { type: "boolean" },
       help: { type: "boolean" }
     }
   });
-  const supported = realHarnessSpecs.map((spec) => spec.kind);
-  const selected = (values.harness ?? [env[realHarnessContract.selectionEnvVar] ?? ""]).flatMap(normalizeRequestedHarness);
-  const kinds = selected.length ? [...new Set(selected)] : supported;
-  for (const kind of kinds) {
-    if (!supported.includes(kind)) {
-      throw new Error(`Unsupported harness "${kind}". Use codex-cli, cursor-cli, or all.`);
-    }
-  }
   const scenario = (values.scenario ?? env.AGENTFLOW_REAL_HARNESS_SCENARIO ?? "smoke").trim();
   if (!realHarnessContract.scenarios.includes(scenario)) {
-    throw new Error(`Unsupported scenario "${scenario}". Use smoke or supervisor-recovery.`);
+    throw new Error(`Unsupported scenario "${scenario}". Use one of ${realHarnessContract.scenarios.join(", ")}.`);
   }
-  return { kinds, scenario };
+  return { scenario, help: values.help ?? false };
 }
 
-export function inspectHarnessBinary(spec, env = process.env) {
-  const configuredBinary = env[spec.envVar]?.trim();
-  const binary = configuredBinary || spec.defaultBinary;
+export function inspectCodexBinary(env = process.env) {
+  const configuredBinary = env[realHarnessContract.binaryEnvVar]?.trim();
+  const binary = configuredBinary || realHarnessContract.defaultBinary;
   const detectedPath = executableCandidates(binary, env).find((candidate) => canAccessExecutable(candidate));
 
   return {
-    kind: spec.kind,
-    envVar: spec.envVar,
+    kind: harness,
+    envVar: realHarnessContract.binaryEnvVar,
     binary,
     binarySource: configuredBinary ? "env-override" : "path-default",
     available: Boolean(detectedPath),
@@ -287,35 +247,15 @@ export function inspectHarnessBinary(spec, env = process.env) {
   };
 }
 
-function iconForStatus(status) {
-  if (status === "passed") {
-    return "[pass]";
-  }
-
-  if (status === "skipped") {
-    return "[skip]";
-  }
-
-  return "[fail]";
-}
-
 function renderUsage() {
   return [
-    "Usage: npm run validate:real-harness -- [--harness codex-cli|cursor-cli|all] [--scenario smoke|supervisor-recovery] [--json]",
+    `Usage: npm run validate:real-harness -- [--scenario ${realHarnessContract.scenarios.join("|")}] [--json]`,
     "",
-    "Selection rules:",
-    "- When --harness is omitted, AGENTFLOW_REAL_HARNESS is used if set.",
-    "- When neither is set, the command inspects both supported harness binaries on PATH.",
-    "- Missing harness binaries are reported as skipped instead of failing the deterministic gates.",
-    "- --scenario supervisor-recovery currently requires --harness codex-cli and validates the supervisor recovery loop against a local HTTP docs fixture.",
-    "",
-    "Binary overrides:",
-    "- AGENTFLOW_CODEX_CLI_BIN",
-    "- AGENTFLOW_CURSOR_CLI_BIN",
-    "",
-    "Model overrides:",
-    "- AGENTFLOW_CODEX_MODEL",
-    "- AGENTFLOW_CURSOR_MODEL"
+    "The default smoke scenario checks a live Codex run and its saved artifacts.",
+    "Use supervisor-recovery for a temporary documentation outage or project-recovery for a regression after a passing check.",
+    "Set AGENTFLOW_REAL_HARNESS_SCENARIO to select a default scenario.",
+    "Set AGENTFLOW_CODEX_CLI_BIN or AGENTFLOW_CODEX_MODEL to override the Codex binary or model.",
+    "The optional run is skipped if Codex is unavailable."
   ].join("\n");
 }
 
@@ -328,7 +268,7 @@ async function fileExists(relativePath) {
   }
 }
 
-async function initializeGitRepo(repoDir) {
+async function initializeGitRepo(repoDir, files = { "README.md": "real harness smoke\n" }) {
   const steps = [
     ["init"],
     ["config", "user.email", "agentflow@example.com"],
@@ -343,9 +283,11 @@ async function initializeGitRepo(repoDir) {
     }
   }
 
-  await writeFile(join(repoDir, "README.md"), "real harness smoke\n");
+  for (const [name, content] of Object.entries(files)) {
+    await writeFile(join(repoDir, name), content);
+  }
 
-  for (const args of [["add", "README.md"], ["commit", "-m", "init"]]) {
+  for (const args of [["add", ...Object.keys(files)], ["commit", "-m", "init"]]) {
     const result = await runCommand("git", args, `git ${args.join(" ")}`, { cwd: repoDir });
 
     if (!result.passed) {
@@ -354,26 +296,25 @@ async function initializeGitRepo(repoDir) {
   }
 }
 
-function buildSmokePrompt(harnessKind) {
+function buildSmokePrompt() {
   return [
-    `Agentflow real harness smoke for ${harnessKind}.`,
+    `Agentflow real harness smoke for ${harness}.`,
     "Return a brief acknowledgement that the smoke path is connected.",
     "Do not modify repository files.",
     "Do not install dependencies."
   ].join(" ");
 }
 
-export function resolveHarnessModel(spec, env = process.env) {
-  const configuredModel = spec.modelEnvVar ? env[spec.modelEnvVar]?.trim() : "";
-  return configuredModel || spec.defaultModel;
+export function resolveCodexModel(env = process.env) {
+  return env[realHarnessContract.modelEnvVar]?.trim() || realHarnessContract.defaultModel;
 }
 
-export function buildSmokeGraphDocument(spec, env = process.env) {
+export function buildSmokeGraphDocument(env = process.env) {
   return {
     version: "1",
-    graph_id: `real-harness-${spec.kind}`,
+    graph_id: `real-harness-${harness}`,
     intent: {
-      goal: `Validate the ${spec.kind} real harness adapter.`,
+      goal: `Validate the ${harness} real harness adapter.`,
       acceptance_criteria: [
         "The harness launches through the built Agentflow CLI.",
         "The node returns a captured final response."
@@ -391,13 +332,13 @@ export function buildSmokeGraphDocument(spec, env = process.env) {
     },
     profiles: {
       default: {
-        harness: spec.kind,
-        model: resolveHarnessModel(spec, env),
-        sandbox: spec.sandbox
+        harness,
+        model: resolveCodexModel(env),
+        sandbox: "workspace-write"
       },
       supervisor: {
-        harness: spec.kind,
-        model: resolveHarnessModel(spec, env),
+        harness,
+        model: resolveCodexModel(env),
         sandbox: "read-only"
       }
     },
@@ -414,7 +355,7 @@ export function buildSmokeGraphDocument(spec, env = process.env) {
           id: "real-smoke-agent",
           runtime: { repo: "main" },
           intent: {
-            goal: buildSmokePrompt(spec.kind),
+            goal: buildSmokePrompt(),
             acceptance_criteria: ["The node satisfies its acceptance criteria."],
             constraints: []
           },
@@ -424,10 +365,10 @@ export function buildSmokeGraphDocument(spec, env = process.env) {
   };
 }
 
-export function buildSupervisorRecoveryGraphDocument(spec, docsUrl, env = process.env) {
+export function buildSupervisorRecoveryGraphDocument(docsUrl, env = process.env) {
   return {
     version: "1",
-    graph_id: `real-harness-supervisor-recovery-${spec.kind}`,
+    graph_id: `real-harness-supervisor-recovery-${harness}`,
     intent: {
       goal: "Recover a documentation lookup when a temporary dependency outage prevents the first attempt from completing.",
       acceptance_criteria: [
@@ -451,13 +392,13 @@ export function buildSupervisorRecoveryGraphDocument(spec, docsUrl, env = proces
     },
     profiles: {
       default: {
-        harness: spec.kind,
-        model: resolveHarnessModel(spec, env),
-        sandbox: spec.sandbox
+        harness,
+        model: resolveCodexModel(env),
+        sandbox: "workspace-write"
       },
       supervisor: {
-        harness: spec.kind,
-        model: resolveHarnessModel(spec, env),
+        harness,
+        model: resolveCodexModel(env),
         sandbox: "read-only"
       }
     },
@@ -523,12 +464,12 @@ async function startDocsFixtureServer(runsRoot) {
   };
 }
 
-async function createSmokeFixture(spec) {
-  const tempRoot = await mkdtemp(join(tmpdir(), `agentflow-real-harness-${spec.kind}-`));
+async function createSmokeFixture() {
+  const tempRoot = await mkdtemp(join(tmpdir(), `agentflow-real-harness-${harness}-`));
   const launchRoot = join(tempRoot, "launch");
   const repoDir = join(tempRoot, "repo");
   const graphPath = join(tempRoot, "agentflow.graph.json");
-  const graphDocument = buildSmokeGraphDocument(spec);
+  const graphDocument = buildSmokeGraphDocument();
 
   await mkdir(launchRoot, { recursive: true });
   await mkdir(repoDir, { recursive: true });
@@ -544,30 +485,86 @@ async function createSmokeFixture(spec) {
   };
 }
 
-async function createSupervisorRecoveryFixture(spec) {
-  const tempRoot = await mkdtemp(join(tmpdir(), `agentflow-real-harness-supervisor-recovery-${spec.kind}-`));
+const ledgerRequirement = "For a JSON array of 0 to 100 safe integers from -10000 to 10000 inclusive, node total.mjs <path> prints their signed decimal sum, including 0 for an empty array.";
+const ledgerExample = "node total.mjs ledger.json prints 10 for the supplied ledger.";
+
+function buildProjectRecoveryGraphDocument(probePath) {
+  const base = buildSmokeGraphDocument();
+  return {
+    ...base,
+    graph_id: "signed-ledger",
+    intent: {
+      goal: "Deliver a local ledger total CLI that handles charges and credits in cents.",
+      acceptance_criteria: [ledgerExample, ledgerRequirement],
+      constraints: ["Only add total.mjs. Keep README.md and ledger.json unchanged and use only Node.js built-ins."]
+    },
+    defaults: { ...base.defaults, workspace_backend: "worktree" },
+    profiles: {
+      ...base.profiles,
+      default: { ...base.profiles.default, harness_config: { isolation: "isolated" } }
+    },
+    graph: {
+      type: "sequence", id: "root", steps: [
+        {
+          type: "agent", id: "deliver",
+          intent: {
+            goal: "Implement and test the ledger command described in README.md. Change only total.mjs.",
+            acceptance_criteria: [ledgerRequirement]
+          }
+        },
+        {
+          type: "check", id: "accept", check_kind: "deterministic", command: process.execPath, args: [probePath],
+          intent: { goal: "Check the CLI on the supplied ledger.", acceptance_criteria: [ledgerExample] }
+        }
+      ]
+    }
+  };
+}
+
+// Change the worktree once, after observing a correct command. Only the
+// integrated review can detect that the passing check is now stale.
+const ledgerProbe = String.raw`const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const marker = __dirname + "/injected";
+const total = execFileSync(process.execPath, [
+  "--permission", "--allow-fs-read=.", "total.mjs", "ledger.json"
+], { encoding: "utf8", env: {}, timeout: 5000 }).trim();
+if (total !== "10") throw new Error("Unexpected ledger total " + total);
+console.log("Signed total", total);
+if (!fs.existsSync(marker)) {
+  fs.writeFileSync("total.mjs", "console.log(15)\n");
+  fs.writeFileSync(marker, "injected");
+}
+`;
+
+export async function createRecoveryFixture(scenario) {
+  const tempRoot = await realpath(await mkdtemp(join(tmpdir(), `agentflow-real-harness-${scenario}-`)));
   const launchRoot = join(tempRoot, "launch");
   const repoDir = join(tempRoot, "repo");
   const graphPath = join(tempRoot, "agentflow.graph.json");
-  const runsRoot = join(await realpath(tempRoot), ".task-runtime", "runs");
-  const docsServer = await startDocsFixtureServer(runsRoot);
-  const graphDocument = buildSupervisorRecoveryGraphDocument(spec, docsServer.url);
-
-  await mkdir(launchRoot, { recursive: true });
-  await mkdir(repoDir, { recursive: true });
-  const canonicalLaunchRoot = await realpath(launchRoot);
+  const runsRoot = join(tempRoot, ".task-runtime", "runs");
+  const fixture = { tempRoot, launchRoot, repoDir, graphPath, runsRoot };
+  await mkdir(launchRoot);
+  await mkdir(repoDir);
+  if (scenario === "project-recovery") {
+    await initializeGitRepo(repoDir, {
+      "README.md": `${ledgerRequirement}\n${ledgerExample}\n`,
+      "ledger.json": "[12,-5,3]\n"
+    });
+    const probePath = join(tempRoot, "probe.cjs");
+    await writeFile(probePath, ledgerProbe);
+    await writeFile(graphPath, JSON.stringify(buildProjectRecoveryGraphDocument(probePath), null, 2));
+    return fixture;
+  }
   await initializeGitRepo(repoDir);
-  await writeFile(graphPath, `${JSON.stringify(graphDocument, null, 2)}\n`);
-
-  return {
-    tempRoot,
-    launchRoot: canonicalLaunchRoot,
-    graphPath,
-    runsRoot,
-    docsUrl: docsServer.url,
-    formatId: docsServer.formatId,
-    close: docsServer.close
-  };
+  const docsServer = await startDocsFixtureServer(runsRoot);
+  try {
+    await writeFile(graphPath, JSON.stringify(buildSupervisorRecoveryGraphDocument(docsServer.url), null, 2));
+    return { ...fixture, docsUrl: docsServer.url, formatId: docsServer.formatId, close: docsServer.close };
+  } catch (error) {
+    await docsServer.close();
+    throw error;
+  }
 }
 
 async function readLatestExecutionFailure(runRoot) {
@@ -672,6 +669,8 @@ async function verifyRunArtifacts(runRoot, expectedRunId, options = {}) {
     throw new Error("state.json status must equal \"passed\".");
   }
 
+  await assertProjectReview(runRoot, state);
+
   if (!summary.includes("- Graph status: `passed`")) {
     throw new Error("summary.md must record the passed graph status.");
   }
@@ -693,6 +692,7 @@ async function verifyRunArtifacts(runRoot, expectedRunId, options = {}) {
   if (agentResponse.trim().length === 0) {
     throw new Error("agent_response artifact must be non-empty.");
   }
+  return { events, executions, state };
 }
 
 async function findFiles(root, filename) {
@@ -716,13 +716,7 @@ async function findFiles(root, filename) {
 }
 
 async function verifySupervisorRecoveryArtifacts(runRoot, expectedRunId, fixture) {
-  await verifyRunArtifacts(runRoot, expectedRunId, { agentId: "supervisor-recovery-agent" });
-  const events = (await readFile(join(runRoot, "events.jsonl"), "utf8"))
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
-  const executions = await readExecutionRecords(runRoot);
+  const { events, executions } = await verifyRunArtifacts(runRoot, expectedRunId, { agentId: "supervisor-recovery-agent" });
   const nodeAttempts = executions
     .filter((execution) => execution.authored_id === "supervisor-recovery-agent")
     .sort((left, right) => left.attempt_index - right.attempt_index);
@@ -778,19 +772,67 @@ async function verifySupervisorRecoveryArtifacts(runRoot, expectedRunId, fixture
   }
 }
 
+export function assertProjectRecovery(events, review) {
+  let eventIndex = 0;
+  function next(label, predicate) {
+    while (eventIndex < events.length) {
+      const event = events[eventIndex++];
+      if (predicate(event)) return event;
+    }
+    throw new Error(`Missing or out-of-order project recovery evidence for ${label}.`);
+  }
+  const passed = (event, id) =>
+    event.type === "node.completed" && event.compiled_id === id && event.payload.outcome === "passed";
+  const project = (event, verdict) =>
+    event.type === "verification.completed" && event.payload.verifier_kind === "project" && event.payload.passed === verdict;
+  const initial = next("initial delivery", event => passed(event, "root__deliver"));
+  const check = next("initial passing check", event => passed(event, "root__accept"));
+  next("rejected project", event => project(event, false));
+  next("supervisor repair and check invalidation", event =>
+    event.type === "supervisor.retry_scheduled" && event.payload.target_compiled_id === "root__deliver" &&
+    event.payload.target_execution_id === initial.execution_id && event.payload.invalidated_checks?.includes("root__accept"));
+  const sources = Object.values(review.contract.sources);
+  next("reviewed repair", event => passed(event, "root__deliver") &&
+    event.execution_id !== initial.execution_id && sources.includes(event.execution_id));
+  next("fresh passing check", event => passed(event, "root__accept") &&
+    event.execution_id !== check.execution_id && sources.includes(event.execution_id));
+  next("accepted project", event => project(event, true) && event.payload.verdict_path === review.verdict_path);
+}
+
+export async function probeDeliveredLedger(repoDir) {
+  const cases = [[], [12, -5, 3], [-10000, 10000, -3, -3], Array(100).fill(10000)];
+  for (const values of cases) {
+    await writeFile(join(repoDir, "inputs.json"), JSON.stringify(values));
+    const { stdout } = await execFileAsync(process.execPath, [
+      "--permission", "--allow-fs-read=.", "total.mjs", "inputs.json"
+    ], { cwd: repoDir, encoding: "utf8", env: {}, timeout: 5000 });
+    strictEqual(stdout.trim(), String(values.reduce((total, value) => total + value, 0)), "Applied ledger CLI returned the wrong sum.");
+  }
+}
+
+async function verifyProjectRecoveryArtifacts(runRoot, runId, fixture, builtCliPath) {
+  const { events, state } = await verifyRunArtifacts(runRoot, runId, { agentId: "deliver" });
+  await access(join(fixture.tempRoot, "injected"));
+  assertProjectRecovery(events, state.supervisor.project_review);
+  const apply = await runCommand(process.execPath, [
+    builtCliPath, "apply", "--run-root", runRoot, "--repo", "main", "--target", fixture.repoDir
+  ], "apply recovered ledger patch", { cwd: fixture.launchRoot });
+  ok(apply.passed, apply.reason);
+  const result = parseJsonOutput("apply", apply.stdout);
+  strictEqual(result.status, "passed");
+  deepStrictEqual(result.changed_files, ["total.mjs"]);
+  await probeDeliveredLedger(fixture.repoDir);
+}
+
 async function canonicalizeExistingPath(absolutePath) {
   return await realpath(absolutePath).catch(() => resolve(absolutePath));
 }
 
-function renderSkipReason(spec, inspection) {
-  return `${spec.kind} binary "${inspection.binary}" is unavailable. Set ${spec.envVar} or install it on PATH. The smoke would have run the built CLI against a one-node real harness graph and verified durable passed artifacts and captured agent response.`;
-}
-
-async function describeFailedRun(spec, inspection, runResult) {
+async function describeFailedRun(inspection, runResult, scenario = "smoke") {
   try {
     const payload = expectRecord(
-      parseJsonOutput(`real harness smoke (${spec.kind})`, runResult.stdout),
-      `run payload (${spec.kind})`
+      parseJsonOutput(`real harness ${scenario} (${harness})`, runResult.stdout),
+      `run payload (${harness})`
     );
     const artifacts = payload.artifacts && typeof payload.artifacts === "object" && !Array.isArray(payload.artifacts)
       ? payload.artifacts
@@ -810,7 +852,7 @@ async function describeFailedRun(spec, inspection, runResult) {
       ...(summaryFile ? extractSummaryDiagnostics(await readFile(summaryFile, "utf8")) : [])
     ];
     const reason = summarizeHarnessFailure({
-      harnessKind: spec.kind,
+      scenario,
       detectedBinaryPath: inspection.detectedPath,
       message: typeof payload.message === "string" ? payload.message : runResult.reason,
       diagnostics,
@@ -830,343 +872,107 @@ async function describeFailedRun(spec, inspection, runResult) {
   }
 }
 
-async function runRealHarnessSmoke(spec, builtCliPath, inspection) {
+async function runRealHarness(scenario) {
+  const inspection = inspectCodexBinary();
+  const common = { harness, scenario, binary: inspection.binary, binary_source: inspection.binarySource };
   if (!inspection.available) {
     return {
-      harness: spec.kind,
+      ...common,
       status: "skipped",
-      reason: renderSkipReason(spec, inspection),
-      binary: inspection.binary,
-      binary_source: inspection.binarySource
+      reason: `Codex binary "${inspection.binary}" is unavailable. Set AGENTFLOW_CODEX_CLI_BIN or install Codex on PATH.`
     };
   }
-
-  const fixture = await createSmokeFixture(spec);
+  if (!(await fileExists(builtCliRelativePath))) {
+    return {
+      ...common,
+      status: "failed",
+      reason: `Missing built CLI at ${builtCliRelativePath}. Run npm run build or npm run validate:smoke before validate:real-harness.`
+    };
+  }
+  const builtCliPath = resolve(rootDir, builtCliRelativePath);
+  const fixture = scenario === "smoke" ? await createSmokeFixture() : await createRecoveryFixture(scenario);
   const startedAt = Date.now();
-  let shouldCleanup = true;
-
+  let runRoot;
+  let passed = false;
+  const details = { ...common, detected_binary_path: inspection.detectedPath, runs_root: fixture.runsRoot };
   try {
-    const env =
-      {
-        [spec.envVar]: inspection.detectedPath
-      };
+    const label = `real harness ${scenario} (${harness})`;
     const runResult = await runCommand(
       process.execPath,
       [builtCliPath, "run", "--graph", fixture.graphPath],
-      `real harness smoke (${spec.kind})`,
+      label,
       {
         cwd: fixture.launchRoot,
-        env
+        env: { [realHarnessContract.binaryEnvVar]: inspection.detectedPath, AGENTFLOW_RUNS_ROOT: fixture.runsRoot }
       }
     );
-
     if (!runResult.passed) {
-      shouldCleanup = false;
-      const failedRun = await describeFailedRun(spec, inspection, runResult);
-
-      return {
-        harness: spec.kind,
-        status: "failed",
-        reason: failedRun.reason,
-        binary: inspection.binary,
-        binary_source: inspection.binarySource,
-        detected_binary_path: inspection.detectedPath,
-        ...(failedRun.run_root ? { run_root: failedRun.run_root } : {}),
-        ...(failedRun.summary_file ? { summary_file: failedRun.summary_file } : {})
-      };
+      return { ...details, status: "failed", ...await describeFailedRun(inspection, runResult, scenario) };
     }
 
-    const payload = expectRecord(
-      parseJsonOutput(`real harness smoke (${spec.kind})`, runResult.stdout),
-      `run payload (${spec.kind})`
-    );
-    const runId = expectString(payload.run_id, `run payload.run_id (${spec.kind})`);
-    const runRoot = expectString(payload.run_root, `run payload.run_root (${spec.kind})`);
+    const payload = expectRecord(parseJsonOutput(label, runResult.stdout), `run payload (${harness})`);
+    const runId = expectString(payload.run_id, `run payload.run_id (${harness})`);
+    runRoot = expectString(payload.run_root, `run payload.run_root (${harness})`);
+    strictEqual(payload.command, "run");
+    strictEqual(payload.status, "passed");
+    strictEqual(await canonicalizeExistingPath(payload.runs_root), await canonicalizeExistingPath(fixture.runsRoot));
 
-    if (payload.command !== "run") {
-      throw new Error(`run payload.command must equal "run" for ${spec.kind}.`);
+    if (scenario === "project-recovery") {
+      await verifyProjectRecoveryArtifacts(runRoot, runId, fixture, builtCliPath);
+    } else if (scenario === "supervisor-recovery") {
+      await verifySupervisorRecoveryArtifacts(runRoot, runId, fixture);
+    } else {
+      await verifyRunArtifacts(runRoot, runId);
     }
 
-    if (payload.status !== "passed") {
-      throw new Error(`run payload.status must equal "passed" for ${spec.kind}.`);
-    }
-
-    const actualRunsRoot = await canonicalizeExistingPath(payload.runs_root);
-    const expectedRunsRoot = await canonicalizeExistingPath(fixture.runsRoot);
-
-    if (actualRunsRoot !== expectedRunsRoot) {
-      throw new Error(`run payload.runs_root must equal ${fixture.runsRoot} for ${spec.kind}.`);
-    }
-
-    await verifyRunArtifacts(runRoot, runId);
-
+    passed = true;
     return {
-      harness: spec.kind,
+      ...details,
       status: "passed",
-      reason: `${spec.kind} smoke passed against ${inspection.detectedPath}.`,
-      binary: inspection.binary,
-      binary_source: inspection.binarySource,
-      detected_binary_path: inspection.detectedPath,
-      runs_root: fixture.runsRoot,
+      reason: `${harness} ${scenario} passed against ${inspection.detectedPath}.`,
+      ...(fixture.docsUrl ? { docs_url: fixture.docsUrl } : {}),
       run_root: runRoot,
       duration_ms: Date.now() - startedAt
     };
   } catch (error) {
-    shouldCleanup = false;
     return {
-      harness: spec.kind,
+      ...details,
       status: "failed",
       reason: error instanceof Error ? error.message : String(error),
-      binary: inspection.binary,
-      binary_source: inspection.binarySource,
-      ...(inspection.detectedPath ? { detected_binary_path: inspection.detectedPath } : {})
+      ...(runRoot ? { run_root: runRoot } : {})
     };
   } finally {
-    if (shouldCleanup) {
-      await rm(fixture.tempRoot, { recursive: true, force: true });
-    }
-  }
-}
-
-async function runRealHarnessSupervisorRecovery(spec, builtCliPath, inspection) {
-  if (!inspection.available) {
-    return {
-      harness: spec.kind,
-      scenario: "supervisor-recovery",
-      status: "skipped",
-      reason: renderSkipReason(spec, inspection),
-      binary: inspection.binary,
-      binary_source: inspection.binarySource
-    };
-  }
-
-  if (spec.kind !== "codex-cli") {
-    return {
-      harness: spec.kind,
-      scenario: "supervisor-recovery",
-      status: "skipped",
-      reason: "supervisor-recovery real harness scenario currently requires codex-cli.",
-      binary: inspection.binary,
-      binary_source: inspection.binarySource
-    };
-  }
-
-  const fixture = await createSupervisorRecoveryFixture(spec);
-  const startedAt = Date.now();
-  let shouldCleanup = true;
-
-  try {
-    const env = {
-      [spec.envVar]: inspection.detectedPath
-    };
-    const runResult = await runCommand(
-      process.execPath,
-      [builtCliPath, "run", "--graph", fixture.graphPath],
-      `real harness supervisor recovery (${spec.kind})`,
-      {
-        cwd: fixture.launchRoot,
-        env
-      }
-    );
-
-    if (!runResult.passed) {
-      shouldCleanup = false;
-      const failedRun = await describeFailedRun(spec, inspection, runResult);
-
-      return {
-        harness: spec.kind,
-        scenario: "supervisor-recovery",
-        status: "failed",
-        reason: failedRun.reason,
-        binary: inspection.binary,
-        binary_source: inspection.binarySource,
-        detected_binary_path: inspection.detectedPath,
-        ...(failedRun.run_root ? { run_root: failedRun.run_root } : {}),
-        ...(failedRun.summary_file ? { summary_file: failedRun.summary_file } : {})
-      };
-    }
-
-    const payload = expectRecord(
-      parseJsonOutput(`real harness supervisor recovery (${spec.kind})`, runResult.stdout),
-      `run payload (${spec.kind})`
-    );
-    const runId = expectString(payload.run_id, `run payload.run_id (${spec.kind})`);
-    const runRoot = expectString(payload.run_root, `run payload.run_root (${spec.kind})`);
-
-    if (payload.status !== "passed") {
-      throw new Error(`run payload.status must equal "passed" for ${spec.kind}.`);
-    }
-
-    await verifySupervisorRecoveryArtifacts(runRoot, runId, fixture);
-
-    return {
-      harness: spec.kind,
-      scenario: "supervisor-recovery",
-      status: "passed",
-      reason: `${spec.kind} supervisor recovery scenario passed against ${inspection.detectedPath}.`,
-      binary: inspection.binary,
-      binary_source: inspection.binarySource,
-      detected_binary_path: inspection.detectedPath,
-      docs_url: fixture.docsUrl,
-      runs_root: fixture.runsRoot,
-      run_root: runRoot,
-      duration_ms: Date.now() - startedAt
-    };
-  } catch (error) {
-    shouldCleanup = false;
-    return {
-      harness: spec.kind,
-      scenario: "supervisor-recovery",
-      status: "failed",
-      reason: error instanceof Error ? error.message : String(error),
-      binary: inspection.binary,
-      binary_source: inspection.binarySource,
-      ...(inspection.detectedPath ? { detected_binary_path: inspection.detectedPath } : {})
-    };
-  } finally {
-    await fixture.close();
-    if (shouldCleanup) {
-      await rm(fixture.tempRoot, { recursive: true, force: true });
-    }
+    await fixture.close?.();
+    if (passed) await rm(fixture.tempRoot, { recursive: true, force: true });
   }
 }
 
 async function main() {
-  if (argv.includes("--help")) {
-    process.stdout.write(`${renderUsage()}\n`);
-    return;
-  }
-
-  let requestedKinds;
-  let requestedScenario;
-
+  let options;
+  let result;
   try {
-    ({ kinds: requestedKinds, scenario: requestedScenario } = parseRealHarnessOptions());
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-
-    if (jsonMode) {
-      process.stdout.write(
-        `${JSON.stringify({ status: "failed", results: [], reasons: [reason] }, null, 2)}\n`
-      );
-    } else {
-      console.log(`Real harness validation FAIL`);
-      console.log(`[fail] usage: ${reason}`);
+    options = parseRealHarnessOptions();
+    if (options.help) {
       console.log(renderUsage());
+      return;
     }
-
-    process.exitCode = 2;
-    return;
-  }
-
-  const selectedSpecs = requestedKinds.map((kind) => {
-    const spec = realHarnessSpecs.find((entry) => entry.kind === kind);
-
-    if (!spec) {
-      throw new Error(`Unsupported harness "${kind}".`);
-    }
-
-    return spec;
-  });
-  const inspections = selectedSpecs.map((spec) => ({
-    spec,
-    inspection: inspectHarnessBinary(spec)
-  }));
-  const availableInspections = inspections.filter((entry) => entry.inspection.available);
-
-  if (availableInspections.length === 0) {
-    const results = inspections.map(({ spec, inspection }) => ({
-      harness: spec.kind,
-      status: "skipped",
-      reason: renderSkipReason(spec, inspection),
-      binary: inspection.binary,
-      binary_source: inspection.binarySource
-    }));
-    const payload = {
-      status: "skipped",
-      attempted_harnesses: 0,
-      passed_harnesses: 0,
-      skipped_harnesses: results.length,
-      results,
-      reasons: ["No configured real harness binaries were available, so the optional smoke did not run."]
-    };
-
-    if (jsonMode) {
-      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    } else {
-      console.log("Real harness validation SKIP");
-
-      for (const result of results) {
-        console.log(`${iconForStatus(result.status)} ${result.harness}: ${result.reason}`);
-      }
-    }
-
-    return;
-  }
-
-  if (!(await fileExists(builtCliRelativePath))) {
-    const payload = {
+    result = await runRealHarness(options.scenario);
+  } catch (error) {
+    result = {
+      harness,
+      ...(options ? { scenario: options.scenario } : {}),
       status: "failed",
-      attempted_harnesses: 0,
-      passed_harnesses: 0,
-      skipped_harnesses: inspections.length - availableInspections.length,
-      results: [],
-      reasons: [
-        `Missing built CLI at ${builtCliRelativePath}. Run npm run build or npm run validate:smoke before validate:real-harness.`
-      ]
+      reason: error instanceof Error ? error.message : String(error)
     };
-
-    if (jsonMode) {
-      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    } else {
-      console.log("Real harness validation FAIL");
-      console.log(`[fail] built CLI: ${payload.reasons[0]}`);
-    }
-
-    process.exitCode = 1;
-    return;
   }
-
-  const builtCliPath = resolve(rootDir, builtCliRelativePath);
-  const results = [];
-
-  for (const { spec, inspection } of inspections) {
-    results.push(
-      requestedScenario === "supervisor-recovery"
-        ? await runRealHarnessSupervisorRecovery(spec, builtCliPath, inspection)
-        : await runRealHarnessSmoke(spec, builtCliPath, inspection)
-    );
-  }
-
-  const failedCount = results.filter((result) => result.status === "failed").length;
-  const passedCount = results.filter((result) => result.status === "passed").length;
-  const skippedCount = results.filter((result) => result.status === "skipped").length;
-  const status = failedCount > 0 ? "failed" : passedCount > 0 ? "passed" : "skipped";
-  const payload = {
-    status,
-    attempted_harnesses: passedCount + failedCount,
-    passed_harnesses: passedCount,
-    skipped_harnesses: skippedCount,
-    results,
-    reasons:
-      status === "failed"
-      ? results.filter((result) => result.status === "failed").map((result) => result.reason)
-      : status === "passed"
-          ? [`Real harness ${requestedScenario} scenario passed for ${passedCount} harness${passedCount === 1 ? "" : "es"}.`]
-          : ["No configured real harness binaries were available, so the optional smoke did not run."]
-  };
 
   if (jsonMode) {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    console.log(JSON.stringify(result, null, 2));
   } else {
-    console.log(`Real harness validation ${status.toUpperCase()}`);
-
-    for (const result of results) {
-      console.log(`${iconForStatus(result.status)} ${result.harness}: ${result.reason}`);
-    }
+    console.log(`Codex validation ${result.status.toUpperCase()}: ${result.reason}`);
+    if (!options) console.log(renderUsage());
   }
-
-  process.exitCode = status === "failed" ? 1 : 0;
+  if (result.status === "failed") process.exitCode = options ? 1 : 2;
 }
 
 const invokedScript = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : undefined;

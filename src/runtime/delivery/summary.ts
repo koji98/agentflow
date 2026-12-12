@@ -220,13 +220,26 @@ export function selectPrimaryRunDiagnostic(
   events: RuntimeEventEnvelope[],
   state?: RuntimeStateSnapshot
 ): RunDiagnostic | undefined {
+  if (state?.status === "paused" && state.supervisor?.pause) {
+    return { label: "supervisor", summary: state.supervisor.pause.reason };
+  }
   if (state?.status && state.status !== "passed") {
+    // Explain the current obstacle before an earlier project rejection or
+    // a supervisor decision to stop retrying the same failed check.
     for (const attempt of [...attempts].reverse()) {
+      const latest = state.latest_execution_by_compiled_id?.[attempt.compiled_id];
+      if (state.latest_execution_by_compiled_id &&
+          (latest?.execution_id !== attempt.execution_id || state.node_statuses[attempt.compiled_id] !== "failed")) continue;
       const diagnostic = readAttemptErrorDiagnostic(attempt);
-      if (diagnostic) {
-        return diagnostic;
+      if (diagnostic) return diagnostic;
+      if (attempt.kind === "check") {
+        const check = events.find(event => event.type === "check.evaluated" && event.execution_id === attempt.execution_id);
+        const summary = check && readEventSummary(check);
+        if (summary) return { label: attempt.authored_id, summary };
       }
     }
+    const review = state.supervisor?.project_review;
+    if (review?.passed === false) return { label: "project-review", summary: review.summary };
   }
 
   const diagnostics = collectRunDiagnostics(attempts, events, state);
@@ -248,6 +261,7 @@ export function renderRunSummary(
     `- Graph: \`${state.graph_id}\``,
     `- Graph status: \`${state.graph_status}\``,
     `- Delivery status: \`${state.delivery_status}\``,
+    ...(state.supervisor.project_review ? [`- Project review ${state.supervisor.project_review.passed ? "passed" : "failed"}. ${state.supervisor.project_review.summary}`] : []),
     `- Review ready: \`${state.review_ready}\``,
     `- Evidence status: \`${state.evidence_status}\``,
     `- Workspace backend: \`${state.workspace_backend}\``,

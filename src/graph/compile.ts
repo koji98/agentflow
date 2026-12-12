@@ -23,6 +23,7 @@ import type {
   ResolvedToolSource
 } from "./compiled.js";
 import type { LoweredManagedNode } from "./normalize.js";
+import { snapshotConfigOverrides, type GraphConfig } from "./config.js";
 import {
   resolveExecutableRepoAlias,
   resolveNodePolicy,
@@ -1215,6 +1216,7 @@ function validateManagedSoftFailureRules(
 }
 
 export interface CompileAuthoredGraphOptions {
+  config_overrides?: GraphConfig;
   resolved_plugins?: ResolvedPlugin[];
   resolved_skill_sources?: ResolvedSkillSource[];
   graph_dir?: string;
@@ -1283,7 +1285,8 @@ export function compileAuthoredGraph(
       : {}),
     launch: {
       launch_profile: launch.launch_profile,
-      workspace_backend: launch.workspace_backend
+      workspace_backend: launch.workspace_backend,
+      ...(options.config_overrides ? { config_overrides: snapshotConfigOverrides(options.config_overrides) } : {})
     },
     entry_node_ids: rootRegion.entry_node_ids,
     nodes: context.nodes,

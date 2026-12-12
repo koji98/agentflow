@@ -111,7 +111,7 @@ It materializes pinned MIT GitHub repos with `npm run setup:realworld-evals`. Us
 Run real Codex-backed validation when changing eval plumbing or prompt surfaces:
 
 ```bash
-node scripts/validate-real-evals.mjs --harness codex-cli
+npm run validate:real-evals
 ```
 
 The validator builds a temporary v1 suite with local environments and checks:
@@ -123,7 +123,7 @@ The validator builds a temporary v1 suite with local environments and checks:
 - report generation
 - inspect/compare output
 
-It skips only when `codex-cli` is unavailable. Cursor CLI uses the same architecture, but real Cursor validation is not required in this repo; use fake-harness coverage for Cursor compatibility.
+The validator skips only when it cannot find the Codex CLI binary. Use `AGENTFLOW_CODEX_CLI_BIN` to select a particular installation.
 
 ## Capability Vs Regression
 

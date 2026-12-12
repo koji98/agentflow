@@ -36,6 +36,21 @@ Default `validate` is the launch preflight. It checks authored graph normalizati
 
 Always inspect `intent`, `supervision`, resolved profiles, managed expansions, plugin tools, and artifact handoffs before launching serious work.
 
+For a graph with `{{config.target}}` or other parameters, pass the same values to validation and launch. Agentflow merges graph defaults, the JSON object from `--config-file`, then repeated `--config key=value` arguments. Dotted keys override individual fields. These values can change goals, commands and repo paths. They are saved in run artifacts, so keep credentials in `agentflow auth`.
+
+```sh
+agentflow validate --graph agentflow.graph.json --config-file inputs.json --config target=staging --strict
+agentflow run --graph agentflow.graph.json --config-file inputs.json --config target=staging
+```
+
+## Unattended runs
+
+Use the [project handoff guide](loop-model.md) and validate the graph from the launch environment. Test the profile with a short live run first. Local binary detection cannot prove that an account has access to the selected model. Keep the machine awake, keep the launching process alive, and retain the run root and worktrees. After a host restart use `agentflow resume --run-root <run-root> --dry-run` to inspect the restart plan. The CLI has no background service that relaunches after a reboot.
+
+Watch `events.jsonl` for worker submissions, verifier retries, scheduled repairs and authority pauses. A `supervisor.diagnosis.started` event marks a project-level decision. The following `supervisor.decision` includes the selected owner, evidence, and plan when a repair is available. An explicit project review emits `verification.started` and `verification.completed` with `verifier_kind: "project"`. If review is interrupted or unavailable, resume with the same graph and workspaces. Valid completed work can be preserved. A changed graph can invalidate it.
+
+On delivery, inspect `project_review` in `delivery/evidence/validation-ledger.json`. Follow the source execution for a disputed observation. Check both `graph_status` and `review_ready` in the delivery manifest. For Git worktrees the workspace patch is the result to inspect or apply. A failed capture retains the checkout for recovery.
+
 ## Resolve Plugins
 
 ```bash
@@ -51,7 +66,7 @@ printf %s "$GITHUB_TOKEN" | agentflow auth set --scope github --key token --secr
 agentflow auth list
 ```
 
-Secret fields are stored in macOS Keychain and must be supplied with `--value-stdin` so the secret is not placed in the CLI argv. They are not exported into Codex CLI or Cursor CLI harness environments; generated plugin tool launchers resolve them only when starting the plugin tool subprocess.
+Use `--value-stdin` to keep secrets out of the CLI arguments. Agentflow stores secret fields in macOS Keychain. Generated plugin launchers retrieve them only for the plugin subprocess and keep them out of the Codex CLI environment.
 
 ## Launch
 
@@ -63,12 +78,13 @@ Important launch behavior:
 
 - `workspace_backend: "worktree"` creates isolated Git worktrees. Failed, canceled, and paused runs retain their worktrees under the run root for resume. A successful run removes its worktrees after capturing the changes. Capture compares against the launch commit, including commits made by the worker. If a patch cannot represent an entry, such as a nested Git repository or a changed submodule, the run retains the checkout and records the cause in `capture-error.txt`.
 - `workspace_backend: "inplace"` runs directly against the configured repo path.
-- Codex CLI and Cursor CLI receive the same Agentflow context, `af` runtime CLI, plugin tool, artifact, timeout, and sandbox contract.
-- Normal worker harnesses inherit native Codex/Cursor config by default to preserve direct-run quality. Set `profiles.*.harness_config.isolation: "isolated"` when reproducibility is more important than native harness parity. Runtime trust checks still force isolated config.
+- Set `harness` to `"codex-cli"` in profiles. Each worker receives a context brief, `af` runtime CLI, granted plugin tools, artifact contract, time limits and sandbox.
+- Workers inherit your Codex configuration by default. Set `profiles.<name>.harness_config.isolation` to `"isolated"` for reproducibility. Runtime trust checks always use isolated configuration.
 - Codex CLI profiles default native `approval_policy` to `"never"` so non-interactive harness runs do not stop for Codex approval prompts. Use the graph `sandbox` to set node authority; override `profiles.*.harness_config.codex.config.approval_policy` only for intentional direct-harness parity experiments.
 - Codex runs have network access by default. This lets read-only judges start local test servers. File access still follows `sandbox`. A test that writes app files may still fail in a read-only run. See [Codex permissions](../technical/codex-permissions.md) for the network-off setting and CLI requirements.
-- Same-node primitive-agent retries start fresh native harness sessions. Captured native session/chat ids are audit metadata only; retry continuity comes from Agentflow-owned attempt memory and `af orient`, not hidden harness conversation state.
-- `model: "auto"` leaves model selection to the configured harness. It does not switch between Codex CLI and Cursor CLI; choose the harness through `profiles`.
+- A worker has up to 72 hours per invocation. One hour without native progress or milestone updates triggers recovery. An active shell command can stay quiet for six hours. The graph can span multiple invocations over several days.
+- A Codex worker can reconnect to its own thread twice within an attempt after a structured stream disconnect. An unfinished tool call blocks reconnection. Supervisor retries and `agentflow resume` start fresh sessions with recorded attempt memory and `af orient`. [Worker lifecycle](../technical/runtime-tooling.md#worker-lifecycle)
+- `model: "auto"` leaves model selection to Codex CLI. Pin a model available to your account on both the worker and supervisor profiles for comparable runs.
 - `checkpoint` nodes are planned human gates inside repeat bodies; they prompt on a TTY when reached and feed pass, deny, or abort back into the graph.
 - Supervisor authority pauses are not graph nodes; they require a typed runtime `AuthorityRequest`. Local context, validation, artifact, workspace, graph-contract, repo/sandbox/scope, and recoverable environment failures recover autonomously or fail with evidence instead of asking a human.
 - Terminal runs write the delivery package after run completion.
@@ -182,6 +198,8 @@ agentflow resume --graph agentflow.graph.json --latest
 
 Resume revalidates the current graph, recompiles it, and compares the new contract with the prior run.
 
+Resume reuses the launch overrides even when the original config file has changed or been removed. Edits to graph defaults still apply to fields that had no launch override. Start a new run to change the overrides. When several runs share a graph path, use `--run-root` to select the intended run.
+
 Completed work is preserved only when the node contract and graph-level `intent` and `supervision` contracts remain compatible. Node contracts include prompt-affecting support such as context pointers, skills, CLI hints, managed tool grants/config, declared artifacts, policy, commands/checks, and managed lowering metadata. If the human contract or supervision contract changes, affected completed work restarts so the final evidence matches the current graph.
 
 A resumed worktree run continues in its recorded checkout, including uncommitted edits from completed nodes. Keep that checkout while the run may be resumed. If a retained checkout is missing, restore it or launch a new run. When retiring a failed run, remove its worktrees with `git worktree remove <workspace-path>` from the corresponding source repo after saving any changes you need.
@@ -192,7 +210,7 @@ Use `--dry-run` before resuming a complicated run. It reports preserved nodes, r
 
 When the recorded owner has exited and the run still appears active, dry-run returns `reconciliation_pending: true`. Its plan is provisional. Executing resume reconciles the recorded executions under the run lock before deciding which nodes and handoffs to use.
 
-A canceled agent can continue from its submitted work. The dry-run plan shows `submitted_execution_id` and `resume_stage: "verify_submission"` when the current workspace, artifacts, graph, and relevant inputs still match. A fresh verifier reads the original worker's evidence. If its completed verdict also matches the recorded submission, `resume_stage: "use_verified_submission"` settles that verdict. Execution checks the evidence again at dispatch.
+After cancellation, a verifier outage or a verifier authentication pause, a primitive agent can continue from its submitted work. The dry-run plan shows `submitted_execution_id` and `resume_stage: "verify_submission"` when the current workspace, artifacts, graph and relevant inputs still match. A fresh verifier reads the original worker's evidence. If its completed verdict also matches the recorded submission, `resume_stage: "use_verified_submission"` settles that verdict. Execution checks the evidence again at dispatch. A human note changes the worker's instructions and starts a new worker attempt.
 
 When the submission changed or the worker stopped before submitting, `interrupted_attempt_id` can link a new worker to historical milestones, checks, and prior findings. The worker inspects the retained workspace, preserves intervening edits, and submits current evidence for independent verification. Managed nodes and restarted repeat scopes follow their own restart rules.
 
@@ -261,10 +279,10 @@ Review eval output in this order:
 For real Codex-backed eval plumbing, run:
 
 ```bash
-node scripts/validate-real-evals.mjs --harness codex-cli
+npm run validate:real-evals
 ```
 
-The real validator skips only when `codex-cli` is unavailable. When the binary exists, incomplete artifacts, invalid criteria scorecards, invalid quality output, or incorrect expected behavior fail validation.
+The real validator skips only when the Codex CLI binary is unavailable. When the binary exists, incomplete artifacts, invalid criteria scorecards, invalid quality output, or incorrect expected behavior fail validation.
 
 ## Delivery Review
 
@@ -303,4 +321,4 @@ npm run build
 npm run validate:smoke
 ```
 
-`validate:smoke` runs lightweight package checks and exercises the built CLI against the repeat fixture across Codex CLI, Cursor CLI, `inplace`, and `worktree` combinations. It does not rerun the full `npm test` suite.
+`validate:smoke` runs lightweight package checks and exercises the built CLI with a simulated Codex worker on both `inplace` and `worktree` backends. Use [the live project recovery scenario](../technical/codex-permissions.md#test-a-handoff) to check the installed CLI and model.

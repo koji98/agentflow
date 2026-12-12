@@ -5,13 +5,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-import { inspectHarnessBinary, realHarnessSpecs, resolveHarnessModel } from "./validate-real-harness.mjs";
+import { inspectCodexBinary, realHarnessContract, resolveCodexModel } from "./validate-real-harness.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
 const argv = process.argv.slice(2);
 const jsonMode = argv.includes("--json");
-const builtCliPath = resolve(rootDir, "dist/cli/index.js");
+const { harness } = realHarnessContract;
+const builtCliPath = resolve(rootDir, realHarnessContract.builtCliRelativePath);
 function stripAnsi(text) {
   return text.replace(/\u001B\[[0-9;]*m/g, "");
 }
@@ -50,7 +51,7 @@ function run(command, args, options = {}) {
   };
 }
 
-export async function writeRealEvalSuite(tempRoot, harness, model) {
+export async function writeRealEvalSuite(tempRoot, model = resolveCodexModel()) {
   const suiteDir = join(tempRoot, "suite");
   const id = "declared-artifact";
   await mkdir(join(suiteDir, "variants"), { recursive: true });
@@ -168,7 +169,7 @@ export async function writeRealEvalSuite(tempRoot, harness, model) {
         threshold: 4,
         harness,
         model,
-        ...(harness === "codex-cli" ? { reasoning_effort: "low" } : {}),
+        reasoning_effort: "low",
         required: true
       }
     ],
@@ -179,24 +180,19 @@ export async function writeRealEvalSuite(tempRoot, harness, model) {
 }
 
 async function main() {
-  const { values: { harness, help } } = parseArgs({
+  const { values: { help } } = parseArgs({
     args: argv,
     options: {
-      harness: { type: "string", default: "codex-cli" },
       help: { type: "boolean" },
       json: { type: "boolean" }
     }
   });
   if (help) {
-    console.log("Usage: npm run validate:real-evals -- [--harness codex-cli|cursor-cli] [--json]");
+    console.log("Usage: npm run validate:real-evals -- [--json]");
     return;
   }
-  const spec = realHarnessSpecs.find((entry) => entry.kind === harness);
-  if (!spec) {
-    throw new Error("--harness must be codex-cli or cursor-cli");
-  }
 
-  const binary = inspectHarnessBinary(spec).detectedPath;
+  const binary = inspectCodexBinary().detectedPath;
   if (!binary) {
     const payload = {
       status: "skipped",
@@ -213,7 +209,7 @@ async function main() {
 
   const tempRoot = await mkdtemp(join(tmpdir(), "agentflow-real-evals-"));
   try {
-    const suiteDir = await writeRealEvalSuite(tempRoot, harness, resolveHarnessModel(spec));
+    const suiteDir = await writeRealEvalSuite(tempRoot);
     const evalRoot = join(tempRoot, "eval-output");
     const result = run(process.execPath, [
       builtCliPath,
@@ -227,9 +223,7 @@ async function main() {
       "--variant",
       "current"
     ], {
-      env: harness === "codex-cli"
-        ? { AGENTFLOW_CODEX_CLI_BIN: binary }
-        : { AGENTFLOW_CURSOR_CLI_BIN: binary },
+      env: { AGENTFLOW_CODEX_CLI_BIN: binary },
       timeoutMs: 45 * 60 * 1000
     });
 

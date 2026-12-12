@@ -1,3 +1,4 @@
+import { acceptanceInstructions, verificationScope, type AcceptanceContract } from "./acceptance.js";
 import type { RepairWitness } from "./types.js";
 
 export interface OutcomeVerificationPromptArtifactSnippet {
@@ -93,6 +94,7 @@ export interface OutcomeVerificationPromptCompletionPacket {
 }
 
 export interface OutcomeVerificationPromptInput {
+  acceptance?: AcceptanceContract;
   prior_witnesses?: RepairWitness[];
   graph_goal: string;
   graph_acceptance_criteria: string[];
@@ -401,6 +403,7 @@ export function renderOutcomeVerificationPrompt(input: OutcomeVerificationPrompt
     "- Use recorded receipts for operations with external effects. Never repeat those operations to verify a claim.",
     "",
     "### Blocker Standard",
+    verificationScope,
     "- Set passed=false only when there is strong, concrete, actionable blocker evidence of a contract violation. Cite the requirement and the contradicting artifact, command result or input with expected and observed behavior.",
     "- For a probe to justify a blocker, establish that the contract supports its conditions and that the delivered work caused the mismatch. If the probe introduces an extra obligation or causes the disputed effect itself, narrow it. Keep uncertain scope in non-blocking findings.",
     "- Explain how a retry could demonstrate recovery. Reserve external blockers for required authority or inputs the worker cannot obtain. Report uncertainty and optional improvements as findings.",
@@ -465,11 +468,13 @@ export function renderOutcomeVerificationPrompt(input: OutcomeVerificationPrompt
     ...(input.declared_artifact_snippets.length === 0
       ? ["(no declared artifacts for this node)"]
       : input.declared_artifact_snippets.flatMap((snippet) => [...renderArtifactSnippet(snippet), ""])),
+    ...(input.acceptance ? acceptanceInstructions(input.acceptance) : []),
     "## Output",
     "Respond with exactly one fenced ```json``` block matching this schema:",
     "{",
     '  "passed": boolean,',
     '  "summary": string,',
+    ...(input.acceptance ? ['  "coverage": [{"id": string, "source": string, "evidence": string}], // passing verdict only'] : []),
     '  "findings": [',
     "    {",
     '      "severity": "blocker" | "high" | "medium" | "low",',

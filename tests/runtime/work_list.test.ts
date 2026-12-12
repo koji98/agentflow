@@ -15,7 +15,7 @@ import { buildEvalTracePacket } from "../../src/evals/trace.js";
 import { finalAttemptIds } from "../../src/runtime/attempts.js";
 import { runCompiledGraph } from "../../src/runtime/core/engine.js";
 import type { AgentInvocation, HarnessAdapter } from "../../src/runtime/harness/types.js";
-import { markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
+import { markInvocationRuntimeReady, projectCoverage } from "../helpers/agentflow-runtime.js";
 import { createPassingDeliveryHarness } from "../helpers/delivery-curation.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
 
@@ -205,7 +205,7 @@ function buildHarness(): HarnessAdapter {
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Work-list runtime test verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Work-list runtime test verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -255,7 +255,7 @@ function buildDeepWorkHarness(state: { runItemsCalls: number }): HarnessAdapter 
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Work-list deep-work verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Work-list deep-work verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -314,7 +314,7 @@ function buildDraftContractFailureHarness(state: { executeCalls: number; sawCont
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Work-list contract-failure retry verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Work-list contract-failure retry verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -385,7 +385,7 @@ function buildSkippedPublisherHarness(state: { publishCalls: number }): HarnessA
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Skipped-publisher verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Skipped-publisher verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -460,7 +460,7 @@ function buildParallelCriteriaHarness(
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Work-list verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Work-list verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -525,7 +525,7 @@ function buildMalformedCriterionHarness(): HarnessAdapter {
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -578,7 +578,7 @@ function buildDraftValidationObjectFailureHarness(state: { executeCalls: number;
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Work-list validation-entry retry verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Work-list validation-entry retry verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -682,7 +682,7 @@ function buildLowRequiredCriterionHarness(state: { itemRuns: number }): HarnessA
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Work-list verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Work-list verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -759,7 +759,7 @@ function buildPhasedDeepWorkHarness(state: {
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Phased item verifier accepted final artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Phased item verifier accepted final artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -852,7 +852,7 @@ function buildTwoItemHarness(state: { itemOrder: string[]; secondSawPriorResults
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Two-item work-list verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Two-item work-list verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -921,7 +921,7 @@ function buildTwoItemParentRetryHarness(state: { itemOrder: string[]; w2Attempts
           transcript: {
             last_message: [
               "```json",
-              JSON.stringify({ passed: true, summary: "Two-item retry verifier accepted the artifacts.", findings: [] }),
+              JSON.stringify({ passed: true, ...projectCoverage(invocation), summary: "Two-item retry verifier accepted the artifacts.", findings: [] }),
               "```"
             ].join("\n")
           }
@@ -1004,6 +1004,7 @@ function buildDeepWorkOutcomeRetryHarness(state: { runItemsCalls: number; reject
                 : {
                     passed: true,
                     summary: "Verifier accepted the repaired item evidence.",
+                    ...projectCoverage(invocation),
                     ...(invocation.rubric?.includes("## Prior failure witnesses") ? { rechecks: [{ id: "W1", input: "item w1 validation", status: "satisfied", observed: "Result recorded", evidence: "item-result.json, validation.passed" }] } : {}),
                     findings: []
                   }),
@@ -1251,7 +1252,7 @@ describe("runtime pattern_work_list", () => {
     expect(firstItemPrompt).toContain('"passed": ["<short evidence string>"]');
     expect(firstItemPrompt).toContain('"failed_then_fixed": []');
     expect(firstItemPrompt).toContain("Use failed_then_fixed, not fixed.");
-    expect(firstItemPrompt).toContain("Keep changes within its scope.");
+    expect(firstItemPrompt).toContain("repair within scope.");
     expect(firstItemPrompt).toContain("Do not use field item_id.");
     const publishAttempt = attempts.find((attempt) => attempt.authored_id === "deliver");
     const workItems = JSON.parse(await readFile(publishAttempt!.artifacts.work_items, "utf8")) as {

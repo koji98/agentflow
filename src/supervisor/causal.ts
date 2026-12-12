@@ -138,25 +138,68 @@ function collectUpstreamCone(options: {
   return cone.sort((left, right) => left.distance - right.distance || left.compiled_id.localeCompare(right.compiled_id));
 }
 
-function nearestUpstreamWorker(
-  cone: SupervisorCausalConeNode[],
-  topology: SchedulerTopology
-): CompiledExecutableNode | undefined {
-  const worker = cone.find((candidate) => candidate.kind === "agent" || candidate.kind === "exec");
-  return worker ? topology.nodes_by_id.get(worker.compiled_id) : undefined;
+// Bound both the number of downstream replay checks and the choice presented
+// to the supervisor. Never silently discard part of a larger set of owners.
+const maxCheckRepairCandidates = 8;
+
+function readsHistoricalAttempt(node: CompiledExecutableNode): boolean {
+  return node.context.some(item => "ref" in item && [item.attempt, item.iteration].some(selector =>
+    selector !== undefined && selector !== "latest" && selector !== "latest_passed"));
 }
 
-function artifactProducerFromContext(options: {
+function checkProducers(options: {
   symptom: CompiledExecutableNode;
+  symptomAttempt: RuntimeNodeAttempt;
+  attempts: AttemptRegistry;
   graph: CompiledGraph;
   topology: SchedulerTopology;
-}): CompiledExecutableNode | undefined {
-  const ref = contextArtifactRefs(options.symptom.context)[0];
-  if (!ref) {
-    return undefined;
+  nodeStatuses: Map<string, RuntimeNodeStatus>;
+}): CompiledExecutableNode[] {
+  // Only cross gates that can be evaluated again in this execution scope.
+  // In particular, a previously successful exec might have external effects.
+  const { symptom, topology, nodeStatuses } = options;
+  if (symptom.is_cleanup || readsHistoricalAttempt(symptom)) return [];
+  const pending = new Set([symptom.compiled_id]);
+  const producers = new Set<CompiledExecutableNode>();
+  for (const id of pending) {
+    for (const edge of getIncomingEdges(topology, id)) {
+      const node = topology.nodes_by_id.get(edge.from);
+      if (edge.kind !== "flow" || edge.on !== "passed" || edge.is_cleanup || !node || node.is_cleanup ||
+          node.repeat_scope_id !== symptom.repeat_scope_id || nodeStatuses.get(edge.from) !== "passed") continue;
+      if (node.repeat_scope_id && latestAttempt(options.attempts, edge.from)?.iteration_index !== options.symptomAttempt.iteration_index) continue;
+      if (node.kind === "check" && !readsHistoricalAttempt(node)) pending.add(edge.from);
+      // Managed plans and publications have narrower jobs than the underlying
+      // execution worker. A live Deep Work worker can repair its own cycle.
+      if (node.kind === "agent" && !node.lowered_from && !node.managed_runtime &&
+          (!node.managed_prompt || (node.repeat_scope_id && node.managed_prompt.phase === "execute"))) producers.add(node);
+    }
   }
-  const compiledId = options.graph.authored_to_compiled[ref.node]?.[0];
-  return compiledId ? options.topology.nodes_by_id.get(compiledId) : undefined;
+
+  const refs = symptom.context.filter(item => "ref" in item);
+  const sources = new Set(refs.flatMap(ref => options.graph.authored_to_compiled[ref.node] ?? []));
+  const explicit = [...sources].some(id => topology.nodes_by_id.get(id)?.kind !== "check");
+  const eligible = [...producers].filter(node => explicit
+    ? sources.has(node.compiled_id)
+    : node.repo === symptom.repo && node.effective_policy.sandbox !== "read-only");
+  if (eligible.length > maxCheckRepairCandidates) return [];
+
+  // A parallel consumer may already have published one producer's old result.
+  // Only settled checks can be invalidated and rerun after a repair.
+  return eligible.filter(producer => {
+    const consumed = new Set([producer.compiled_id]);
+    for (const id of consumed) {
+      for (const edge of getOutgoingEdges(topology, id)) {
+        if (edge.kind !== "flow" || edge.is_cleanup || edge.to === symptom.compiled_id) continue;
+        const status = nodeStatuses.get(edge.to);
+        if (!status || status === "pending") continue;
+        const consumer = topology.nodes_by_id.get(edge.to);
+        if (edge.on !== "passed" || status !== "passed" || consumer?.kind !== "check" ||
+            consumer.repeat_scope_id !== symptom.repeat_scope_id || readsHistoricalAttempt(consumer)) return false;
+        consumed.add(edge.to);
+      }
+    }
+    return true;
+  });
 }
 
 function resultTimedOut(result: RuntimeNodeExecutionResult | undefined): boolean {
@@ -224,18 +267,6 @@ function classifyCurrentNodeOperation(classification: FailureClassification): Su
   return "repair_current_node";
 }
 
-function shouldConsiderArtifactProducer(options: {
-  symptomNode: CompiledExecutableNode;
-  classification: FailureClassification;
-}): boolean {
-  if (options.symptomNode.kind === "check") {
-    return options.classification.evidence.verification_substrate_failure !== true;
-  }
-
-  return options.classification.class === "artifact_contract_failure"
-    && options.symptomNode.kind !== "agent";
-}
-
 export function buildSupervisorCausalContext(options: {
   graph: CompiledGraph;
   topology: SchedulerTopology;
@@ -272,59 +303,41 @@ export function buildSupervisorCausalContext(options: {
     requiresInvestigation: options.repeatedFingerprintCount >= 2
   }));
 
-  const artifactProducer = shouldConsiderArtifactProducer({
-    symptomNode: options.symptomNode,
-    classification: options.classification
-  })
-    ? artifactProducerFromContext({
-        symptom: options.symptomNode,
-        graph: options.graph,
-        topology: options.topology
-      })
-    : undefined;
-  if (artifactProducer) {
-    candidates.push(makeTarget({
-      operation: "repair_artifact",
-      target: artifactProducer,
-      symptom: options.symptomNode,
-      attempt: options.symptomAttempt,
-      attempts: options.attempts,
-      confidence: "medium",
-      reason: "The failed node consumed an upstream artifact, so the producer may be the causal source.",
-      evidence: contextArtifactRefs(options.symptomNode.context).map((ref) => `Context artifact ref: ${ref.node}.${ref.artifact}`),
-      requiresInvestigation: options.repeatedFingerprintCount >= 2
-    }));
-  }
-
   if (
     options.symptomNode.kind === "check"
     && !resultTimedOut(options.result)
-    && options.classification.evidence.verification_substrate_failure !== true
-    && options.classification.class !== "policy_or_scope_risk"
+    && options.classification.retryable
+    && currentOperation === "repair_current_node"
   ) {
-    const upstreamWorker = nearestUpstreamWorker(upstreamCone, options.topology);
-    if (upstreamWorker) {
+    const workers = checkProducers({ ...options, symptom: options.symptomNode });
+    const ambiguous = workers.length > 1;
+    if (ambiguous) {
+      candidates[0]!.requires_investigation = true;
+      candidates[0]!.evidence.push("Multiple producers could own the failing input. Identify the responsible execution before retrying a worker.");
+    }
+    for (const upstreamWorker of workers) {
       candidates.push(makeTarget({
         operation: "repair_upstream_node",
         target: upstreamWorker,
         symptom: options.symptomNode,
         attempt: options.symptomAttempt,
         attempts: options.attempts,
-        confidence: "high",
-        reason: "The check is a detector. Its failure most likely points to the nearest upstream worker that produced the checked state.",
+        confidence: ambiguous ? "medium" : "high",
+        reason: ambiguous
+          ? "This passed agent is one possible owner of the checked input."
+          : "A single passed agent owns the checked input within the current execution scope.",
         evidence: [
           `Failed check goal: ${options.symptomNode.intent.goal}`,
-          `Nearest upstream worker: ${upstreamWorker.authored_id}`
+          `Upstream worker: ${upstreamWorker.authored_id} (${upstreamWorker.repo})`,
+          ...contextArtifactRefs(options.symptomNode.context).map(ref => `Context artifact ref: ${ref.node}.${ref.artifact}`)
         ],
-        requiresInvestigation: options.repeatedFingerprintCount >= 2
+        requiresInvestigation: ambiguous || options.repeatedFingerprintCount >= 2
       }));
     }
   }
 
-  const selected =
-    candidates.find((candidate) => candidate.operation === "repair_upstream_node")
-    ?? candidates.find((candidate) => candidate.operation === "repair_artifact" && candidate.target_compiled_id !== options.symptomNode.compiled_id)
-    ?? candidates[0]!;
+  // The first entry is always the symptom. Never break a tie by graph order.
+  const selected = candidates.length === 2 ? candidates[1]! : candidates[0]!;
 
   if (options.repeatedFingerprintCount >= 2 && selected.operation !== "pause_for_authority") {
     selected.requires_investigation = true;

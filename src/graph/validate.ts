@@ -14,20 +14,17 @@ import type {
   ExecutableGraphNode,
   ResolvedArtifactContextRef,
   ManagedToolDefinition,
-  SupportReference,
-  GraphProfile,
-  HarnessConfig
+  SupportReference
 } from "./authored.js";
 import { normalizeAuthoredGraphDocument } from "./normalize.js";
 import type { LoweredManagedNode } from "./normalize.js";
-import { resolveLaunchConfig, resolveNodePolicy, resolveSupervisorPolicy } from "./profiles.js";
+import { resolveLaunchConfig, resolveNodePolicy } from "./profiles.js";
 import {
   reservedArtifactNames,
   reservedToolNames,
   toolNamePattern
 } from "./schema.js";
 import type { GraphDiagnostic } from "./schema.js";
-import type { HarnessName } from "./schema.js";
 import { expandPluginWorkflows, type PluginToolExport, type ResolvedPlugin } from "../plugins/workflows.js";
 import {
   loadResolvedSkillSources,
@@ -215,61 +212,6 @@ function validateEnvFiles(
       });
     }
   });
-}
-
-function pushUniqueDiagnostic(
-  diagnostics: ValidationDiagnostic[],
-  seen: Set<string>,
-  diagnostic: ValidationDiagnostic
-): void {
-  const key = `${diagnostic.path}\n${diagnostic.message}`;
-  if (seen.has(key)) {
-    return;
-  }
-
-  seen.add(key);
-  diagnostics.push(diagnostic);
-}
-
-function validateHarnessConfigForHarness(
-  profileName: string,
-  profile: GraphProfile | undefined,
-  harness: HarnessName | undefined,
-  path: string,
-  diagnostics: ValidationDiagnostic[],
-  seen: Set<string>
-): void {
-  const harnessConfig: HarnessConfig | undefined = profile?.harness_config;
-  if (!harnessConfig || !harness) {
-    return;
-  }
-
-  if (harness === "codex-cli" && harnessConfig.cursor) {
-    pushUniqueDiagnostic(diagnostics, seen, {
-      path: `${path}.cursor`,
-      message: `Profile "${profileName}" resolves to harness "codex-cli" and cannot declare cursor harness config.`
-    });
-  }
-
-  if (harness === "cursor-cli" && harnessConfig.codex) {
-    pushUniqueDiagnostic(diagnostics, seen, {
-      path: `${path}.codex`,
-      message: `Profile "${profileName}" resolves to harness "cursor-cli" and cannot declare codex harness config.`
-    });
-  }
-
-  if (
-    harness === "cursor-cli" &&
-    harnessConfig.isolation === "inherit_user" &&
-    (harnessConfig.cursor?.config || harnessConfig.cursor?.permissions)
-  ) {
-    pushUniqueDiagnostic(diagnostics, seen, {
-      path,
-      message:
-        `Profile "${profileName}" uses cursor-cli with isolation "inherit_user"; ` +
-        "declared cursor.config and cursor.permissions require isolated generated config."
-    });
-  }
 }
 
 function validateArtifactReference(
@@ -666,7 +608,6 @@ async function validateNormalizedDocument(
   const skillSourcesByAlias = new Map<string, ResolvedSkillSource>(
     (options.resolved_skill_sources ?? []).map((source) => [source.alias, source])
   );
-  const harnessConfigDiagnostics = new Set<string>();
 
   const graphToolValidation = validateToolDeclarations(
     document.tools ?? {},
@@ -677,32 +618,6 @@ async function validateNormalizedDocument(
 
   Object.entries(document.profiles ?? {}).forEach(([profileName, profile]) => {
     validateEnvFiles(profile.env_files, `$.profiles.${profileName}.env_files`, diagnostics);
-    validateHarnessConfigForHarness(
-      profileName,
-      profile,
-      profile.harness,
-      `$.profiles.${profileName}.harness_config`,
-      diagnostics,
-      harnessConfigDiagnostics
-    );
-
-    if (profile.harness === "cursor-cli" && profile.reasoning_effort !== undefined) {
-      diagnostics.push({
-        path: `$.profiles.${profileName}.reasoning_effort`,
-        message:
-          `Cursor profile "${profileName}" cannot set reasoning_effort because Cursor model ids encode reasoning effort. ` +
-          "Choose the appropriate Cursor model id instead."
-      });
-    }
-
-    if (profile.harness === "cursor-cli" && profile.ai_check_defaults?.reasoning_effort !== undefined) {
-      diagnostics.push({
-        path: `$.profiles.${profileName}.ai_check_defaults.reasoning_effort`,
-        message:
-          `Cursor profile "${profileName}" cannot set ai_check_defaults.reasoning_effort because Cursor model ids encode reasoning effort. ` +
-          "Choose the appropriate Cursor model id instead."
-      });
-    }
   });
 
   if (document.config_schema) {
@@ -732,76 +647,12 @@ async function validateNormalizedDocument(
   });
 
   const launch = resolveLaunchConfig(document);
-  const supervisorResolution = resolveSupervisorPolicy(document, launch);
-  if (supervisorResolution.supervisor_profile && !supervisorResolution.supervisor_profile.harness) {
-    validateHarnessConfigForHarness(
-      supervisorResolution.profile_name ?? document.supervision.profile,
-      supervisorResolution.supervisor_profile,
-      supervisorResolution.policy?.harness,
-      `$.profiles.${supervisorResolution.profile_name ?? document.supervision.profile}.harness_config`,
-      diagnostics,
-      harnessConfigDiagnostics
-    );
-  }
 
   visitNodes(document.graph, (node, metadata) => {
     if (node.type === "agent" || (node.type === "check" && node.check_kind === "ai")) {
       const resolution = resolveNodePolicy(document, launch, node);
       for (const diagnostic of resolution.diagnostics) {
         diagnostics.push(diagnostic);
-      }
-
-      const runtimeProfile = node.runtime?.profile;
-      const effectiveProfileName = runtimeProfile ?? launch.launch_profile;
-      const effectiveProfile = runtimeProfile ? resolution.node_profile : resolution.launch_profile;
-      if (effectiveProfile && !effectiveProfile.harness) {
-        validateHarnessConfigForHarness(
-          effectiveProfileName,
-          effectiveProfile,
-          resolution.policy.harness,
-          `$.profiles.${effectiveProfileName}.harness_config`,
-          diagnostics,
-          harnessConfigDiagnostics
-        );
-      }
-
-      if (resolution.policy?.harness === "cursor-cli" && node.reasoning_effort !== undefined) {
-        diagnostics.push({
-          path: `${metadata.path}.reasoning_effort`,
-          message:
-            `Cursor node "${node.id}" cannot set reasoning_effort because Cursor model ids encode reasoning effort. ` +
-            "Choose the appropriate Cursor model id instead."
-        });
-      }
-
-      if (
-        resolution.policy?.harness === "cursor-cli" &&
-        runtimeProfile &&
-        resolution.node_profile?.harness !== "cursor-cli" &&
-        resolution.node_profile?.reasoning_effort !== undefined
-      ) {
-        diagnostics.push({
-          path: `$.profiles.${runtimeProfile}.reasoning_effort`,
-          message:
-            `Cursor profile "${runtimeProfile}" cannot set reasoning_effort because Cursor model ids encode reasoning effort. ` +
-            "Choose the appropriate Cursor model id instead."
-        });
-      }
-
-      if (
-        resolution.policy?.harness === "cursor-cli" &&
-        node.type === "check" &&
-        node.check_kind === "ai" &&
-        runtimeProfile &&
-        resolution.node_profile?.harness !== "cursor-cli" &&
-        resolution.node_profile?.ai_check_defaults?.reasoning_effort !== undefined
-      ) {
-        diagnostics.push({
-          path: `$.profiles.${runtimeProfile}.ai_check_defaults.reasoning_effort`,
-          message:
-            `Cursor profile "${runtimeProfile}" cannot set ai_check_defaults.reasoning_effort because Cursor model ids encode reasoning effort. ` +
-            "Choose the appropriate Cursor model id instead."
-        });
       }
 
       if (

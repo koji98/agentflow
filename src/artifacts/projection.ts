@@ -469,6 +469,7 @@ function buildEventSummary(
         ...nodeIdentity,
         summary: `Supervisor ${String(payload.kind ?? "decision")}${payload.action ? `: ${String(payload.action)}` : ""} - ${String(payload.reason ?? "no reason recorded")}.`
       };
+    case "supervisor.diagnosis.started":
     case "supervisor.intervention.started":
       return {
         ...nodeIdentity,
@@ -698,9 +699,16 @@ function buildRunDiagnostics(context: RunProjectionContext): ProjectedRunDiagnos
 
   const diagnostics: ProjectedRunDiagnostic[] = [];
   const seen = new Set<string>();
+  // Keep the cause and the supervisor's response in the four-row summary.
+  // A generic node duration would otherwise displace the check's explanation.
+  const failedChecks = new Set(context.events.flatMap(event =>
+    event.type === "check.evaluated" && event.execution_id && (event.payload as { passed?: boolean } | undefined)?.passed === false
+      ? [event.execution_id] : []));
 
   for (let index = context.events.length - 1; index >= 0; index -= 1) {
-    const projectedEvent = buildProjectedEvent(context.compiled_graph, context.events[index]!);
+    const event = context.events[index]!;
+    if (event.type === "node.completed" && event.execution_id && failedChecks.has(event.execution_id)) continue;
+    const projectedEvent = buildProjectedEvent(context.compiled_graph, event);
     const diagnostic = buildRunDiagnostic(projectedEvent);
     const nodeStatus = diagnostic?.compiled_id
       ? context.state.node_statuses[diagnostic.compiled_id]

@@ -13,6 +13,49 @@ Agentflow also has an offline eval system in `src/evals/`. It is outside the gra
 
 For a more detailed implementation walkthrough with diagrams, see `runtime-lifecycle.md`, `context-and-artifacts.md`, and `runtime-tooling.md`.
 
+## Session ownership and recovery decisions
+
+The unit of continuity is one project. There are three different reasons to invoke a model. Mixing them makes the same conversation responsible for doing the work, explaining its failure and certifying its own success.
+
+| Responsibility | Session lifetime | What survives |
+| --- | --- | --- |
+| Worker | A Codex session owns a substantial outcome. A safe Codex stream disconnect can reconnect to that exact thread. | Workspace, milestones, operation receipts, artifacts, and a fingerprinted submission. |
+| Supervisor | The runtime owns one decision history for the run. A hard decision uses a fresh read-only session with a point-in-time project record. | Eligible targets, cited executions, prior tactics, the next worker result **and the result of the original gate**, budget and unresolved examples. |
+| Verifier | Fresh read-only review of a submission or the integrated result. | Verdict, observations for the graph requirements and exact cases to recheck. |
+
+A permanent supervisor chat would need to survive compaction, a CLI crash and changes to the evidence. It could also defend a repair it proposed. Instead the runtime reconstructs the decision from durable sources at the time of the failure. A fresh reviewer sees the current work and is free to reject an earlier strategy. Earlier recommendations are evidence, never new scope. [Project state](../../src/supervisor/project_state.ts) builds the same view for recovery and final review.
+
+### Example of an ambiguous failure
+
+Two workers produce the count and signed total on a receipt. Both pass independently. The integrated check sees an incorrect total. A local failure message only says the check failed. Repeating the check could spend the entire recovery budget. Arbitrarily rerunning both writers risks breaking the correct count.
+
+1. [Causal analysis](../../src/supervisor/causal.ts) follows dependencies and artifact references. It excludes owners whose prior results cannot safely be replaced. It can offer up to eight eligible upstream executions at a join.
+2. The runtime charges one intervention and records the pending diagnosis. [Project diagnosis](../../src/supervisor/project_diagnosis.ts) inspects the approved goals, selected evidence, user constraints, progress, failed check, prior attempts and remaining gates. It can distinguish a transient change to a correct file from a persistent defect in the test. A repair includes a target execution, a concrete reason, what to preserve, a next step and a way to falsify the repair.
+3. The runtime verifies that the cited executions are current and the target is eligible. An unsupported choice cannot redirect a writer. With several possible owners and no supported diagnosis, recovery stops. A model cannot authorize a publication, grant credentials, lower the bar or add retries.
+4. The selected worker receives the correction under its original contract. The scheduler reopens affected checks. The next diagnosis records whether the original check passed even if the repair worker passed locally. Identical output with a reworded diagnosis alone cannot renew the same strategy. The final reviewer inspects both figures together.
+
+For a first, actionable local defect the verifier can supply the correction directly. Simple deterministic failures still use runtime policy. The supervisor also considers project-level diagnosis for stalled workers, recurring failures and unsuccessful cross-node repairs. The spend is bounded by the graph's intervention budget. Diagnosis is event-driven and has no continuous chat process watching every token. A busy, unproductive worker can evade specific stall detectors until its wall deadline. Use observable intermediate outcomes for especially costly work.
+
+See [the product rationale](../product/loop-model.md#hand-off-a-project), [worker liveness](runtime-tooling.md#worker-lifecycle), and [project acceptance](outcome-verification.md#project-acceptance).
+
+## Where an unattended run can go wrong
+
+| Failure | Runtime response | Remaining limit |
+| --- | --- | --- |
+| The graph describes an implementation but misses the real user need | Validation exposes the resolved graph. Review checks each approved requirement. | No reviewer can recover an unstated requirement reliably. Include examples and outcomes visible to the user. |
+| A worker loses its connection midway through work | Reconnect a safe Codex turn, otherwise use durable progress and a bounded recovery decision. | An interrupted external effect needs a receipt or independent reconciliation before retry. |
+| A worker is silent or repeats the same failing command | Idle and wall limits, process group shutdown, and diagnostic evidence bound the attempt. | Varied busywork can still look productive. A machine restart needs explicit CLI resume. |
+| Another branch overwrites verified work | Serialize conflicting workspaces, verify artifact fingerprints and inspect the integrated result. | An earlier branch check only covers what it saw. Place consumer checks after the join. |
+| A reviewer fails or asks for work beyond scope | Retry malformed verdicts against the same submission. Require a blocker to cite an approved requirement and an example. | A model can still misjudge scope or evidence. A user-facing executable test provides an independent signal. |
+| A repair helps one component and breaks another | Reopen affected gates, keep the prior examples and review the result again. | If safe replay is impossible or the budget runs out, report the gap and preserve evidence. |
+| Delivery differs from the reviewed work | Compare Git trees and artifact fingerprints during capture and retain the worktree on failure. | Ignored files and external state need explicit artifacts or receipts. Non-Git in-place runs lack a Git tree comparison. |
+
+### Measuring reliability
+
+In the [repository supervision study](../../evals/agentflow-engineering-parity/studies/repo-supervision/README.md) both arms passed all 72 prewritten group evaluations. Two of six supervised runs exhausted their budgets. Further probes found defects even in accepted work. A high node pass rate alone would hide both problems.
+
+For a new project class, freeze the user-facing probes before running trials. Give a direct harness and Agentflow identical inputs, permissions, model and clean starting trees. For each run, apply the actual delivery to a clean checkout and test it independently. Count accepted deliveries that fail a probe, correct results blocked by review, human interventions, repeat failures, elapsed time and cost. Preserve adverse cases as regression tests. Repeat with a disconnect, an interrupted review, a late regression and a blocked dependency. A short fault injection establishes behavior under that fault. Only long live trials can measure sustained unattended success.
+
 ## Authored Graph
 
 Required top-level fields:
@@ -123,19 +166,18 @@ See `context-and-artifacts.md` for the context resolution lifecycle, repeat sele
 
 ## Harness Contract
 
-Codex CLI and Cursor CLI are adapters behind one Agentflow harness contract. Both receive:
+Agentflow calls Codex CLI for every `agent` node. Each invocation receives the resources specified for that attempt.
 
-- the same rendered prompt envelope
-- the same agent-facing context brief
-- the same generated `af` runtime CLI
-- the same artifact contract
-- the same plugin tool contract
-- the same sandbox and timeout policy
-- the same `$AGENTFLOW_OUTPUT_DIR`
+- Rendered prompt and agent-facing context brief
+- Generated `af` runtime CLI
+- Artifact contract
+- Granted plugin tools
+- Sandbox and timeout policy
+- `$AGENTFLOW_OUTPUT_DIR`
 
-Both adapters also support `check_kind: "ai"`. AI checks run in the read-only sandbox and must return structured evaluation JSON. Codex checks have network access by default so they can start local test servers; app files stay read-only. See [Codex permissions](codex-permissions.md). Cursor runs with JSON output enabled and uses Cursor model ids directly; graphs must not set `reasoning_effort` on Cursor profiles or Cursor agent/check nodes.
+Codex runs `check_kind: "ai"` in a read-only sandbox and returns structured evaluation JSON. AI checks have network access by default so they can start local test servers while app files remain read-only. See [Codex permissions](codex-permissions.md).
 
-Continuity comes from Agentflow artifacts and resume logic, not from assuming persistent harness chat state.
+A worker can reconnect to its own thread after a safe stream disconnect. A supervisor retry or CLI resume starts from recorded evidence and retained workspace state.
 
 ## Agent Runtime CLI
 
@@ -143,7 +185,7 @@ Continuity comes from Agentflow artifacts and resume logic, not from assuming pe
 
 The runtime metadata file referenced by `$AGENTFLOW_RUNTIME_METADATA` includes run id, graph id, agent id, node id, workspace path, runtime artifact destination, context paths, declared artifacts, granted plugin tool metadata, and non-secret credential metadata. It does not contain credential values. Runtime preflight checks required credential availability before the agent runs; secret fields stay in macOS Keychain and are resolved only for the plugin subprocess. Default agent-facing prompts and `af orient` do not expose transient artifact destination paths; agents publish declared artifacts with `af artifact write <name>` or `af artifact write <name> --file <path>`.
 
-`af` commands are runtime-owned and file-backed against the run root. In sandboxed harnesses, the generated wrapper sends the command to the parent Agentflow broker through an ephemeral `/tmp` request channel; the parent performs the canonical run-root write and returns stdout/stderr to the agent. This keeps the agent command surface simple while preventing harness writable-root differences from causing artifact, milestone, or completion-packet failures.
+`af` commands are runtime-owned and file-backed against the run root. In a sandboxed Codex session, the generated wrapper sends the command to the parent Agentflow broker through an ephemeral `/tmp` request channel; the parent performs the canonical run-root write and returns stdout/stderr to the agent. This keeps the agent command surface simple while preventing harness writable-root differences from causing artifact, milestone, or completion-packet failures.
 
 - `af orient` orients the node against the current runtime contract and context pointers.
 - `af milestone add/log/complete/block` records macro work state and audit evidence.
@@ -225,7 +267,7 @@ Agentflow has two human-in-the-loop mechanisms, and they are intentionally diffe
 
 `checkpoint` is authored workflow structure. It is a planned human gate that reviews a declared artifact at a known point in the graph. In this release, checkpoints are valid only inside `repeat` bodies so a deny decision can feed the next iteration with operator feedback. A checkpoint used as the repeat `until` node behaves like the loop's planned decision sensor: pass exits the loop, deny can drive another iteration, and abort cancels the run.
 
-`pause_for_authority` is the persisted run state for a typed authority pause. It is not an authored node, and the supervisor reaches it only after a trusted runtime component emits an `AuthorityRequest`. Trusted producers are checkpoint execution, credential/readiness preflight, harness adapters, and explicit operator input. The fixed authority categories are missing credentials, missing harness authentication, planned checkpoints, external side-effect approval, and operator-authored pauses. Free text from agents, verifiers, helpers, stderr, plugin tool debug files, and completion blockers cannot create an authority pause. Graph contract changes, repo/sandbox/scope expansion, product ambiguity, local context gaps, validation issues, artifact failures, workspace pollution, and recoverable environment failures recover autonomously or fail contractually with evidence. A pause writes durable run state, records `supervisor.paused`, sets the run status to `paused`, and waits for `agentflow resume --human-action ...`.
+`pause_for_authority` is the persisted run state for a typed authority pause. It is not an authored node, and the supervisor reaches it only after a trusted runtime component emits an `AuthorityRequest`. Trusted producers are checkpoint execution, credential/readiness preflight, the Codex adapter, and explicit operator input. The fixed authority categories are missing credentials, missing harness authentication, planned checkpoints, external side-effect approval, and operator-authored pauses. Free text from agents, verifiers, helpers, stderr, plugin tool debug files, and completion blockers cannot create an authority pause. Graph contract changes, repo/sandbox/scope expansion, product ambiguity, local context gaps, validation issues, artifact failures, workspace pollution, and recoverable environment failures recover autonomously or fail contractually with evidence. A pause writes durable run state, records `supervisor.paused`, sets the run status to `paused`, and waits for `agentflow resume --human-action ...`.
 
 This mirrors the durable interrupt/resume shape used by production agent runtimes: the run state is persisted before asking a human, resources are released, and resume input is recorded as part of the audit trail. Agentflow implements that locally through run-root artifacts rather than a remote checkpoint database.
 
@@ -255,7 +297,7 @@ Evaluation has five lanes:
 - `suite.ts`: suite loading, path-specific validation diagnostics, graph-template rendering, and strict judge JSON parsing.
 - `runner.ts`: trial environment setup, local docs/tool fixture wiring, deterministic simulation proxy wiring, normal `agentflow run` execution, trace packet writing, criteria evaluation, scorecard aggregation, reports, inspect, and compare.
 - `trace.ts`: normalized packet extraction from run roots, including trajectory, supervisor recovery-learning evidence, prompt/context diagnostics summaries, delivery state, and compact metrics.
-- `graders.ts`: custom script criterion execution and quality criterion invocation through the same Codex/Cursor-compatible harness interface as AI checks.
+- `graders.ts`: custom script criterion execution and quality criterion invocation through the same Codex CLI interface as AI checks.
 
 Eval runner inputs are local files. A trial copies the scenario repo environment, optionally initializes git, optionally starts a local docs environment, optionally places copied tool fixtures on `PATH`, optionally creates deterministic simulation proxy tools, renders a graph template with scenario/variant/environment placeholders, and runs the rendered graph through the normal runtime. When a run root exists, grading proceeds even if the graph failed or paused so expected failure and expected pause cases can be scored.
 
@@ -279,7 +321,7 @@ Policy rules:
 
 - declaring a managed tool in top-level `tools` registers it for reuse; granting it through node support or a capability is the operator approval to expose that CLI to that agent
 - tool wrappers run inside the same node sandbox and timeout
-- credential values are checked by runtime-owned preflight, and credential values plus non-secret managed tool `config` values are resolved for the plugin subprocess without exporting them into the Codex or Cursor harness environment
+- credential values are checked by runtime-owned preflight, and credential values plus non-secret managed tool `config` values are resolved for the plugin subprocess without exporting them into the Codex CLI environment
 - plugin manifests do not declare default CLI arguments; exact tool CLI arguments belong in the tool's `--help` and are passed by the agent when invoking the callable tool
 - `config_schema` only validates graph-provided default config values
 - executable `--help` is required for every plugin tool, must run without credentials or side effects, and is checked by `agentflow validate --graph ...`

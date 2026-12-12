@@ -482,7 +482,8 @@ describe("runtime failure modes", () => {
             },
             profiles: {
                 default: {
-                    harness: "codex-cli"
+                    harness: "codex-cli",
+                    sandbox: "read-only"
                 }
             },
             graph: {

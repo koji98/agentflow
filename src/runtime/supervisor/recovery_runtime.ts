@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { CompiledExecutableNode } from "../../graph/compiled.js";
 import { ArtifactWriter } from "../../artifacts/writer.js";
 import type { RuntimeNodeAttempt } from "../attempts.js";
@@ -47,27 +48,6 @@ export function computeRetryDelayMs(repeatedFingerprintCount: number): number {
   return Math.min(max, base * (2 ** exponent));
 }
 
-export async function sleepForRetryDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  if (ms <= 0) {
-    return;
-  }
-
-  await new Promise<void>((resolveSleep, reject) => {
-    const timer = setTimeout(resolveSleep, ms);
-    const abort = () => {
-      clearTimeout(timer);
-      reject(new Error("Retry delay canceled."));
-    };
-
-    if (signal?.aborted) {
-      abort();
-      return;
-    }
-
-    signal?.addEventListener("abort", abort, { once: true });
-  });
-}
-
 function supervisorRecoveryCycleMaxAttempts(): number {
   const configured = Number.parseInt(process.env.AGENTFLOW_SUPERVISOR_RECOVERY_MAX_ATTEMPTS ?? "", 10);
   if (Number.isFinite(configured) && configured >= 1) {
@@ -76,7 +56,7 @@ function supervisorRecoveryCycleMaxAttempts(): number {
   return 3;
 }
 
-export async function runSupervisorRecoveryCycleWithRuntimeBackoff(options: {
+export async function runSupervisorRecoveryCycleWithRuntimeBackoff<T>(options: {
   signal: AbortSignal | undefined;
   node: CompiledExecutableNode;
   attempt: RuntimeNodeAttempt;
@@ -85,13 +65,16 @@ export async function runSupervisorRecoveryCycleWithRuntimeBackoff(options: {
   decisionId: string;
   targetCompiledId: string;
   emitEvent: RuntimeSupervisorEventEmitter;
-  run: () => Promise<SupervisorRecoveryCycleResult>;
-}): Promise<SupervisorRecoveryCycleRetryResult<SupervisorRecoveryCycleResult>> {
+  run: () => Promise<T>;
+}): Promise<SupervisorRecoveryCycleRetryResult<T>> {
   return runSupervisorRecoveryCycleWithBackoff({
+    signal: options.signal,
     maxAttempts: supervisorRecoveryCycleMaxAttempts(),
     run: options.run,
     delayForAttempt: computeRetryDelayMs,
-    sleep: (delayMs) => sleepForRetryDelay(delayMs, options.signal),
+    sleep: (delayMs) => delay(delayMs, undefined, { signal: options.signal }).catch(error => {
+      if (error?.name !== "AbortError") throw error;
+    }),
     onRetry: async (retry) => {
       await options.emitEvent(
         "supervisor.intervention.retry",

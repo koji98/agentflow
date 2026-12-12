@@ -39,14 +39,14 @@ describe("validate:smoke contract", () => {
       fixtureGraphRelativePath: "tests/graph/fixtures/repeat.graph.json",
       fixtureGraphId: "repeat-graph",
       fixtureCommands: ["validate", "validate --show-compiled", "validate --output-dir", "validate --diagram-output"],
-      runHarnessAdapters: ["codex-cli", "cursor-cli"],
+      runHarness: "codex-cli",
       runWorkspaceBackends: ["inplace", "worktree"]
     });
     expect(scriptModule.smokeResidualRisks).toEqual([
       "full unit and runtime test suites are not part of validate:smoke",
       "measured coverage floors are not part of validate:smoke",
       "manual run-artifact inspection is not part of validate:smoke",
-      "real Codex or Cursor installs are not exercised by validate:smoke",
+      "validate:smoke uses a mock Codex binary",
       "abrupt packaged-CLI death or host restart recovery beyond the deterministic suite remains unproven"
     ]);
   });

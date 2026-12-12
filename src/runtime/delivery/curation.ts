@@ -90,6 +90,11 @@ export interface DeliverySourcePacket {
     }>;
   }>;
   validation: {
+    project_review?: {
+      passed: boolean;
+      summary: string;
+      evidence: Array<{ requirement: string; execution_id: string; observation: string }>;
+    };
     milestone_validation_logs: Array<{
       execution_id: string;
       attempt_path?: string;
@@ -744,7 +749,7 @@ export function createHarnessDeliveryCurator(options: {
         contextManifest: input.source_markdown,
         outputDir: join(options.delivery_dir, "evidence", "curator-session"),
         artifacts: {},
-        timeoutSec: options.policy.timeout_sec,
+        timeoutSec: Math.min(options.policy.timeout_sec, 300),
         signal: options.signal,
         rubric: prompt,
         promptPath: options.prompt_path

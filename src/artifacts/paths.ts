@@ -34,6 +34,22 @@ export interface ExecutionDirectoryOptions extends NodeArtifactDirectoryOptions 
   iterationAttemptIndex?: number;
 }
 
+function safeRuntimeStateSegment(value: string): string {
+  const sanitized = value
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "") || "execution";
+  if (sanitized.length <= maxPathSegmentLength) {
+    return sanitized;
+  }
+  const hash = createHash("sha1").update(value).digest("hex").slice(0, 16);
+  const prefix = sanitized.slice(0, 96).replace(/_+$/g, "") || "execution";
+  return `${prefix}_${hash}`;
+}
+
+export function resolveMilestoneStatePath(runtimeDir: string, executionId: string): string {
+  return join(runtimeDir, "milestones", `${safeRuntimeStateSegment(executionId)}.json`);
+}
+
 function sanitizePathSegment(value: string): string {
   const sanitized =
     value

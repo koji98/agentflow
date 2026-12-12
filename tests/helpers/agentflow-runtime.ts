@@ -8,6 +8,14 @@ import type { RuntimeNodeAttempt } from "../../src/runtime/attempts.js";
 import type { RuntimeNodeExecutorContext } from "../../src/runtime/core/engine.js";
 import type { AgentInvocation, HarnessResult } from "../../src/runtime/harness/types.js";
 
+export function projectCoverage(invocation: AgentInvocation) {
+  const requirements = invocation.rubric?.match(/^Project requirements: (.+)$/mu)?.[1];
+  if (!requirements) return {};
+  return { coverage: Object.keys(JSON.parse(requirements)).map(id => ({
+    id, source: "S1", evidence: "Inspected the fixture output for " + id
+  })) };
+}
+
 interface RuntimeReadyTarget {
   runRoot: string;
   runId: string;

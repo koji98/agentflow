@@ -1,0 +1,95 @@
+{
+  "version": "1",
+  "graph_id": "ledger-cli",
+  "intent": {
+    "goal": "Deliver a local CLI for totaling ledger entries in cents.",
+    "acceptance_criteria": [
+      "Running node total.mjs <file> on a JSON array of up to 100 integers between -10000 and 10000 prints their signed decimal sum and a newline.",
+      "An empty array produces 0. Invalid input produces an error on stderr and a nonzero exit with no total on stdout.",
+      "The delivery includes runnable regression tests and brief usage instructions."
+    ],
+    "constraints": [
+      "Do not change existing files or add dependencies.",
+      "Do not publish, push, or contact external services."
+    ]
+  },
+  "repos": {
+    "main": {
+      "path": "../../.."
+    }
+  },
+  "defaults": {
+    "launch_profile": "worker",
+    "workspace_backend": "worktree"
+  },
+  "profiles": {
+    "worker": {
+      "harness": "codex-cli",
+      "sandbox": "workspace-write"
+    },
+    "supervisor": {
+      "harness": "codex-cli",
+      "sandbox": "read-only"
+    }
+  },
+  "supervision": {
+    "profile": "supervisor",
+    "max_total_interventions": 3
+  },
+  "graph": {
+    "type": "sequence",
+    "id": "root",
+    "steps": [
+      {
+        "type": "agent",
+        "id": "deliver",
+        "intent": {
+          "goal": "Implement and test the ledger CLI in total.mjs and total.test.mjs using Node.js built-ins. Exercise the real CLI on valid and invalid files. Document it in the usage artifact.",
+          "acceptance_criteria": [
+            "The command satisfies the graph's input, output and error contracts.",
+            "node --test total.test.mjs passes and the usage artifact gives a reproducible example."
+          ]
+        },
+        "artifacts": {
+          "usage": {
+            "from": "output_dir",
+            "path": "usage.md",
+            "description": "Usage instructions with a reproducible example and the input limits."
+          }
+        }
+      },
+      {
+        "type": "check",
+        "id": "regression",
+        "check_kind": "deterministic",
+        "command": "node",
+        "args": [
+          "--test",
+          "total.test.mjs"
+        ],
+        "intent": {
+          "goal": "Run the delivered CLI regression suite.",
+          "acceptance_criteria": [
+            "The test process exits successfully."
+          ]
+        }
+      },
+      {
+        "type": "check",
+        "id": "consumer",
+        "check_kind": "deterministic",
+        "command": "node",
+        "args": [
+          "docs/examples/graphs/check-ledger.mjs"
+        ],
+        "intent": {
+          "goal": "Check the public command on independent ledger files.",
+          "acceptance_criteria": [
+            "Signed, empty and negative cases print exactly 10, 0 and -7 respectively with a trailing newline.",
+            "Malformed input exits unsuccessfully with an error and no total."
+          ]
+        }
+      }
+    ]
+  }
+}

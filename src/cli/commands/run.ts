@@ -9,8 +9,6 @@ import { resolveLaunchConfig } from "../../graph/profiles.js";
 import { workspaceBackends } from "../../graph/schema.js";
 import { loadAuthoredGraphDocument, summarizeAuthoredGraph } from "../../graph/validate.js";
 import { runCompiledGraph } from "../../runtime/core/engine.js";
-import { createCodexCliHarness } from "../../runtime/harness/codex_cli.js";
-import { createCursorCliHarness } from "../../runtime/harness/cursor_cli.js";
 import {
   createInteractiveCheckpointExecutor,
   createScriptedCheckpointExecutor,
@@ -18,6 +16,7 @@ import {
 } from "../checkpoint.js";
 import {
   collectGraphConfigOverrides,
+  createCliHarnesses,
   createGraphCliInvocation,
   createGraphPathResolution,
   createResumeCliInvocation,
@@ -80,16 +79,14 @@ export const runCommand = {
       };
     }
 
-    const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, graphPath, {
-      ...(configCollection.config_overrides
-        ? { config_overrides: configCollection.config_overrides }
-        : {})
-    });
+    const configOptions = configCollection.config_overrides ? { config_overrides: configCollection.config_overrides } : {};
+    const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, graphPath, configOptions);
     const pathResolution = createGraphPathResolution(
       currentWorkingDirectory,
       graphPath,
       loaded.absolute_path
     );
+    const graphInvocation = { graphPath: loaded.absolute_path, reuseConfig: Boolean(configOptions.config_overrides) };
 
     if (!loaded.document) {
       return {
@@ -102,9 +99,7 @@ export const runCommand = {
           path_resolution: pathResolution,
           next_steps: {
             graph_help: "agentflow graph-help",
-            validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            validate: createGraphCliInvocation("validate", graphInvocation)
           },
           diagnostics: loaded.diagnostics
         }
@@ -126,9 +121,7 @@ export const runCommand = {
           supported_workspace_backends: workspaceBackends,
           next_steps: {
             graph_help: "agentflow graph-help",
-            validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            validate: createGraphCliInvocation("validate", graphInvocation)
           },
           diagnostics: launch.diagnostics
         }
@@ -140,6 +133,7 @@ export const runCommand = {
       launch,
       loaded.lowered_managed_nodes,
       {
+        ...configOptions,
         ...(loaded.resolved_plugins ? { resolved_plugins: loaded.resolved_plugins } : {}),
         ...(loaded.resolved_skill_sources ? { resolved_skill_sources: loaded.resolved_skill_sources } : {}),
         graph_dir: dirname(loaded.absolute_path)
@@ -156,9 +150,7 @@ export const runCommand = {
           graph_path: loaded.absolute_path,
           path_resolution: pathResolution,
           next_steps: {
-            validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            }),
+            validate: createGraphCliInvocation("validate", graphInvocation),
             graph_help: "agentflow graph-help"
           },
           diagnostics: compilation.diagnostics,
@@ -183,9 +175,7 @@ export const runCommand = {
           graph_path: loaded.absolute_path,
           path_resolution: pathResolution,
           next_steps: {
-            validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            validate: createGraphCliInvocation("validate", graphInvocation)
           },
           diagnostics: repoResolution.diagnostics
         }
@@ -218,14 +208,7 @@ export const runCommand = {
       graph_path: loaded.absolute_path,
       authored_graph: loaded.document,
       compile_diagnostics: compilation.diagnostics,
-      harnesses: {
-        "codex-cli": createCodexCliHarness(
-          environment.AGENTFLOW_CODEX_CLI_BIN ? { binary: environment.AGENTFLOW_CODEX_CLI_BIN } : {}
-        ),
-        "cursor-cli": createCursorCliHarness(
-          environment.AGENTFLOW_CURSOR_CLI_BIN ? { binary: environment.AGENTFLOW_CURSOR_CLI_BIN } : {}
-        )
-      },
+      harnesses: createCliHarnesses(environment),
       executors: {
         checkpoint: checkpointExecutor
       },
@@ -298,12 +281,8 @@ export const runCommand = {
         },
         cancel_note: runCancellationText,
         next_steps: {
-          validate: createGraphCliInvocation("validate", {
-            graphPath: loaded.absolute_path
-          }),
-          rerun: createGraphCliInvocation("run", {
-            graphPath: loaded.absolute_path
-          }),
+          validate: createGraphCliInvocation("validate", graphInvocation),
+          rerun: createGraphCliInvocation("run", graphInvocation),
           resume: createResumeCliInvocation(run.run_root)
         },
         latest_run_state: run.state

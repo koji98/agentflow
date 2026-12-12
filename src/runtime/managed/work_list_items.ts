@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 
 import type { ArtifactDefinition, ContextItem } from "../../graph/authored.js";
 import type { CompiledAgentNode, CompiledGraph, ResolvedSkill, ResolvedTool } from "../../graph/compiled.js";
-import type { EffectiveNodePolicy } from "../../graph/profiles.js";
+import { builtInTimeoutSeconds, reviewTimeoutSeconds, type EffectiveNodePolicy } from "../../graph/profiles.js";
 import type { HarnessName } from "../../graph/schema.js";
 import { managedPromptContract } from "../../managed/foundation.js";
 import type { PatternDeepWorkPhaseName, PatternDeepWorkPhaseOverride } from "../../managed/pattern_deep_work.js";
@@ -1564,6 +1564,14 @@ async function loadPriorManagedWorkListProgress(options: {
   return { accepted_results: [] };
 }
 
+function workerFailure(result: HarnessResult, fallback: string): string {
+  const summary = typeof result.metadata?.error === "string" ? result.metadata.error : result.stderr ?? result.stdout ?? fallback;
+  if (result.metadata?.failure_code === "harness_configuration_unsupported") {
+    throw new RuntimeFailureError("harness_configuration_unsupported", summary);
+  }
+  return summary;
+}
+
 async function runManagedWorkListItemAgent(options: {
   context: RuntimeNodeExecutorContext<CompiledAgentNode>;
   harnesses: Partial<Record<HarnessName, HarnessAdapter>>;
@@ -1629,6 +1637,8 @@ async function runManagedWorkListItemAgent(options: {
     outputDir,
     artifacts: options.itemNode.declared_artifacts,
     timeoutSec: options.itemNode.effective_policy.timeout_sec,
+    idleTimeoutSec: options.itemNode.effective_policy.idle_timeout_sec,
+    commandIdleTimeoutSec: options.itemNode.effective_policy.command_idle_timeout_sec,
     signal: options.context.signal,
     ...(options.context.on_stdout_chunk ? { onStdoutChunk: options.context.on_stdout_chunk } : {}),
     ...(options.context.on_stderr_chunk ? { onStderrChunk: options.context.on_stderr_chunk } : {}),
@@ -1800,7 +1810,7 @@ async function evaluateManagedWorkListItemCriteria(options: {
             AGENTFLOW_CONTEXT_ITEM_RESULT: options.itemArtifacts.resultPath,
             AGENTFLOW_CONTEXT_WORK_LIST_LEDGER: options.ledgerPath
           },
-          timeout_sec: options.itemNode.effective_policy.timeout_sec,
+          timeout_sec: Math.min(options.itemNode.effective_policy.timeout_sec, builtInTimeoutSeconds),
           signal: options.context.signal
         });
         const evidencePath = join(criterionDir, "verification.json");
@@ -1857,7 +1867,7 @@ async function evaluateManagedWorkListItemCriteria(options: {
           output_dir: criterionDir,
           skills: options.itemNode.skills,
           cli: options.itemNode.cli,
-          timeout_sec: options.itemNode.effective_policy.timeout_sec,
+          timeout_sec: Math.min(options.itemNode.effective_policy.timeout_sec, reviewTimeoutSeconds),
           signal: options.context.signal
         });
         const criterionFailureCode = aiResult.evaluation.failure_code ??
@@ -2102,7 +2112,7 @@ async function runManagedWorkListDeepWorkItemCycle(options: {
   });
   const planRun = await runPhase("plan", planNode, []);
   if (planRun.result.status !== "passed") {
-    return { lastFailure: planRun.result.stderr ?? planRun.result.stdout ?? `Item ${options.item.id} plan phase failed.` };
+    return { lastFailure: workerFailure(planRun.result, `Item ${options.item.id} plan phase failed.`) };
   }
   const planPath = join(resolveExecutionArtifactsDirectory(planRun.phaseDir), "plan.md");
   try {
@@ -2124,7 +2134,7 @@ async function runManagedWorkListDeepWorkItemCycle(options: {
     contextRow("plan", "artifact", planPath, "Execution plan for this frozen work-list item.", "Use this as guidance; the frozen item contract controls if the plan is incomplete or contradicted by evidence.")
   ]);
   if (executeRun.result.status !== "passed") {
-    return { lastFailure: executeRun.result.stderr ?? executeRun.result.stdout ?? `Item ${options.item.id} execute phase failed.` };
+    return { lastFailure: workerFailure(executeRun.result, `Item ${options.item.id} execute phase failed.`) };
   }
 
   let draftArtifacts: Awaited<ReturnType<typeof readManagedDraftItemArtifacts>>;
@@ -2491,7 +2501,7 @@ export async function runManagedWorkListItems(
         });
 
         if (harnessResult.status !== "passed") {
-          lastFailure = harnessResult.stderr ?? harnessResult.stdout ?? `Item ${item.id} harness failed.`;
+          lastFailure = workerFailure(harnessResult, `Item ${item.id} harness failed.`);
           continue;
         }
 

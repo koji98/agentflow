@@ -24,7 +24,7 @@ describe("validate:confidence contract", () => {
     ]);
     expect(confidenceModule.confidenceResidualRisks).toEqual([
       "operator artifact inspection remains unproven beyond deterministic file and JSON assertions",
-      "real harness behavior stays unproven unless validate:real-harness is also run",
+      "real Codex behavior stays unproven unless validate:real-harness is also run",
       "abrupt packaged-CLI death and reopen behavior remains unproven end to end",
       "machine-specific git, filesystem, auth, and repo-topology variation remains only partially represented"
     ]);

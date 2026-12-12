@@ -1,3 +1,4 @@
+import { parseCoverage, type AcceptanceContract, type AcceptanceEvidence } from "./acceptance.js";
 import {
   outcomeVerificationFindingSeverities,
   type OutcomeVerificationFinding,
@@ -7,6 +8,8 @@ import {
 } from "./types.js";
 
 export interface ParsedOutcomeVerification {
+  coverage?: AcceptanceEvidence[];
+  repair_node?: string;
   passed: boolean;
   summary: string;
   findings: OutcomeVerificationFinding[];
@@ -126,7 +129,7 @@ function extractJsonCandidate(raw: string): { candidate: string; mode: "ok" | "r
 }
 
 export function parseOutcomeVerificationResponse(
-  rawResponse: string, requirements: ReadonlySet<string>, priorWitnesses: RepairWitness[] = []
+  rawResponse: string, requirements: ReadonlySet<string>, priorWitnesses: RepairWitness[] = [], acceptance?: AcceptanceContract
 ): OutcomeVerificationParseResult {
   function invalid(error: unknown): OutcomeVerificationParseResult {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -169,12 +172,17 @@ export function parseOutcomeVerificationResponse(
       return invalid("A failed verdict must have a blocker and a passing verdict must have none.");
     }
 
+    const coverage = parsed.passed && acceptance ? parseCoverage(parsed.coverage, acceptance) : undefined;
+    const repairNode = !parsed.passed && typeof parsed.repair_node === "string" && acceptance?.repair_targets.includes(parsed.repair_node)
+      ? parsed.repair_node : undefined;
     const rechecks = parsed.passed ? parsePassingRechecks(parsed.rechecks, priorWitnesses) : [];
     return {
       ok: true,
       mode: candidate.mode,
       data: {
         passed: parsed.passed,
+        ...(coverage ? { coverage } : {}),
+        ...(repairNode ? { repair_node: repairNode } : {}),
         summary: parsed.summary.trim(),
         findings,
         blockers,

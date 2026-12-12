@@ -79,7 +79,7 @@ Required fields:
 - `environment.tools`: optional local tools directory copied, chmodded, and placed on `PATH`.
 - `environment.simulation`: optional deterministic tool-call proxy rules.
 - `workflow.graph_template`: graph template path.
-- `workflow.harness`: `codex-cli` or `cursor-cli`.
+- Set `workflow.harness` to `codex-cli`.
 - `workflow.workspace_backend`: `inplace` or `worktree`.
 - `criteria`: scenario-specific config keyed by suite criterion id.
 - `metadata.realworld`: optional pinned upstream issue metadata for real-world suites.

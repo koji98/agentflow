@@ -4,6 +4,16 @@ Agentflow is a supervised loop runtime. The graph is the contract, but the runti
 
 This page explains the product model. For launch and inspection commands, see `operations.md`. For implementation details, see `../technical/runtime-lifecycle.md`, `../technical/runtime-tooling.md`, and `../technical/outcome-verification.md`.
 
+## Hand off a project
+
+Write the graph as the decision you are willing to approve. For a new CLI that might be “a user can install it from the packaged archive and run the documented command on a clean checkout.” Include a representative input, the observable result, constraints such as preserving existing data, and the supported operating conditions. Review the resolved repositories, tools, model, sandbox, external effects, stop conditions, and intervention budget before launch. Keep implementation tactics open so the owner can change approach.
+
+Start with one `agent` that can see the user journey end to end. Let Codex plan, explore, compact its context and test. Milestones keep decisions and remaining work recoverable. Put a repeatable `check` at the consumer boundary. For the CLI, install the actual archive in a temporary directory and exercise its public command. An `exec` that publishes the package belongs after the evidence gates and needs its own authorization. A final project review cannot undo an external action.
+
+Add another worker when independent research, a separate repository or permission boundary, or a genuinely reusable output warrants the handoff. State what crosses that boundary and how the consumer can validate it. Parallel branches need independent outputs. Place final checks **after** their branches join. A check in a sibling branch can finish before a writer starts. Use [Deep Work](patterns/deep-work.md) for a scorecard with explicit cycles and a work list for independently verifiable items. A long duration alone calls for neither.
+
+This choice follows [Sierra's analysis of agent handoffs](https://sierra.ai/blog/ship-the-experience-not-the-org-chart) and [Google Research's comparison of agent architectures](https://research.google/blog/towards-a-science-of-scaling-agent-systems-when-and-why-agent-systems-work/). Splitting sequential work risks losing context at each handoff. Independent evaluation has a distinct job, as in [Anthropic's long-running harness experiments](https://www.anthropic.com/research/harness-design-long-running-apps). It looks for missing outcomes from the consumer's perspective. The [repository supervision study](../../evals/agentflow-engineering-parity/studies/repo-supervision/README.md) also shows why an accepted submission needs independent regression tests.
+
 ## Contract To Evidence
 
 An Agentflow run follows this shape:
@@ -13,7 +23,8 @@ An Agentflow run follows this shape:
 3. Require the worker to publish durable evidence instead of relying on final chat text.
 4. Check the result mechanically and semantically.
 5. Recover from failures only when the runtime can attach a material delta.
-6. Write delivery evidence so a human can review the terminal run.
+6. Check the integrated outcome against the approved graph, repair concrete gaps and refresh affected checks.
+7. Capture the accepted result and write a reviewable delivery package.
 
 The graph is not a prompt transcript or hidden memory layer. Runtime state, context packets, milestones, artifacts, verifier verdicts, supervisor interventions, and delivery files are the durable record.
 
@@ -35,9 +46,15 @@ Every passing `agent` attempt goes through outcome verification before the engin
 
 If the completion packet is incomplete, the node routes to recovery without semantic verification. If the verifier rejects a mechanically ready attempt, the rejection becomes structured evidence for supervisor recovery.
 
+## Project review
+
+One independent review can cover a single worker and its graph. For a larger run the final reviewer reads the selected executions, checks, logs and current workspaces together. A local pass might describe a file that a later step overwrote. Every goal, acceptance criterion and constraint needs a concrete observation tied to a selected execution.
+
+If a repair is safe, the supervisor returns the failing example to its owner within the approved budget. The repaired output must pass fresh checks and the final review must revisit the original examples. When a repair would require new authority or unsafe replay, the run records the gap. See [the verification contract](../technical/outcome-verification.md) for the precise limits.
+
 ## Supervisor Loop
 
-The supervisor observes executable checkpoints at runtime boundaries. It is not a standing background agent. When a node fails or is rejected, Agentflow treats that node as the symptom, builds an upstream causal view, chooses a recovery target inside the existing authority contract, records a recovery plan, and retries only with a material delta.
+The supervisor keeps one project history on disk. A difficult recovery decision starts a fresh read-only session with the approved graph, selected executions, open obligations, earlier decisions and what happened after each one. This lets it check whether a repair fixed the original symptom. See [session ownership and recovery decisions](../technical/architecture.md#session-ownership-and-recovery-decisions). When a node fails or is rejected, Agentflow treats that node as the symptom, builds an upstream causal view, chooses a recovery target inside the existing authority contract, records a recovery plan, and retries only with a material delta.
 
 Material deltas include evidence maps, repaired context, artifact repair, workspace cleanup, safe environment repair, changed validation strategy, or a better-supported recovery target. Repeating the same fingerprint, tactic, and boundary without a material delta is not progress.
 

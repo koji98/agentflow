@@ -18,6 +18,30 @@ Outcome verification runs only for `agent` nodes that:
 
 It is skipped for `check`, `checkpoint`, `pattern_*`, and `exec` nodes because those nodes have their own direct execution contract: command result, pass criteria, checkpoint decision, managed scorecard, artifacts, and workspace diff. Those executable nodes still require `intent.goal` and `intent.acceptance_criteria`; the supervisor uses that intent to diagnose causal failures and choose safe recovery targets.
 
+## Project acceptance
+
+The graph remains the human-approved contract. The runtime assigns stable positions to its goal, acceptance criteria and constraints. It never adds obligations inferred from a reviewer preference. A pass needs exactly one observation per position, each naming a runtime-listed source. For example, the response for a goal and one criterion includes
+
+```json
+{
+  "passed": true,
+  "summary": "The installed CLI reads signed amounts.",
+  "findings": [],
+  "coverage": [
+    { "id": "goal", "source": "S1", "evidence": "The delivered CLI reads the requested path and sums its signed entries." },
+    { "id": "acceptance_1", "source": "S2", "evidence": "The recorded CLI check on [12,-5,3] printed 10." }
+  ]
+}
+```
+
+For one ordinary worker its independent outcome verifier covers both contracts in one invocation. When several stages contribute, a fresh read-only supervisor session checks the actual integrated work before delivery. It reads `project-review/<review-id>/sources.json` for the approved requirements, currently selected execution IDs, artifact and log paths, repository paths, Git trees, prior failure examples and eligible repair owners. The review is also required after managed agents. Pure command and check graphs retain their deterministic execution semantics.
+
+The parser verifies coverage membership, uniqueness, and nonempty observations. The model judges their substance. Use executable checks for outcomes that require stronger evidence. Missing required proof can block acceptance. Stress conditions beyond the agreed operating range belong in advisory findings. Earlier local passes alone cannot prove the current project works.
+
+A rejection can name one eligible compiled `repair_node`. The runtime computes eligibility from the graph and workspaces. It reopens that owner under its existing scope and intervention budget, reruns affected downstream and same-workspace sibling checks, and rechecks the original examples at the next project review. Deep Work can refresh the current cycle's criteria, scorecard and generated publication. Arbitrary commands, completed human gates, unrelated managed cycles and other workers cannot be replayed by this mechanism. Without a safe owner the rejection stays visible. Only trusted typed requests can pause for authority.
+
+The supervisor stores the result in `state.json` and `delivery/evidence/validation-ledger.json` under `project_review`. Review artifacts live under the review directory or the sole worker's execution. A teardown that changes the checkout triggers a new read-only review with no automatic replay. Capture verifies reviewed Git trees and submitted artifact fingerprints. Unexplained drift or failed worktree capture prevents successful delivery and retains the checkout. Non-Git in-place workspaces lack a Git tree comparison.
+
 ## Inputs
 
 The verifier receives:
@@ -38,7 +62,7 @@ Text excerpts have a fixed byte budget. The `truncated_artifacts` metadata ident
 
 When a worker reports a value from a tool, the judge can compare it with the result of the relevant call. The verifier prompt includes a short record of observed calls from the current attempt when available. This handoff gives the judge no additional tool permissions.
 
-- For workers with MCP servers configured in `harness_config.codex.mcp_servers`, Agentflow requests the [Codex CLI JSON event stream](https://learn.chatgpt.com/docs/non-interactive-mode). It records completed and failed `mcp_tool_call` events in memory with the run and execution IDs. Direct MCP events in the worker diagnostics retain the server, tool and status. Launches relying entirely on inherited user configuration keep their usual output mode and supply no native call records.
+- Every Codex worker uses the [Codex CLI JSON event stream](https://learn.chatgpt.com/docs/non-interactive-mode). Agentflow records completed and failed `mcp_tool_call` events in memory with the run and execution IDs, including calls made before a same-attempt reconnect. Direct MCP events in the worker diagnostics retain the server, tool and status.
 - For plugin CLI tools, Agentflow reads the existing wrapper log under the attempt's `human-debug/tools/` directory. It selects granted tools with matching run and execution IDs, excludes help requests, and uses the recorded exit code. The log is local and potentially writable by the worker. A successful exit alone gives limited evidence about the operation.
 
 The runtime examines small JSON objects from successful results for short scalar values. `matched` identifies values also present as whole tokens in the response or declared artifact excerpts shown to the verifier. `absent_from_excerpts` names fields whose values occur nowhere in those excerpts, even as substrings. For example, when an exact receipt ID is required, a submitted UUID and an absent receipt value can establish a mismatch if the relevant call and complete answer are both in view. The judge must check which call, claim and field correspond. Formatting, truncated excerpts, omitted calls and other representations can limit the comparison.
@@ -100,7 +124,7 @@ The parser tolerates the JSON block being surrounded by an opening or closing fe
 - Invalid core fields, such as a non-boolean `passed`, an empty `summary` or a finding with an invalid `severity`.
 - A failed verdict without blockers, a pass with blockers, or a pass without a distinct, evidenced recheck resolving each original input. A missing, substituted or still-failing case on a pass triggers a verifier retry.
 
-After a launch failure, an unsuccessful exit, or an unreadable verdict, the runtime can call the verifier again with the same prompt. Each call has its own output directory. The runtime allows up to three calls, waiting 250 ms before the second and 1 s before the third. Each call gets the smaller of its configured timeout (capped at 600 s) and the remaining allowance. The allowance for all calls and waits is twice that capped timeout plus 250 ms. Process shutdown and file writes can take additional time. Cancellation, a typed authority request, or a harness reporting an unavailable or unsupported configuration ends local retries immediately.
+After a launch failure, an unsuccessful exit, or an unreadable verdict, the runtime can call the verifier again on the same evidence. Schema errors are appended to the next prompt so the verifier can correct its response. Each call has its own output directory. A revised prompt is recorded in `human-debug/verifier/session/call-N/prompt.md`. The runtime allows up to three calls, waiting 250 ms before the second and 1 s before the third. Each call gets the smaller of its configured timeout (capped at 600 s) and the remaining allowance. The allowance for all calls and waits is twice that capped timeout plus 250 ms. Process shutdown and file writes can take additional time. Cancellation, a typed authority request, or a harness reporting an unavailable or unsupported configuration ends local retries immediately.
 
 For an agent node, each scheduled retry emits `verification.retry`. Local retries leave the shared supervisor intervention budget intact. If the verifier still cannot return a verdict, the runtime persists the failure and call count in `runtime/verifier.json`. The run stops before any automatic retry of the worker or its enclosing repeat. A trusted authority request follows the supervisor's approval path. A parsed verdict goes directly to the engine for the decision described below.
 
@@ -110,7 +134,7 @@ If preparing the verifier prompt or saving the verifier's files fails, the engin
 
 Per-attempt artifacts are split by audience under `<attempt_dir>`:
 
-- `human-debug/verifier/prompt.md` — exact prompt sent to the verifier.
+- `human-debug/verifier/prompt.md` — initial prompt sent to the verifier.
 - `human-debug/verifier/raw-response.md` — last raw verifier response received.
 - `runtime/verifier.json` — final verdict, summary, findings, blockers, and verifier metadata.
 - `human-debug/verifier/verdict.md` — human-readable rendering of the verdict and findings.
@@ -133,7 +157,9 @@ If the relevant supervisor action budget is exhausted, the run fails with the re
 
 ## Resume Safety
 
-On a compatible canceled primitive agent, resume checks the runtime-authored submission against its journal commit and recomputes the current graph, input, workspace, and artifact fingerprints. It can verify the original worker's submission in a distinct execution. A completed semantic verdict can be adopted only when its digest matches the submission-bound `verification.completed` journal entry. A missing or edited verdict requires fresh verification. Changed work, missing evidence, operator guidance, managed execution, and a restarting repeat scope use the worker restart path. An unavailable workspace fingerprint permits ordinary fresh verification. Each verifier-only execution records its own admission. An interruption before that admission commits leaves the next resume on the worker path.
+Resume can verify a primitive agent's original submission after cancellation, verifier unavailability, exhausted verifier retries or a verifier authentication pause. The runtime checks the submission against its journal commit and recomputes the graph, input, workspace and artifact fingerprints. An active repair directive stays with the submission during a verifier outage. A semantic rejection still goes through recovery.
+
+A completed semantic verdict can be adopted only when its digest matches the submission-bound `verification.completed` journal entry. A missing or edited verdict requires fresh verification. Changed work, missing evidence, operator guidance, managed execution and a restarting repeat scope use the worker restart path. Each verifier-only execution records its own admission. An interruption before that admission commits leaves the next resume on the worker path.
 
 ## What This Replaces
 

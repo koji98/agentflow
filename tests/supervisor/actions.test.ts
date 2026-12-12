@@ -32,7 +32,7 @@ describe("supervisor actions", () => {
                 profile_name: "default",
                 harness: "codex-cli",
                 workspace_backend: "inplace",
-                timeout_sec: 60,
+                timeout_sec: 72 * 60 * 60,
                 artifact_repair: {
                     max_attempts: 1
                 }
@@ -130,6 +130,7 @@ describe("supervisor actions", () => {
             .resolves.toEqual(expect.stringContaining(`"run_root": "${runRoot}"`));
         const runtimeMetadata = JSON.parse(await readFile(join(toolRuntimeDir, "runtime.json"), "utf8")) as Record<string, unknown>;
         expect(runtimeMetadata).toMatchObject({
+            timeout_sec: 600,
             run_id: "run-1",
             graph_id: "graph-1",
             execution_id: "exec-1",

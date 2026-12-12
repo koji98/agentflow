@@ -20,7 +20,7 @@ Use `agentflow-operations` for live run inspection and resume. Use `agentflow-pl
 ## Core Workflow
 
 1. Inspect delivery first, then supervisor and attempt evidence when needed; see `references/run-postmortem.md`.
-2. Compare the intended workflow, authored graph, compiled/run behavior, and delivered artifacts.
+2. Compare the intended workflow, authored graph, compiled/run behavior, and delivered artifacts. Trace each project review observation in the validation ledger to the selected execution. Check that repairs resolved their original examples and refreshed every affected gate. Inspect the project state and diagnosis for ambiguous failures. Compare both the next owner attempt and the original gate's next result. Distinguish a worker stall, a verifier outage, and an unmet requirement.
 3. Identify what helped: composition, context, artifacts, checks, tools, supervision.
 4. Identify what hurt: pattern fit, prompt/objective distortion, verifier substrate failures, recovery policy gaps, eval signal quality, over-specificity, missing context, brittle checks, artifact gaps, authority issues, weak rubrics, and unnecessary cost.
 5. Decide extraction targets: plugin, eval, docs, skill, graph template, or no extraction; see `references/plugin-extraction.md` and `references/eval-extraction.md`.

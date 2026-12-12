@@ -23,8 +23,6 @@ import type {
   GraphProfile,
   HarnessConfig,
   CodexHarnessConfig,
-  CursorHarnessConfig,
-  CursorHarnessPermissions,
   ManagedToolDefinition,
   NodeRuntimeSelection,
   NodeSupport,
@@ -42,7 +40,6 @@ import {
   checkKinds,
   contextSourceKinds,
   contextSelectors,
-  cursorSandboxModes,
   failureBehaviors,
   graphVersion,
   harnessNames,
@@ -632,79 +629,6 @@ function normalizeCodexHarnessConfig(
   };
 }
 
-function normalizeCursorHarnessPermissions(
-  value: unknown,
-  path: string,
-  diagnostics: GraphDiagnostic[]
-): CursorHarnessPermissions | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  const record = asRecord(value);
-
-  if (!record) {
-    diagnostics.push({
-      path,
-      message: "cursor.permissions must be an object."
-    });
-    return undefined;
-  }
-
-  pushUnknownKeyDiagnostics(record, path, ["allow", "deny"], diagnostics);
-
-  const allow = readStringArray(record.allow, `${path}.allow`, diagnostics);
-  const deny = readStringArray(record.deny, `${path}.deny`, diagnostics);
-
-  return {
-    ...(allow !== undefined ? { allow } : {}),
-    ...(deny !== undefined ? { deny } : {})
-  };
-}
-
-function normalizeCursorHarnessConfig(
-  value: unknown,
-  path: string,
-  diagnostics: GraphDiagnostic[]
-): CursorHarnessConfig | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  const record = asRecord(value);
-
-  if (!record) {
-    diagnostics.push({
-      path,
-      message: "cursor harness config must be an object."
-    });
-    return undefined;
-  }
-
-  pushUnknownKeyDiagnostics(
-    record,
-    path,
-    ["config", "permissions", "sandbox_mode", "required_mcps", "approve_mcps", "trust_workspace"],
-    diagnostics
-  );
-
-  const config = readUnknownRecord(record.config, `${path}.config`, diagnostics, "cursor.config");
-  const permissions = normalizeCursorHarnessPermissions(record.permissions, `${path}.permissions`, diagnostics);
-  const sandbox_mode = readEnumValue(record.sandbox_mode, `${path}.sandbox_mode`, cursorSandboxModes, diagnostics);
-  const required_mcps = readStringArray(record.required_mcps, `${path}.required_mcps`, diagnostics);
-  const approve_mcps = readBoolean(record.approve_mcps, `${path}.approve_mcps`, diagnostics);
-  const trust_workspace = readBoolean(record.trust_workspace, `${path}.trust_workspace`, diagnostics);
-
-  return {
-    ...(config ? { config } : {}),
-    ...(permissions ? { permissions } : {}),
-    ...(sandbox_mode ? { sandbox_mode } : {}),
-    ...(required_mcps !== undefined ? { required_mcps } : {}),
-    ...(approve_mcps !== undefined ? { approve_mcps } : {}),
-    ...(trust_workspace !== undefined ? { trust_workspace } : {})
-  };
-}
-
 function normalizeHarnessConfig(
   value: unknown,
   path: string,
@@ -724,16 +648,14 @@ function normalizeHarnessConfig(
     return undefined;
   }
 
-  pushUnknownKeyDiagnostics(record, path, ["isolation", "codex", "cursor"], diagnostics);
+  pushUnknownKeyDiagnostics(record, path, ["isolation", "codex"], diagnostics);
 
   const isolation = readEnumValue(record.isolation, `${path}.isolation`, harnessIsolationModes, diagnostics);
   const codex = normalizeCodexHarnessConfig(record.codex, `${path}.codex`, diagnostics);
-  const cursor = normalizeCursorHarnessConfig(record.cursor, `${path}.cursor`, diagnostics);
 
   return {
     ...(isolation ? { isolation } : {}),
-    ...(codex ? { codex } : {}),
-    ...(cursor ? { cursor } : {})
+    ...(codex ? { codex } : {})
   };
 }
 

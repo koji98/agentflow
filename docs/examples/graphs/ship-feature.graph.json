@@ -12,7 +12,7 @@
   },
   "profiles": {
     "default": {
-      "harness": "cursor-cli",
+      "harness": "codex-cli",
       "model": "auto",
       "sandbox": "workspace-write"
     },

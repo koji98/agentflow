@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { AuthoredGraphDocument } from "../../src/graph/authored.js";
@@ -8,6 +9,7 @@ import { withNodeIntentDefaults } from "../helpers/graph.js";
 import {
   buildSchedulerTopology,
   createReadyNodeKey,
+  createWorkspaceConflictCheck,
   getIncomingEdges,
   getNodeParallelScopes,
   getOutgoingEdges,
@@ -42,6 +44,39 @@ function compileGraph(document: AuthoredGraphDocument) {
 }
 
 describe("runtime scheduler topology", () => {
+  it("allows independent writers and shared readers while protecting cross-repo inputs", async () => {
+    const graph = compileGraph({
+      version: "1", graph_id: "dispatch",
+      repos: { main: { path: "src" }, docs: { path: "docs" } },
+      profiles: { default: { harness: "codex-cli" }, reader: { harness: "codex-cli", sandbox: "read-only" } },
+      graph: { type: "parallel", id: "root", steps: [
+        { type: "agent", id: "edit" },
+        { type: "agent", id: "write_docs", runtime: { repo: "docs" } },
+        { type: "agent", id: "reader", runtime: { profile: "reader" } },
+        { type: "agent", id: "compare", runtime: { profile: "reader" }, support: { context: [
+          { kind: "workspace_file", name: "guide", path: "docs:README.md", what: "Project guide.", why: "Check the change against the guide." }
+        ] } },
+        { type: "check", id: "tests", check_kind: "deterministic", command: "true" },
+        { type: "check", id: "review", check_kind: "ai", rubric: "Review the result." },
+        { type: "exec", id: "build", command: "true" }
+      ] }
+    });
+    const binding = (repo_alias: string, path: string) => ({
+      repo_alias, workspace_path: join(process.cwd(), path), source_path: path, backend: "inplace" as const
+    });
+    const conflict = await createWorkspaceConflictCheck(graph, {
+      main: binding("main", "src"), docs: binding("docs", "docs")
+    });
+    expect(conflict("root__edit", "root__write_docs")).toBe(false);
+    expect(conflict("root__reader", "root__compare")).toBe(false);
+    expect(conflict("root__tests", "root__build")).toBe(false);
+    expect(conflict("root__review", "root__edit")).toBe(true);
+    expect(conflict("root__review", "root__reader")).toBe(false);
+    expect(conflict("root__reader", "root__tests")).toBe(true);
+    expect(conflict("root__edit", "root__reader")).toBe(true);
+    expect(conflict("root__compare", "root__write_docs")).toBe(true);
+    expect(conflict("root__write_docs", "root__compare")).toBe(true);
+  });
   it("indexes repeat entry nodes, parallel ancestry, and flow edges deterministically", () => {
     const graph = compileGraph({
       version: "1",

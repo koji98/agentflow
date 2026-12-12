@@ -283,6 +283,11 @@ export function createRuntimeProgressReporter(
           return;
         }
 
+        case "supervisor.diagnosis.started": {
+          writeLine(formatSubEventLine(colorEnabled, "MANAGED", "supervisor diagnosing project", ""));
+          return;
+        }
+
         case "supervisor.intervention.started": {
           const node = nodeByCompiledId.get(event.compiled_id ?? "");
           const payload = event.payload as { action?: string; summary?: string };
@@ -441,7 +446,7 @@ export function createRuntimeProgressReporter(
             formatSubEventLine(
               colorEnabled,
               "VERIFY",
-              `start ${summarizeNode(node)}`,
+              `start ${payload.verifier_kind === "project" ? "project review" : summarizeNode(node)}`,
               ` · ${payload.check_kind ?? payload.verifier_kind ?? "verification"}`
             )
           );
@@ -455,7 +460,7 @@ export function createRuntimeProgressReporter(
             formatSubEventLine(
               colorEnabled,
               "RETRY",
-              `verification ${summarizeNode(node)}`,
+              payload.verifier_kind === "project" ? "project review" : `verification ${summarizeNode(node)}`,
               `${payload.attempt !== undefined ? ` · attempt=${payload.attempt}` : ""}${payload.summary ? ` · ${payload.summary}` : payload.check_kind ?? payload.verifier_kind ? ` · ${payload.check_kind ?? payload.verifier_kind}` : ""}`
             )
           );
@@ -469,7 +474,7 @@ export function createRuntimeProgressReporter(
             formatSubEventLine(
               colorEnabled,
               payload.passed === false ? "FAIL" : "PASS",
-              `verification ${summarizeNode(node)}`,
+              payload.verifier_kind === "project" ? "project review" : `verification ${summarizeNode(node)}`,
               payload.summary ? ` · ${payload.summary}` : payload.check_kind ?? payload.verifier_kind ? ` · ${payload.check_kind ?? payload.verifier_kind}` : ""
             )
           );

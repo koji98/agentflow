@@ -24,6 +24,7 @@ import {
 } from "../../artifacts/metadata.js";
 
 export interface DeliveryEvidence {
+  project_review?: RuntimeStateSnapshot["supervisor"]["project_review"];
   graph_id: string;
   run_id: string;
   status: RuntimeStateSnapshot["status"];
@@ -398,6 +399,7 @@ export async function collectDeliveryEvidence(options: {
     started_at: options.state.started_at,
     ...(options.state.ended_at ? { ended_at: options.state.ended_at } : {}),
     intent: options.graph.intent,
+    project_review: options.state.supervisor.project_review,
     node_statuses: options.state.node_statuses,
     latest_execution_by_compiled_id: options.state.latest_execution_by_compiled_id,
     attempts: options.attempts,

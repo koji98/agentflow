@@ -59,7 +59,7 @@ const missingHarnessAuthRequest: AuthorityRequest = {
     request_id: "auth-1",
     kind: "missing_harness_auth",
     source: "harness",
-    summary: "Cursor CLI requires login before it can run.",
+    summary: "Codex CLI requires login before it can run.",
     created_at: "2026-05-17T00:00:00.000Z"
 };
 describe("supervisor failure classifier", () => {
@@ -184,7 +184,7 @@ describe("supervisor failure classifier", () => {
                 result: {
                     completion: {
                         completion_status: "blocked",
-                        blocking_reasons: ["Cursor CLI requires login before it can run."],
+                        blocking_reasons: ["Codex CLI requires login before it can run."],
                         authority_requests: [missingHarnessAuthRequest],
                         packet_path: "/tmp/execution/completion-packet.json"
                     }
@@ -237,13 +237,13 @@ describe("supervisor failure classifier", () => {
             })
         }));
     });
-    it("does not pause on Cursor authentication words without trusted authority metadata", () => {
+    it("does not pause on Codex authentication words without trusted authority metadata", () => {
         expect(classify({
             result: {
                 status: "failed",
                 outcome: "failed",
                 result: { exit_code: 1 },
-                stderr: "Error: Authentication required. Please run 'cursor agent login' first, or set CURSOR_API_KEY environment variable."
+                stderr: "Authentication required. Run codex login."
             }
         })).toEqual(expect.objectContaining({
             class: "unknown",
@@ -251,7 +251,7 @@ describe("supervisor failure classifier", () => {
             recommended_action: "run_diagnostic"
         }));
     });
-    it("pauses on Cursor authentication only when harness metadata includes a trusted authority request", () => {
+    it("pauses on Codex authentication only when harness metadata includes a trusted authority request", () => {
         expect(classify({
             result: {
                 status: "failed",
@@ -262,7 +262,7 @@ describe("supervisor failure classifier", () => {
                 metadata: {
                     authority_requests: [missingHarnessAuthRequest]
                 },
-                stderr: "Error: Authentication required. Please run 'cursor agent login' first, or set CURSOR_API_KEY environment variable."
+                stderr: "Authentication required. Run codex login."
             }
         })).toEqual(expect.objectContaining({
             class: "authority_required",
@@ -306,7 +306,7 @@ describe("supervisor failure classifier", () => {
             recommended_action: "run_diagnostic"
         }));
     });
-    it("classifies structured Cursor sandbox availability failures as harness failures before completion repair", () => {
+    it("classifies structured Codex model availability failures as harness failures before completion repair", () => {
         expect(classify({
             result: {
                 status: "failed",
@@ -314,7 +314,7 @@ describe("supervisor failure classifier", () => {
                 result: {
                     exit_code: 1,
                     metadata: {
-                        error: "Cursor CLI structured output failed: stdout was not a JSON object.\nCursor CLI stderr:\nError: Sandbox mode is enabled but not available on this system. Sandbox is unavailable."
+                        error: "The requested Codex model is unavailable."
                     },
                     completion: {
                         completion_status: "incomplete",
@@ -323,7 +323,7 @@ describe("supervisor failure classifier", () => {
                     }
                 },
                 metadata: {
-                    error: "Cursor CLI structured output failed: stdout was not a JSON object.\nCursor CLI stderr:\nError: Sandbox mode is enabled but not available on this system. Sandbox is unavailable.",
+                    error: "The requested Codex model is unavailable.",
                     failure_code: "harness_configuration_unsupported"
                 }
             }
@@ -331,7 +331,7 @@ describe("supervisor failure classifier", () => {
             class: "harness_unavailable",
             retryable: false,
             recommended_action: "fail",
-            summary: expect.stringContaining("Sandbox mode is enabled")
+            summary: expect.stringContaining("Codex model is unavailable")
         }));
     });
     it("classifies structured workspace pollution as a workspace repair candidate", () => {

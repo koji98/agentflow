@@ -144,6 +144,7 @@ process.stdin.on("end", () => {
     const verifierJson = JSON.stringify({
       passed: true,
       summary: "Golden verifier accepts agent attempt.",
+      coverage: Object.keys(JSON.parse(prompt.match(/^Project requirements: (.+)$/mu)?.[1] ?? "{}")).map(id => ({ id, source: "S1", evidence: "Verified fixture " + id })),
       findings: [],
       blockers: []
     }, null, 2);

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { GraphDiagnostic } from "./schema.js";
 
 export type GraphConfig = Record<string, unknown>;
@@ -8,6 +9,45 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+// The normalized authored graph already stores the merged config. Record only
+// which leaves came from launch and a digest, so defaults remain editable and
+// config values aren't copied to another artifact or a suggested command.
+interface ConfigFields {
+  [key: string]: true | ConfigFields;
+}
+
+export interface ConfigOverrideSnapshot {
+  fields: ConfigFields;
+  sha256: string;
+}
+
+function overrideDigest(config: GraphConfig): string {
+  return createHash("sha256").update(JSON.stringify(config)).digest("hex");
+}
+
+export function snapshotConfigOverrides(overrides: GraphConfig): ConfigOverrideSnapshot {
+  function fields(config: GraphConfig): ConfigFields {
+    return Object.fromEntries(Object.entries(config).map(([key, value]) => {
+      const nested = asRecord(value);
+      return [key, nested ? fields(nested) : true];
+    }));
+  }
+  return { fields: fields(overrides), sha256: overrideDigest(overrides) };
+}
+
+export function restoreConfigOverrides(config: GraphConfig | undefined, snapshot: ConfigOverrideSnapshot): GraphConfig {
+  function project(source: GraphConfig | undefined, fields: ConfigFields): GraphConfig {
+    if (!source || !asRecord(fields)) throw new Error("Missing saved configuration.");
+    return Object.fromEntries(Object.entries(fields).map(([key, field]) => {
+      if (!Object.hasOwn(source, key)) throw new Error("Missing saved configuration field.");
+      return [key, field === true ? source[key] : project(asRecord(source[key]), field)];
+    }));
+  }
+  const overrides = project(config, snapshot.fields);
+  if (overrideDigest(overrides) !== snapshot.sha256) throw new Error("Saved configuration changed.");
+  return overrides;
 }
 
 function readByPath(config: GraphConfig, path: string): unknown {

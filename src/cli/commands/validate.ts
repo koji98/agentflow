@@ -16,11 +16,10 @@ import {
   renderContextAnalysisMarkdown,
   type ContextAnalysisReport
 } from "../../runtime/context/analyze.js";
-import { createCodexCliHarness } from "../../runtime/harness/codex_cli.js";
-import { createCursorCliHarness } from "../../runtime/harness/cursor_cli.js";
 import { evaluateGraphReadiness, type GraphReadinessResult } from "../../runtime/readiness.js";
 import {
   collectGraphConfigOverrides,
+  createCliHarnesses,
   createGraphCliInvocation,
   createGraphPathResolution,
   renderCommandUsageError
@@ -639,16 +638,14 @@ export const validateCommand = {
       };
     }
 
-    const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, graphPath, {
-      ...(configCollection.config_overrides
-        ? { config_overrides: configCollection.config_overrides }
-        : {})
-    });
+    const configOptions = configCollection.config_overrides ? { config_overrides: configCollection.config_overrides } : {};
+    const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, graphPath, configOptions);
     const pathResolution = createGraphPathResolution(
       currentWorkingDirectory,
       graphPath,
       loaded.absolute_path
     );
+    const graphInvocation = { graphPath: loaded.absolute_path, reuseConfig: Boolean(configOptions.config_overrides) };
 
     if (!loaded.document) {
       return {
@@ -702,9 +699,7 @@ export const validateCommand = {
           supported_workspace_backends: workspaceBackends,
           next_steps: {
             graph_help: "agentflow graph-help",
-            retry_validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            retry_validate: createGraphCliInvocation("validate", graphInvocation)
           }
         }
       };
@@ -715,6 +710,7 @@ export const validateCommand = {
       launch,
       loaded.lowered_managed_nodes,
       {
+        ...configOptions,
         ...(loaded.resolved_plugins ? { resolved_plugins: loaded.resolved_plugins } : {}),
         ...(loaded.resolved_skill_sources ? { resolved_skill_sources: loaded.resolved_skill_sources } : {}),
         graph_dir: dirname(loaded.absolute_path)
@@ -764,9 +760,7 @@ export const validateCommand = {
             : {}),
           next_steps: {
             graph_help: "agentflow graph-help",
-            retry_validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            retry_validate: createGraphCliInvocation("validate", graphInvocation)
           }
         }
       };
@@ -788,14 +782,7 @@ export const validateCommand = {
       repo_source_diagnostics: repoResolution.diagnostics,
       context_analysis: contextAnalysis,
       machine_checks: true,
-      harnesses: {
-        "codex-cli": createCodexCliHarness(
-          process.env.AGENTFLOW_CODEX_CLI_BIN ? { binary: process.env.AGENTFLOW_CODEX_CLI_BIN } : {}
-        ),
-        "cursor-cli": createCursorCliHarness(
-          process.env.AGENTFLOW_CURSOR_CLI_BIN ? { binary: process.env.AGENTFLOW_CURSOR_CLI_BIN } : {}
-        )
-      }
+      harnesses: createCliHarnesses()
     });
     const authoringReview = reviewCompiledGraph(loaded.document, compiledGraph, {
       mode: strict ? "strict" : "review",
@@ -906,9 +893,7 @@ export const validateCommand = {
       findings,
       checks,
       next_steps: {
-        run: createGraphCliInvocation("run", {
-          graphPath: loaded.absolute_path
-        }),
+        run: createGraphCliInvocation("run", graphInvocation),
         graph_help: "agentflow graph-help"
       }
     };

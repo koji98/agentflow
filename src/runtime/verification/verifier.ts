@@ -3,7 +3,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join } from "node:path";
 
 import type { CompiledAgentNode, CompiledGraph } from "../../graph/compiled.js";
-import type { EffectiveSupervisorPolicy } from "../../graph/profiles.js";
+import { reviewTimeoutSeconds, type EffectiveSupervisorPolicy } from "../../graph/profiles.js";
+import { acceptanceContract, type AcceptanceContract } from "./acceptance.js";
 import { normalizeAuthorityRequests } from "../authority.js";
 import type { RuntimeNodeAttempt } from "../attempts.js";
 import {
@@ -41,11 +42,11 @@ import type {
 const verifierExecutionIdSuffix = "__verifier";
 const maxArtifactPromptBytes = 24 * 1024;
 const maxExecutionEvidencePromptBytes = 14 * 1024;
-const verifierTimeoutSec = 600;
 const retryDelaysMs = [250, 1000] as const;
 const maxDecisionLogEntries = 40;
 
 export interface PreparedVerification {
+  acceptance?: AcceptanceContract;
   prompt: string;
   priorWitnesses: RepairWitness[];
   truncatedArtifacts: string[];
@@ -165,44 +166,22 @@ function tailText(value: string, maxBytes: number): { content: string; truncated
   };
 }
 
-function isTranscriptBoundary(line: string): boolean {
-  const trimmed = line.trim();
-  return trimmed === "thinking"
-    || trimmed === "codex"
-    || trimmed === "exec"
-    || trimmed === "apply_patch"
-    || trimmed === "file update:"
-    || trimmed.startsWith("apply_patch(");
-}
-
 function extractCommandTranscript(raw: string): string {
-  const lines = raw.split(/\r?\n/u);
   const blocks: string[] = [];
-
-  for (let index = 0; index < lines.length; index += 1) {
-    if (lines[index]?.trim() !== "exec") {
-      continue;
+  for (const line of raw.split(/\r?\n/u)) {
+    if (!line.startsWith("{")) continue;
+    try {
+      const event: unknown = JSON.parse(line);
+      if (!isRecord(event) || event.type !== "item.completed" || !isRecord(event.item)) continue;
+      const item = event.item;
+      if (item.type !== "command_execution" || typeof item.command !== "string") continue;
+      const exit = typeof item.exit_code === "number" ? item.exit_code : "unknown";
+      const output = typeof item.aggregated_output === "string" ? item.aggregated_output : "";
+      blocks.push(`${item.command} (exit ${exit})\n${output}`.trimEnd());
+    } catch {
+      // Native diagnostics can also include ordinary stderr.
     }
-
-    const block: string[] = [lines[index] ?? "exec"];
-    let outputLineCount = 0;
-    for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
-      const line = lines[cursor] ?? "";
-      if (outputLineCount > 0 && isTranscriptBoundary(line)) {
-        break;
-      }
-
-      block.push(line);
-      outputLineCount += 1;
-      if (outputLineCount >= 22) {
-        block.push("... [command output truncated] ...");
-        break;
-      }
-    }
-
-    blocks.push(block.join("\n").trimEnd());
   }
-
   return blocks.slice(-10).join("\n\n");
 }
 
@@ -326,11 +305,11 @@ export async function readDecisionLogEntries(options: {
   return entries.slice(-maxDecisionLogEntries);
 }
 
-function renderResultMarkdown(result: OutcomeVerificationResult, node: CompiledAgentNode): string {
+function renderResultMarkdown(result: OutcomeVerificationResult, node?: CompiledAgentNode): string {
   const lines: string[] = [
-    `# Outcome Verification: ${node.authored_id}`,
+    node ? `# Outcome Verification: ${node.authored_id}` : "# Project review",
     "",
-    `- Compiled id: \`${node.compiled_id}\``,
+    ...(node ? [`- Compiled id: \`${node.compiled_id}\``] : []),
     `- Verdict: \`${result.passed ? "passed" : "failed"}\``,
     `- Findings: ${result.findings.length} (blockers: ${result.blockers.length})`,
     `- Verifier harness: \`${result.verifier_metadata.harness}\``,
@@ -344,6 +323,10 @@ function renderResultMarkdown(result: OutcomeVerificationResult, node: CompiledA
     result.summary
   ];
 
+  if (result.coverage) {
+    lines.push("", "## Project acceptance", "");
+    for (const row of result.coverage) lines.push(`- ${row.id} (${row.source}) — ${row.evidence}`);
+  }
   if (result.rechecks?.length) {
     lines.push("", "## Prior witness checks", "");
     for (const check of result.rechecks) lines.push(`- ${check.id} (${check.status}) — ${check.observed}. ${check.evidence}`);
@@ -367,9 +350,9 @@ function renderResultMarkdown(result: OutcomeVerificationResult, node: CompiledA
 }
 
 export async function persistVerificationResult(options: {
-  attempt: RuntimeNodeAttempt;
+  attempt: VerificationExecution;
   result: OutcomeVerificationResult;
-  node: CompiledAgentNode;
+  node?: CompiledAgentNode;
 }): Promise<{ jsonPath: string; markdownPath: string }> {
   const jsonPath = resolveExecutionRuntimeVerifierPath(options.attempt.execution_dir);
   const markdownPath = join(resolveExecutionHumanDebugVerifierDirectory(options.attempt.execution_dir), "verdict.md");
@@ -379,25 +362,25 @@ export async function persistVerificationResult(options: {
   return { jsonPath, markdownPath };
 }
 
-function buildPromptPath(attempt: RuntimeNodeAttempt): string {
+function buildPromptPath(attempt: VerificationExecution): string {
   return join(resolveExecutionHumanDebugVerifierDirectory(attempt.execution_dir), "prompt.md");
 }
 
-function buildResponsePath(attempt: RuntimeNodeAttempt): string {
+function buildResponsePath(attempt: VerificationExecution): string {
   return join(resolveExecutionHumanDebugVerifierDirectory(attempt.execution_dir), "raw-response.md");
 }
 
-function buildVerifierExecutionId(attempt: RuntimeNodeAttempt): string {
+function buildVerifierExecutionId(attempt: VerificationExecution): string {
   return `${attempt.execution_id}${verifierExecutionIdSuffix}`;
 }
 
-function buildVerifierOutputDir(attempt: RuntimeNodeAttempt): string {
+function buildVerifierOutputDir(attempt: VerificationExecution): string {
   return join(resolveExecutionHumanDebugVerifierDirectory(attempt.execution_dir), "session");
 }
 
 function buildVerifierInvocation(options: {
   prompt: string;
-  attempt: RuntimeNodeAttempt;
+  attempt: VerificationExecution;
   node: CompiledAgentNode;
   workspacePath: string;
   contextPacketPath: string;
@@ -442,7 +425,7 @@ function buildVerifierInvocation(options: {
     contextManifest: options.contextManifest,
     outputDir: options.outputDir,
     artifacts: {},
-    timeoutSec: Math.min(policy?.timeout_sec ?? verifierTimeoutSec, verifierTimeoutSec),
+    timeoutSec: Math.min(policy?.timeout_sec ?? reviewTimeoutSeconds, reviewTimeoutSeconds),
     signal: options.signal,
     rubric: options.prompt
   };
@@ -611,7 +594,11 @@ async function prepareVerification(options: RunOutcomeVerificationOptions): Prom
   });
   const truncatedArtifacts = collectTruncatedArtifactNames([agentResponseSnippet, ...declaredArtifactSnippets]);
 
+  const acceptance = options.graph.nodes.length === 1 && !options.node.repeat_scope_id && !options.node.managed_runtime
+    ? acceptanceContract(options.graph.intent, { S1: options.attempt.execution_id })
+    : undefined;
   const prompt = renderOutcomeVerificationPrompt({
+    ...(acceptance ? { acceptance } : {}),
     ...(options.priorWitnesses?.length ? { prior_witnesses: options.priorWitnesses } : {}),
     graph_goal: options.graph.intent.goal ?? "",
     graph_acceptance_criteria: options.graph.intent.acceptance_criteria ?? [],
@@ -639,13 +626,23 @@ async function prepareVerification(options: RunOutcomeVerificationOptions): Prom
     }
   });
 
-  return { prompt, priorWitnesses: options.priorWitnesses ?? [], truncatedArtifacts,
+  return { prompt, ...(acceptance ? { acceptance } : {}), priorWitnesses: options.priorWitnesses ?? [], truncatedArtifacts,
     workspaceDiffStatus: workspaceDiffSnippet.status, decisionLogCount: decisionLogEntries.length };
 }
 
 export async function runOutcomeVerification(options: RunOutcomeVerificationOptions): Promise<OutcomeVerificationResult> {
   const prepared = options.prepared ?? await prepareVerification(options);
   await options.onPrepared?.(prepared);
+  return runPreparedVerification(options, prepared);
+}
+
+type VerificationExecution = Pick<RuntimeNodeAttempt, "execution_id" | "execution_dir">;
+type VerificationOptions = Omit<RunOutcomeVerificationOptions, "attempt" | "declaredArtifactPaths"> & {
+  attempt: VerificationExecution;
+  projectReview?: boolean;
+};
+
+export async function runPreparedVerification(options: VerificationOptions, prepared: PreparedVerification): Promise<OutcomeVerificationResult> {
   const { prompt, truncatedArtifacts } = prepared;
   const promptPath = buildPromptPath(options.attempt);
   const responsePath = buildResponsePath(options.attempt);
@@ -670,12 +667,11 @@ export async function runOutcomeVerification(options: RunOutcomeVerificationOpti
   await writePromptDiagnostics({
     invocation,
     prompt,
-    renderer: "renderOutcomeVerificationPrompt",
+    renderer: options.projectReview ? "runProjectReview" : "renderOutcomeVerificationPrompt",
     promptPath,
     metadata: {
       harness: options.harness.kind,
-      compiledId: options.node.compiled_id,
-      authoredId: options.node.authored_id
+      ...(options.projectReview ? {} : { compiledId: options.node.compiled_id, authoredId: options.node.authored_id })
     }
   });
 
@@ -712,6 +708,9 @@ export async function runOutcomeVerification(options: RunOutcomeVerificationOpti
     if (options.signal?.aborted) return canceled();
     const outputDir = join(invocation.outputDir, `call-${attemptCount + 1}`);
     await mkdir(outputDir, { recursive: true });
+    if (invocation.rubric && invocation.rubric !== prompt) {
+      await writeFile(join(outputDir, "prompt.md"), invocation.rubric, "utf8");
+    }
     const timeoutSec = Math.min(invocation.timeoutSec, remainingMs() / 1000);
     if (timeoutSec <= 0) return failure("Verification time allowance expired.");
     attemptCount++;
@@ -745,11 +744,16 @@ export async function runOutcomeVerification(options: RunOutcomeVerificationOpti
       return result;
     }
 
-    const requirements = new Set([options.node.intent, options.graph.intent].flatMap(intent => [
+    const intents = options.projectReview ? [options.graph.intent] : [options.node.intent, options.graph.intent];
+    const requirements = new Set(intents.flatMap(intent => [
       intent.goal, ...(intent.acceptance_criteria ?? []), ...(intent.constraints ?? [])
     ]).filter((text): text is string => !!text));
-    const parsed: OutcomeVerificationParseResult = parseOutcomeVerificationResponse(raw, requirements, prepared.priorWitnesses);
-    if (!parsed.ok) return failure(parsed.error, raw);
+    const parsed: OutcomeVerificationParseResult = parseOutcomeVerificationResponse(raw, requirements, prepared.priorWitnesses, prepared.acceptance);
+    if (!parsed.ok) {
+      // A schema retry can correct a missing witness or coverage row without repeating worker work.
+      invocation.rubric = `${prompt}\n\nYour previous verdict was invalid. Correct this output error and assess the same evidence again.\n${parsed.error.slice(0, 512)}`;
+      return failure(parsed.error, raw);
+    }
 
     return {
       ...parsed.data,
@@ -776,7 +780,7 @@ export async function runOutcomeVerification(options: RunOutcomeVerificationOpti
     if (remainingMs() <= 0) break;
     result = await verify();
   }
-  await persistVerificationResult({ attempt: options.attempt, result, node: options.node });
+  await persistVerificationResult({ attempt: options.attempt, result, ...(options.projectReview ? {} : { node: options.node }) });
   return result;
 }
 

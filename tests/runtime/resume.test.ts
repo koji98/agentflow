@@ -14,13 +14,14 @@ import { resolveLaunchConfig } from "../../src/graph/profiles.js";
 import { readExecutionManifest, readRunExecutionAttempts } from "../../src/artifacts/reader.js";
 import { buildAttemptEvidenceBundleFromAttempt } from "../../src/runtime/attempt_evidence.js";
 import { peekNextAttemptIndexes } from "../../src/runtime/attempts.js";
+import { createAuthorityRequest } from "../../src/runtime/authority.js";
 import { resolveExecutionArtifactsDirectory } from "../../src/artifacts/paths.js";
 import { resumeCompiledGraph, runCompiledGraph } from "../../src/runtime/core/engine.js";
 import { renderHarnessPrompt, type AgentInvocation, type HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { createResumedRuntimeSession } from "../../src/runtime/resume.js";
 import { initializeWorktreeWorkspace } from "../../src/runtime/workspace/worktree.js";
 import { resumeWorkspaceFromManifest } from "../../src/runtime/workspace/resume.js";
-import { markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
+import { markInvocationRuntimeReady, projectCoverage } from "../helpers/agentflow-runtime.js";
 import { createPassingDeliveryHarness } from "../helpers/delivery-curation.js";
 import { recoveryEnvelope } from "../helpers/recovery-envelope.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
@@ -128,7 +129,7 @@ function createWorkListResumeHarness(): HarnessAdapter {
                     transcript: {
                         last_message: [
                             "```json",
-                            JSON.stringify({ passed: true, summary: "Fixture verifier accepts.", findings: [], blockers: [] }),
+                            JSON.stringify({ passed: true, summary: "Fixture verifier accepts.", findings: [], blockers: [], ...projectCoverage(invocation) }),
                             "```"
                         ].join("\n")
                     }
@@ -189,7 +190,7 @@ async function createResumeFixture(options: {
     document: AuthoredGraphDocument;
     persistGraph?: boolean;
     setupRepo?: (repoDir: string) => Promise<void>;
-    expectedOutcome?: "failed";
+    expectedOutcome?: "failed" | "paused";
     onEvent?: Parameters<typeof runCompiledGraph>[0]["on_event"];
     interruptWorker?: HarnessAdapter["run"];
     interruptVerifier?: HarnessAdapter["run"];
@@ -266,6 +267,7 @@ async function createResumeFixture(options: {
                                     JSON.stringify({
                                         passed: true,
                                         summary: "Resume fixture verifier accepts.",
+                                        ...projectCoverage(invocation),
                                         findings: [],
                                         blockers: []
                                     }, null, 2),
@@ -426,6 +428,30 @@ async function buildResumedSession(fixture: Awaited<ReturnType<typeof createResu
     });
 }
 describe("runtime resume", () => {
+    it.each(["missing", "changed"])("invalidates a %s handoff before preserving its consumers", async change => {
+        const fixture = await createResumeFixture({ document: {
+            version: "1", graph_id: "resume-durable-handoff", defaults: { workspace_backend: "inplace" },
+            graph: { type: "sequence", id: "root", steps: [
+                { type: "exec", id: "setup", command: "true" },
+                { type: "exec", id: "producer", command: "true", artifacts: {
+                    report: { from: "output_dir", path: "report.json", description: "Approved handoff." }
+                } },
+                { type: "exec", id: "consumer", command: "true", support: { context: [
+                    { kind: "artifact", ref: "producer.report", name: "report", what: "Approved report.", why: "Use the report as input." }
+                ] } }
+            ] }
+        } });
+        try {
+            const producer = fixture.result.attempts.find(attempt => attempt.authored_id === "producer")!;
+            expect((await buildResumedSession(fixture)).preserved_node_count).toBe(3);
+            if (change === "missing") await unlink(producer.artifacts.report!);
+            else await writeFile(producer.artifacts.report!, '{"ok":false}');
+            const resumed = await buildResumedSession(fixture);
+            expect([...resumed.session.node_statuses.entries()]).toEqual([
+                ["root__setup", "passed"], ["root__producer", "pending"], ["root__consumer", "pending"]
+            ]);
+        } finally { await rm(fixture.tempRoot, { recursive: true, force: true }); }
+    });
     it("delivers both workspace changes made by repeated checks after a verified worker", async () => {
         const fixture = await createResumeFixture({
             document: {
@@ -504,7 +530,7 @@ describe("runtime resume", () => {
                 harnesses: { "codex-cli": { ...curator, async run(invocation) {
                     if (invocation.promptKind === "delivery_curator") return curator.run(invocation);
                     if (invocation.promptKind === "outcome_verification") return {
-                        status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({ passed: true, summary: "Verified repair.", findings: [], blockers: [] }) }
+                        status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({ passed: true, summary: "Verified repair.", findings: [], blockers: [], ...projectCoverage(invocation) }) }
                     };
                     expect(invocation.supervisorRecoveryEnvelope?.envelope_id).toBe(envelope.envelope_id);
                     await markInvocationRuntimeReady(invocation);
@@ -606,7 +632,7 @@ describe("runtime resume", () => {
                 harnesses: { "codex-cli": { ...curator, async run(invocation) {
                     if (invocation.promptKind === "delivery_curator") return curator.run(invocation);
                     if (invocation.promptKind === "outcome_verification") return {
-                        status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({ passed: true, summary: "New report verified.", findings: [], blockers: [] }) }
+                        status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({ passed: true, summary: "New report verified.", findings: [], blockers: [], ...projectCoverage(invocation) }) }
                     };
                     prompt = renderHarnessPrompt(invocation);
                     await markInvocationRuntimeReady(invocation);
@@ -771,7 +797,7 @@ describe("runtime resume", () => {
                     if (invocation.promptKind === "outcome_verification") {
                         verifications++;
                         return { status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({
-                            passed: true, summary: "Current worker independently verified.", findings: [], blockers: []
+                            passed: true, summary: "Current worker independently verified.", findings: [], blockers: [], ...projectCoverage(invocation)
                         }) } };
                     }
                     observedPrompt = renderHarnessPrompt(invocation);
@@ -909,6 +935,11 @@ describe("runtime resume", () => {
         } finally { await rm(fixture.tempRoot, { recursive: true, force: true }); }
     });
     it.each([
+        ["verifier outage", "unchanged", 0, 1],
+        ["verifier unavailable", "unchanged", 0, 1],
+        ["verifier unavailable", "artifact edit", 1, 1],
+        ["verifier auth", "unchanged", 0, 1],
+        ["verifier auth", "human note", 1, 1],
         ["worker.submitted", "unchanged", 0, 1],
         ["verification.started", "unchanged", 0, 1],
         ["verification.completed", "unchanged", 0, 0],
@@ -920,6 +951,8 @@ describe("runtime resume", () => {
         ["verification.completed", "modified verdict", 0, 1]
     ] as const)("resumes after %s with %s, invoking %i workers and %i verifiers", async (boundary, change, workers, verifiers) => {
         const abort = new AbortController();
+        const auth = boundary === "verifier auth";
+        const stopped = auth || boundary === "verifier outage" || boundary === "verifier unavailable";
         const fixture = await createResumeFixture({
             document: {
                 version: "1", graph_id: "submission", repos: { main: { path: "." } },
@@ -932,6 +965,17 @@ describe("runtime resume", () => {
                 await writeFile(join(repo, ".gitignore"), "AGENTS.md\n");
                 await writeFile(join(repo, "AGENTS.md"), "Initial instructions");
             },
+            ...(stopped ? {
+                expectedOutcome: auth ? "paused" as const : "failed" as const,
+                async interruptVerifier() {
+                    if (boundary === "verifier outage") throw new Error("Verifier service interrupted.");
+                    return { status: "failed" as const, exitCode: 1, metadata: auth ? {
+                        authority_requests: [createAuthorityRequest({
+                            source: "harness", kind: "missing_harness_auth", summary: "Restore reviewer credentials."
+                        })]
+                    } : { failure_code: "harness_unavailable" } };
+                }
+            } : {}),
             signal: abort.signal, onEvent(event) { if (event.type === boundary) abort.abort(); }
         });
         try {
@@ -955,13 +999,21 @@ describe("runtime resume", () => {
                 });
             }
             const resumed = await buildResumedSession(fixture);
+            if (auth) {
+                const supervisor = resumed.session.supervisor;
+                if (change === "human note") supervisor.operator_guidance = {
+                    compiled_id: first.compiled_id, decision_id: supervisor.pause!.decision_id, note: "Include the missing background."
+                };
+                delete supervisor.pause;
+                supervisor.status = "healthy";
+            }
             const delivery = createPassingDeliveryHarness("codex-cli");
             let workerCalls = 0;
             let verifierCalls = 0;
             using lock = await RunWriteLock.tryAcquire(fixture.runRoot);
             const result = await resumeCompiledGraph({
                 run_root: fixture.runRoot, compiled_graph: fixture.graph, repo_sources: { main: fixture.repoDir },
-                resumed_session: resumed.session, prior_events: fixture.result.events, previous_status: "canceled",
+                resumed_session: resumed.session, prior_events: fixture.result.events, previous_status: resumed.previous_status,
                 workspace: await resumeWorkspaceFromManifest(fixture.manifest, fixture.runRoot),
                 preserved_node_count: resumed.preserved_node_count, restarted_node_count: resumed.restarted_node_count,
                 harnesses: { "codex-cli": { ...delivery, async run(invocation) {
@@ -969,7 +1021,7 @@ describe("runtime resume", () => {
                     if (invocation.promptKind === "outcome_verification") {
                         verifierCalls++;
                         return { status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({
-                            passed: true, summary: "Independent inspection passed.", findings: []
+                            passed: true, summary: "Independent inspection passed.", findings: [], ...projectCoverage(invocation)
                         }) } };
                     }
                     workerCalls++;
@@ -994,11 +1046,12 @@ describe("runtime resume", () => {
             if (change === "untracked edit") expect(await readFile(file)).toEqual(Buffer.from([0, 2, 1]));
         } finally { await rm(fixture.tempRoot, { recursive: true, force: true }); }
     });
-    it.each(["unchanged", "edited"])("keeps the exact repair case when cancellation follows a passing verdict (%s)", async change => {
+    it.each(["unchanged", "edited", "verifier outage"])("keeps the exact repair case across interrupted verification (%s)", async change => {
         const abort = new AbortController();
+        const outage = change === "verifier outage";
         const criterion = "Both advertised filter forms preserve literal labels.";
         const witness = { criterion, input: "--from --help", expected: "select the literal label", observed: "usage error" };
-        const pass = (input: string) => ({ passed: true, summary: "Verified the repaired selection.", findings: [],
+        const pass = (invocation: AgentInvocation, input: string) => ({ passed: true, summary: "Verified the repaired selection.", findings: [], ...projectCoverage(invocation),
             rechecks: [{ id: "W1", input, status: "satisfied", observed: "literal selected", evidence: "Ran the consumer fixture." }] });
         const answer = (verdict: object) => ({ status: "passed" as const, exitCode: 0, transcript: { last_message: JSON.stringify(verdict) } });
         let checks = 0;
@@ -1010,8 +1063,9 @@ describe("runtime resume", () => {
                 graph: { type: "sequence", id: "root", steps: [{ type: "agent", id: "filter",
                     intent: { goal: "Fix label selection.", acceptance_criteria: [criterion] } }] }
             }, persistGraph: true, signal: abort.signal,
+            ...(outage ? { expectedOutcome: "failed" as const } : {}),
             onEvent(event) {
-                if (event.type === "verification.completed" && event.attempt_index === 2) abort.abort();
+                if (!outage && event.type === "verification.completed" && event.attempt_index === 2) abort.abort();
             },
             async interruptVerifier(invocation) {
                 if (++checks === 1) return answer({ passed: false, summary: "Literal lost.", findings: [{
@@ -1019,14 +1073,15 @@ describe("runtime resume", () => {
                     recommendation: "Repair literal argument handling.", witness
                 }] });
                 expect(invocation.rubric).toContain(JSON.stringify(witness.input));
-                return answer(pass(witness.input));
+                if (outage) return { status: "failed", exitCode: 1, metadata: { failure_code: "harness_unavailable" } };
+                return answer(pass(invocation, witness.input));
             }
         });
         try {
             const repair = fixture.result.attempts.at(-1)!;
             expect(checks).toBe(2);
-            expect(repair.status).toBe("canceled");
-            expect(repair.metadata.outcome_verification).toMatchObject({ passed: true });
+            expect(repair.status).toBe(outage ? "failed" : "canceled");
+            expect(repair.metadata.outcome_verification).toMatchObject({ passed: !outage });
             expect(fixture.result.state.repair_witnesses?.[repair.compiled_id]?.witnesses).toEqual([{ ...witness, id: "W1" }]);
             if (change === "edited") await writeFile(join(fixture.repoDir, "README.md"), "Intervening content edit.\n");
             const restored = await buildResumedSession(fixture, fixture.graph);
@@ -1036,14 +1091,14 @@ describe("runtime resume", () => {
             const delivery = createPassingDeliveryHarness("codex-cli");
             const result = await resumeCompiledGraph({
                 run_root: fixture.runRoot, compiled_graph: fixture.graph, repo_sources: { main: fixture.repoDir },
-                resumed_session: restored.session, prior_events: fixture.result.events, previous_status: "canceled",
+                resumed_session: restored.session, prior_events: fixture.result.events, previous_status: restored.previous_status,
                 workspace: await resumeWorkspaceFromManifest(fixture.manifest, fixture.runRoot),
                 preserved_node_count: restored.preserved_node_count, restarted_node_count: restored.restarted_node_count,
                 harnesses: { "codex-cli": { ...delivery, async run(invocation) {
                     if (invocation.promptKind === "delivery_curator") return delivery.run(invocation);
                     if (invocation.promptKind === "outcome_verification") {
                         expect(invocation.rubric).toContain(JSON.stringify(witness.input));
-                        return answer(pass(++rechecks === 1 ? "--from=--help" : witness.input));
+                        return answer(pass(invocation, ++rechecks === 1 ? "--from=--help" : witness.input));
                     }
                     workers++;
                     const handoff = JSON.parse(await readFile(join(dirname(invocation.contextManifestPath!), "repair-witnesses.json"), "utf8"));
@@ -1053,11 +1108,12 @@ describe("runtime resume", () => {
                 } } }
             }, lock!);
             expect(result.outcome).toBe("passed");
-            expect([workers, rechecks]).toEqual(change === "unchanged" ? [0, 0] : [1, 2]);
+            expect(workers).toBe(change === "edited" ? 1 : 0);
+            expect(rechecks).toBe(change === "unchanged" ? 0 : 2);
             expect(result.state.repair_witnesses?.[repair.compiled_id]).toBeUndefined();
             const accepted = result.attempts.at(-1)!;
             expect(accepted.metadata.outcome_verification).toMatchObject({ passed: true, rechecks: [{ id: "W1", input: witness.input }] });
-            if (change === "unchanged") expect(accepted.metadata.submitted_execution_id).toBe(repair.execution_id);
+            if (change !== "edited") expect(accepted.metadata.submitted_execution_id).toBe(repair.execution_id);
         } finally { await rm(fixture.tempRoot, { recursive: true, force: true }); }
     });
     it("rejects a semantic pass when the submitted work changes during review", async () => {
@@ -1072,7 +1128,7 @@ describe("runtime resume", () => {
             async interruptVerifier(invocation) {
                 await writeFile(join(invocation.repoPath, "README.md"), "A concurrent operator edit.");
                 return { status: "passed", exitCode: 0, transcript: { last_message: JSON.stringify({
-                    passed: true, summary: "Passed the original submission.", findings: []
+                    passed: true, summary: "Passed the original submission.", findings: [], ...projectCoverage(invocation)
                 }) } };
             }
         });
@@ -1179,7 +1235,7 @@ describe("runtime resume", () => {
                 harnesses: { "codex-cli": { ...delivery, async run(invocation) {
                     if (invocation.promptKind === "delivery_curator") return delivery.run(invocation);
                     if (invocation.promptKind === "outcome_verification") return { status: "passed", exitCode: 0,
-                        transcript: { last_message: JSON.stringify({ passed: true, summary: "Verified.", findings: [], blockers: [] }) } };
+                        transcript: { last_message: JSON.stringify({ passed: true, summary: "Verified.", findings: [], blockers: [], ...projectCoverage(invocation) }) } };
                     receivedDirective = invocation.supervisorRecoveryEnvelope?.required_next_action;
                     const packet = JSON.parse(await readFile(invocation.contextPacketPath, "utf8"));
                     readFirst = packet.materials.filter((item: { priority_bucket: string }) => item.priority_bucket === "read_first")
@@ -1453,13 +1509,12 @@ describe("runtime resume", () => {
                 }
             },
             async setupRepo(repoDir) {
-                await mkdir(join(repoDir, ".cursor", "rules"), { recursive: true });
                 await writeFile(join(repoDir, "AGENTS.md"), "v1\n");
-                await writeFile(join(repoDir, ".cursor", "rules", "review.mdc"), "v1\n");
+                await writeFile(join(repoDir, "AGENTS.override.md"), "v1\n");
             }
         });
         await writeFile(join(fixture.repoDir, "AGENTS.md"), "updated\n");
-        await writeFile(join(fixture.repoDir, ".cursor", "rules", "review.mdc"), "updated\n");
+        await writeFile(join(fixture.repoDir, "AGENTS.override.md"), "updated\n");
         const resumed = await buildResumedSession(fixture);
         expect(resumed.preserved_node_count).toBe(1);
         expect(resumed.restarted_node_count).toBe(0);

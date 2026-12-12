@@ -4,16 +4,10 @@ import { dirname, join, resolve } from "node:path";
 import { resolveRunsRoot } from "../../artifacts/paths.js";
 import type { RunRecord } from "../../artifacts/reader.js";
 import { readCurrentRunRecord } from "../../artifacts/reconcile.js";
-import { loadAuthoredGraphDocument } from "../../graph/validate.js";
 import {
   createRunsRootDetails,
   renderCommandUsageError
 } from "../command_support.js";
-
-interface RunsListOptions {
-  graph?: string;
-  runsRoot?: string;
-}
 
 export interface RunSummary {
   run_id: string;
@@ -95,61 +89,6 @@ function compareRunsByStartedAtDescending(left: RunSummary, right: RunSummary): 
   return right.run_id.localeCompare(left.run_id);
 }
 
-async function resolveRunsListContext(
-  options: RunsListOptions,
-  currentWorkingDirectory: string
-): Promise<
-  | {
-      ok: true;
-      runs_root: string;
-      graph_directory?: string;
-      graph_path?: string;
-    }
-  | {
-      ok: false;
-      message: string;
-      diagnostics?: Array<{ path: string; message: string }>;
-    }
-> {
-  if (options.runsRoot) {
-    const runsRoot = resolve(currentWorkingDirectory, options.runsRoot);
-    return { ok: true, runs_root: runsRoot };
-  }
-
-  if (options.graph) {
-    const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, options.graph);
-
-    if (!loaded.document) {
-      return {
-        ok: false,
-        message: "Graph could not be loaded or normalized from --graph.",
-        diagnostics: loaded.diagnostics
-      };
-    }
-
-    const graphDirectory = dirname(loaded.absolute_path);
-    const runsRoot = resolveRunsRoot({
-      currentWorkingDirectory,
-      graphDirectory,
-      environment: process.env
-    });
-
-    return {
-      ok: true,
-      runs_root: runsRoot,
-      graph_directory: graphDirectory,
-      graph_path: loaded.absolute_path
-    };
-  }
-
-  const runsRoot = resolveRunsRoot({
-    currentWorkingDirectory,
-    environment: process.env
-  });
-
-  return { ok: true, runs_root: runsRoot };
-}
-
 export async function listRuns(options: {
   runsRoot?: string;
   graph?: string;
@@ -160,26 +99,23 @@ export async function listRuns(options: {
   graph_directory?: string;
   runs: RunSummary[];
 }> {
-  const context = await resolveRunsListContext(
-    {
-      ...(options.runsRoot ? { runsRoot: options.runsRoot } : {}),
-      ...(options.graph ? { graph: options.graph } : {})
-    },
-    options.currentWorkingDirectory
-  );
-
-  if (!context.ok) {
-    throw new Error(context.message);
-  }
-
-  const directories = await listRunDirectories(context.runs_root);
+  // Locating existing runs needs only the graph path. A graph may depend on
+  // mandatory launch overrides that are stored in those runs.
+  const graphPath = options.graph ? resolve(options.currentWorkingDirectory, options.graph) : undefined;
+  const runsRoot = options.runsRoot
+    ? resolve(options.currentWorkingDirectory, options.runsRoot)
+    : resolveRunsRoot({
+        currentWorkingDirectory: options.currentWorkingDirectory,
+        ...(graphPath ? { graphDirectory: dirname(graphPath) } : {}),
+        environment: process.env
+      });
+  const directories = await listRunDirectories(runsRoot);
   const summaries = await Promise.all(directories.map((directory) => loadRunSummary(directory)));
   summaries.sort(compareRunsByStartedAtDescending);
 
   return {
-    runs_root: context.runs_root,
-    ...(context.graph_path ? { graph_path: context.graph_path } : {}),
-    ...(context.graph_directory ? { graph_directory: context.graph_directory } : {}),
+    runs_root: runsRoot,
+    ...(graphPath ? { graph_path: graphPath, graph_directory: dirname(graphPath) } : {}),
     runs: summaries
   };
 }
@@ -226,29 +162,11 @@ export const runsCommand = {
       };
     }
 
-    const context = await resolveRunsListContext(
-      {
-        ...(graphInput ? { graph: graphInput } : {}),
-        ...(runsRootInput ? { runsRoot: runsRootInput } : {})
-      },
+    const context = await listRuns({
+      ...(graphInput ? { graph: graphInput } : {}),
+      ...(runsRootInput ? { runsRoot: runsRootInput } : {}),
       currentWorkingDirectory
-    );
-
-    if (!context.ok) {
-      return {
-        exitCode: 1,
-        output: {
-          command: "runs list",
-          status: "failed",
-          message: context.message,
-          ...(context.diagnostics ? { diagnostics: context.diagnostics } : {})
-        }
-      };
-    }
-
-    const directories = await listRunDirectories(context.runs_root);
-    const summaries = await Promise.all(directories.map((directory) => loadRunSummary(directory)));
-    summaries.sort(compareRunsByStartedAtDescending);
+    });
 
     const runsRootDetails = createRunsRootDetails(
       currentWorkingDirectory,
@@ -270,8 +188,8 @@ export const runsCommand = {
           : {}),
         ...(context.graph_path ? { graph_path: context.graph_path } : {}),
         ...(context.graph_directory ? { graph_directory: context.graph_directory } : {}),
-        runs_count: summaries.length,
-        runs: summaries
+        runs_count: context.runs.length,
+        runs: context.runs
       }
     };
   }

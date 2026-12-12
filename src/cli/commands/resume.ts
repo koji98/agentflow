@@ -7,6 +7,7 @@ import { isRecordedRunOwnerActive, RunWriteLock } from "../../artifacts/owner.js
 import { resolveRunArtifactPaths, resolveRunsRoot } from "../../artifacts/paths.js";
 import { reconcileRunArtifacts } from "../../artifacts/reconcile.js";
 import {
+  readAuthoredGraph,
   readCompiledGraph,
   readExecutionManifest,
   readRunEvents,
@@ -16,12 +17,11 @@ import {
 } from "../../artifacts/reader.js";
 import { compileAuthoredGraph } from "../../graph/compile.js";
 import type { CompiledExecutableNode, CompiledGraph } from "../../graph/compiled.js";
+import { restoreConfigOverrides, type GraphConfig } from "../../graph/config.js";
 import { resolveLaunchConfig } from "../../graph/profiles.js";
 import { workspaceBackends } from "../../graph/schema.js";
 import { loadAuthoredGraphDocument } from "../../graph/validate.js";
 import { resumeCompiledGraph } from "../../runtime/core/engine.js";
-import { createCodexCliHarness } from "../../runtime/harness/codex_cli.js";
-import { createCursorCliHarness } from "../../runtime/harness/cursor_cli.js";
 import { readMatchingSubmission } from "../../runtime/verification/submission.js";
 import type { RuntimeEventEnvelope } from "../../runtime/events.js";
 import { createResumedRuntimeSession } from "../../runtime/resume.js";
@@ -34,6 +34,7 @@ import {
   parseScriptedCheckpointDecisions
 } from "../checkpoint.js";
 import {
+  createCliHarnesses,
   createGraphCliInvocation,
   createGraphPathResolution,
   createResumeCliInvocation,
@@ -94,7 +95,8 @@ async function buildResumeDryRunPlan(graph: CompiledGraph, session: RuntimeSessi
 
 async function selectLatestResumableRunRoot(
   currentWorkingDirectory: string,
-  graphInput: string
+  graphInput: string,
+  environment: NodeJS.ProcessEnv
 ): Promise<
   | { ok: true; run_root: string; graph_path: string; runs_root: string }
   | {
@@ -102,23 +104,14 @@ async function selectLatestResumableRunRoot(
       message: string;
       runs_root?: string;
       graph_path?: string;
-      diagnostics?: Array<{ path: string; message: string }>;
     }
 > {
-  const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, graphInput);
-
-  if (!loaded.document) {
-    return {
-      ok: false,
-      message: "Graph could not be loaded or normalized from --graph.",
-      diagnostics: loaded.diagnostics
-    };
-  }
-
+  // Required config values are available only after selecting a run.
+  const graphPath = resolve(currentWorkingDirectory, graphInput);
   const runsRoot = resolveRunsRoot({
     currentWorkingDirectory,
-    graphDirectory: dirname(loaded.absolute_path),
-    environment: process.env
+    graphDirectory: dirname(graphPath),
+    environment
   });
 
   let entries: Dirent[];
@@ -130,7 +123,7 @@ async function selectLatestResumableRunRoot(
         ok: false,
         message: "No runs root found for the supplied graph.",
         runs_root: runsRoot,
-        graph_path: loaded.absolute_path
+        graph_path: graphPath
       };
     }
     throw error;
@@ -155,7 +148,7 @@ async function selectLatestResumableRunRoot(
     .filter((entry): entry is { runRoot: string; record: Awaited<ReturnType<typeof readRunRecord>> } =>
       Boolean(entry) &&
       ["failed", "canceled", "paused"].includes(entry!.record.status) &&
-      entry!.record.graph_path === loaded.absolute_path
+      entry!.record.graph_path === graphPath
     )
     .sort((left, right) => {
       const leftStarted = Date.parse(left.record.started_at) || 0;
@@ -170,14 +163,14 @@ async function selectLatestResumableRunRoot(
       message:
         "No failed, canceled, or paused runs were found for the supplied graph in the resolved runs root.",
       runs_root: runsRoot,
-      graph_path: loaded.absolute_path
+      graph_path: graphPath
     };
   }
 
   return {
     ok: true,
     run_root: latest.runRoot,
-    graph_path: loaded.absolute_path,
+    graph_path: graphPath,
     runs_root: runsRoot
   };
 }
@@ -244,7 +237,7 @@ export const resumeCommand = {
     "help"
   ] as const,
   helpNotes: [
-    "Resume recompiles from the original graph path using the current Agentflow build.",
+    "Resume recompiles the current graph with the original --config and --config-file overrides saved at launch.",
     "Only passed nodes whose compiled contract still matches are preserved.",
     "Repeat scopes restart from iteration 1 when they were unfinished or their compiled contract changed.",
     "Pass --graph with --latest to resume the most recent failed, canceled, or paused run discovered under the graph's runs root.",
@@ -307,7 +300,7 @@ export const resumeCommand = {
     if (runRootInput) {
       run_root = resolve(currentWorkingDirectory, runRootInput);
     } else {
-      const latest = await selectLatestResumableRunRoot(currentWorkingDirectory, graphInput!);
+      const latest = await selectLatestResumableRunRoot(currentWorkingDirectory, graphInput!, environment);
       if (!latest.ok) {
         return {
           exitCode: 1,
@@ -316,8 +309,7 @@ export const resumeCommand = {
             status: "failed",
             message: latest.message,
             ...(latest.runs_root ? { runs_root: latest.runs_root } : {}),
-            ...(latest.graph_path ? { graph_path: latest.graph_path } : {}),
-            ...(latest.diagnostics ? { diagnostics: latest.diagnostics } : {})
+            ...(latest.graph_path ? { graph_path: latest.graph_path } : {})
           }
         };
       }
@@ -439,12 +431,29 @@ export const resumeCommand = {
       };
     }
 
-    const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, runRecord.graph_path);
+    const snapshot = prior_compiled_graph.launch.config_overrides;
+    let configOverrides: GraphConfig | undefined;
+    if (snapshot !== undefined) {
+      try {
+        configOverrides = restoreConfigOverrides((await readAuthoredGraph(run_root)).config, snapshot);
+      } catch {
+        return {
+          exitCode: 1,
+          output: {
+            command: "resume", status: "failed", run_root, run_id: runRecord.run_id,
+            message: "Cannot verify the original graph config overrides. Restore the run's authored_graph.json and compiled_graph.json before resuming."
+          }
+        };
+      }
+    }
+    const configOptions = configOverrides ? { config_overrides: configOverrides } : {};
+    const loaded = await loadAuthoredGraphDocument(currentWorkingDirectory, runRecord.graph_path, configOptions);
     const pathResolution = createGraphPathResolution(
       currentWorkingDirectory,
       runRecord.graph_path,
       loaded.absolute_path
     );
+    const graphInvocation = { graphPath: loaded.absolute_path, reuseConfig: Boolean(configOptions.config_overrides) };
 
     if (!loaded.document) {
       return {
@@ -459,9 +468,7 @@ export const resumeCommand = {
           path_resolution: pathResolution,
           next_steps: {
             graph_help: "agentflow graph-help",
-            validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            validate: createGraphCliInvocation("validate", graphInvocation)
           },
           diagnostics: loaded.diagnostics
         }
@@ -488,9 +495,7 @@ export const resumeCommand = {
           supported_workspace_backends: workspaceBackends,
           next_steps: {
             graph_help: "agentflow graph-help",
-            validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            validate: createGraphCliInvocation("validate", graphInvocation)
           },
           diagnostics: launch.diagnostics
         }
@@ -502,6 +507,7 @@ export const resumeCommand = {
       launch,
       loaded.lowered_managed_nodes,
       {
+        ...configOptions,
         ...(loaded.resolved_plugins ? { resolved_plugins: loaded.resolved_plugins } : {}),
         ...(loaded.resolved_skill_sources ? { resolved_skill_sources: loaded.resolved_skill_sources } : {}),
         graph_dir: dirname(loaded.absolute_path)
@@ -521,9 +527,7 @@ export const resumeCommand = {
           path_resolution: pathResolution,
           next_steps: {
             graph_help: "agentflow graph-help",
-            validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            validate: createGraphCliInvocation("validate", graphInvocation)
           },
           diagnostics: compilation.diagnostics,
           ...(compilation.compiled_graph ? { compiled_graph: compilation.compiled_graph } : {})
@@ -550,9 +554,7 @@ export const resumeCommand = {
           graph_path: loaded.absolute_path,
           path_resolution: pathResolution,
           next_steps: {
-            validate: createGraphCliInvocation("validate", {
-              graphPath: loaded.absolute_path
-            })
+            validate: createGraphCliInvocation("validate", graphInvocation)
           },
           diagnostics: repoResolution.diagnostics
         }
@@ -685,14 +687,7 @@ export const resumeCommand = {
       graph_path: loaded.absolute_path,
       authored_graph: loaded.document,
       compile_diagnostics: compilation.diagnostics,
-      harnesses: {
-        "codex-cli": createCodexCliHarness(
-          environment.AGENTFLOW_CODEX_CLI_BIN ? { binary: environment.AGENTFLOW_CODEX_CLI_BIN } : {}
-        ),
-        "cursor-cli": createCursorCliHarness(
-          environment.AGENTFLOW_CURSOR_CLI_BIN ? { binary: environment.AGENTFLOW_CURSOR_CLI_BIN } : {}
-        )
-      },
+      harnesses: createCliHarnesses(environment),
       executors: {
         checkpoint: checkpointExecutor
       },
@@ -760,9 +755,7 @@ export const resumeCommand = {
         },
         cancel_note: runCancellationText,
         next_steps: {
-          validate: createGraphCliInvocation("validate", {
-            graphPath: loaded.absolute_path
-          }),
+          validate: createGraphCliInvocation("validate", graphInvocation),
           resume: createResumeCliInvocation(run_root)
         },
         latest_run_state: resumed.state

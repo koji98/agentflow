@@ -56,7 +56,9 @@ describe("graph profile resolution", () => {
                 }
             },
             reasoning_effort: builtInCodexReasoningEffort,
-            timeout_sec: builtInTimeoutSeconds,
+            timeout_sec: 72 * 60 * 60,
+            idle_timeout_sec: 60 * 60,
+            command_idle_timeout_sec: 6 * 60 * 60,
             artifact_repair: builtInAgentArtifactRepairPolicy,
             sandbox: "workspace-write"
         }));
@@ -102,22 +104,6 @@ describe("graph profile resolution", () => {
                         notify: []
                     }
                 }
-            },
-            cursor_worker: {
-                harness: "cursor-cli",
-                harness_config: {
-                    cursor: {
-                        config: {
-                            editor: {
-                                vimMode: true
-                            }
-                        },
-                        permissions: {
-                            allow: ["Shell(npm test)"],
-                            deny: ["WebFetch(*)"]
-                        }
-                    }
-                }
             }
         }, {
             launch_profile: "default"
@@ -127,16 +113,6 @@ describe("graph profile resolution", () => {
             type: "agent",
             id: "implement",
             runtime: { profile: "worker" },
-            intent: {
-                goal: "Implement the change.",
-                acceptance_criteria: ["The node satisfies its acceptance criteria."],
-                constraints: []
-            },
-        } satisfies AgentNode);
-        const cursorResolution = resolveNodePolicy(document, launch, {
-            type: "agent",
-            id: "cursor_implement",
-            runtime: { profile: "cursor_worker" },
             intent: {
                 goal: "Implement the change.",
                 acceptance_criteria: ["The node satisfies its acceptance criteria."],
@@ -165,21 +141,6 @@ describe("graph profile resolution", () => {
                     }
                 },
                 notify: []
-            }
-        });
-        expect(cursorResolution.diagnostics).toEqual([]);
-        expect(cursorResolution.policy.harness_config).toEqual({
-            isolation: "isolated",
-            cursor: {
-                config: {
-                    editor: {
-                        vimMode: true
-                    }
-                },
-                permissions: {
-                    allow: ["Shell(npm test)"],
-                    deny: ["WebFetch(*)"]
-                }
             }
         });
     });
@@ -298,65 +259,27 @@ describe("graph profile resolution", () => {
         expect(nodeOverride.policy.artifact_repair).toEqual({ max_attempts: 3 });
         expect(exec.policy.artifact_repair).toBeUndefined();
     });
-    it("inherits launch AI-check models only when the node profile stays on the same harness", () => {
+    it("inherits launch AI-check settings unless the selected profile overrides them", () => {
         const document = createDocument({
             default: {
                 harness: "codex-cli",
                 model: "gpt-5-codex",
-                ai_check_defaults: {
-                    model: "gpt-5-judge"
-                }
+                ai_check_defaults: { model: "gpt-5-judge", reasoning_effort: "high" }
             },
-            same_harness: {
-                harness: "codex-cli"
-            },
-            different_harness: {
-                harness: "cursor-cli",
-                ai_check_defaults: {
-                    rubric: "Review the patch carefully."
-                }
-            }
-        }, {
-            launch_profile: "default"
+            review: { harness: "codex-cli" },
+            focused: { model: "gpt-5-review", ai_check_defaults: { reasoning_effort: "low" } }
         });
         const launch = resolveLaunchConfig(document);
-        const inherited = resolveNodePolicy(document, launch, {
-            type: "check",
-            id: "judge_same",
-            runtime: { profile: "same_harness" },
-            check_kind: "ai",
-            intent: {
-                goal: "Judge the patch.",
-                acceptance_criteria: ["The node satisfies its acceptance criteria."],
-                constraints: []
-            },
+        const judge = (profile: string) => resolveNodePolicy(document, launch, {
+            type: "check", id: "judge", runtime: { profile }, check_kind: "ai",
+            intent: { goal: "Judge the patch.", acceptance_criteria: ["Inspect the result."], constraints: [] }
         } satisfies CheckNode);
-        const isolated = resolveNodePolicy(document, launch, {
-            type: "check",
-            id: "judge_cross",
-            runtime: { profile: "different_harness" },
-            check_kind: "ai",
-            intent: {
-                goal: "Judge the patch.",
-                acceptance_criteria: ["The node satisfies its acceptance criteria."],
-                constraints: []
-            },
-        } satisfies CheckNode);
-        expect(inherited.diagnostics).toEqual([]);
-        expect(inherited.policy).toEqual(expect.objectContaining({
-            profile_name: "same_harness",
-            harness: "codex-cli",
-            model: "gpt-5-judge",
-            reasoning_effort: builtInCodexReasoningEffort,
-            sandbox: "read-only"
-        }));
-        expect(isolated.diagnostics).toEqual([]);
-        expect(isolated.policy).toEqual(expect.objectContaining({
-            profile_name: "different_harness",
-            harness: "cursor-cli",
-            sandbox: "read-only"
-        }));
-        expect(isolated.policy.model).toBeUndefined();
+        expect(judge("review").policy).toMatchObject({
+            harness: "codex-cli", model: "gpt-5-judge", reasoning_effort: "high", sandbox: "read-only"
+        });
+        expect(judge("focused").policy).toMatchObject({
+            harness: "codex-cli", model: "gpt-5-review", reasoning_effort: "low", sandbox: "read-only"
+        });
     });
     it("lets codex profiles override the default reasoning effort explicitly, including xhigh", () => {
         const document = createDocument({
@@ -381,15 +304,13 @@ describe("graph profile resolution", () => {
         expect(resolution.diagnostics).toEqual([]);
         expect(resolution.policy.reasoning_effort).toBe("xhigh");
     });
-    it("resolves codex skip_git_repo_check only for codex-backed nodes", () => {
+    it("inherits and overrides skip_git_repo_check on Codex profiles", () => {
         const document = createDocument({
             default: {
                 harness: "codex-cli",
                 skip_git_repo_check: true
             },
-            cursor: {
-                harness: "cursor-cli"
-            }
+            checked: { skip_git_repo_check: false }
         }, {
             launch_profile: "default"
         });
@@ -403,10 +324,10 @@ describe("graph profile resolution", () => {
                 constraints: []
             },
         } satisfies AgentNode);
-        const cursorResolution = resolveNodePolicy(document, launch, {
+        const checkedResolution = resolveNodePolicy(document, launch, {
             type: "agent",
-            id: "cursor_implement",
-            runtime: { profile: "cursor" },
+            id: "checked_implement",
+            runtime: { profile: "checked" },
             intent: {
                 goal: "Implement the change.",
                 acceptance_criteria: ["The node satisfies its acceptance criteria."],
@@ -418,9 +339,9 @@ describe("graph profile resolution", () => {
             harness: "codex-cli",
             skip_git_repo_check: true
         }));
-        expect(cursorResolution.diagnostics).toEqual([]);
-        expect(cursorResolution.policy.harness).toBe("cursor-cli");
-        expect(cursorResolution.policy.skip_git_repo_check).toBeUndefined();
+        expect(checkedResolution.diagnostics).toEqual([]);
+        expect(checkedResolution.policy.harness).toBe("codex-cli");
+        expect(checkedResolution.policy.skip_git_repo_check).toBe(false);
     });
     it("resolves a dedicated supervisor profile", () => {
         const document = createDocument({

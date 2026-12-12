@@ -655,7 +655,7 @@ describe("graph compilation", () => {
                     sandbox: "workspace-write"
                 },
                 review: {
-                    harness: "cursor-cli",
+                    harness: "codex-cli",
                     model: "gpt-5-review",
                     sandbox: "read-only"
                 }
@@ -711,10 +711,12 @@ describe("graph compilation", () => {
                 effective_policy: expect.objectContaining({
                     profile_name: "review",
                     workspace_backend: "inplace",
-                    harness: "cursor-cli",
+                    harness: "codex-cli",
                     model: "gpt-5-review",
                     sandbox: "read-only",
-                    timeout_sec: builtInTimeoutSeconds
+                    timeout_sec: 72 * 60 * 60,
+                    idle_timeout_sec: 60 * 60,
+                    command_idle_timeout_sec: 6 * 60 * 60
                 })
             }),
             expect.objectContaining({
@@ -728,19 +730,20 @@ describe("graph compilation", () => {
             expect.objectContaining({
                 authored_id: "judge",
                 effective_policy: expect.objectContaining({
+                    timeout_sec: 600,
                     profile_name: "review",
                     workspace_backend: "inplace",
-                    harness: "cursor-cli",
+                    harness: "codex-cli",
                     model: "gpt-5-review",
                     sandbox: "read-only"
                 })
             })
         ]));
     });
-    it("does not leak launch-profile models across node profiles that switch harnesses", () => {
+    it("does not inherit a model from a launch profile without a harness", () => {
         const normalized = normalizeAuthoredGraphDocument({
             version: "1",
-            graph_id: "cross-harness-model-boundary",
+            graph_id: "exec-launch-model-boundary",
             repos: {
                 main: {
                     path: "."
@@ -751,11 +754,10 @@ describe("graph compilation", () => {
             },
             profiles: {
                 default: {
-                    harness: "codex-cli",
-                    model: "gpt-5-codex"
+                    model: "unused-launch-model"
                 },
                 review: {
-                    harness: "cursor-cli",
+                    harness: "codex-cli",
                     sandbox: "read-only",
                     ai_check_defaults: {
                         rubric: "Review the change."
@@ -802,14 +804,14 @@ describe("graph compilation", () => {
         expect(reviewPatch).toEqual(expect.objectContaining({
             effective_policy: expect.objectContaining({
                 profile_name: "review",
-                harness: "cursor-cli"
+                harness: "codex-cli"
             })
         }));
         expect(reviewPatch?.effective_policy.model).toBeUndefined();
         expect(judgePatch).toEqual(expect.objectContaining({
             effective_policy: expect.objectContaining({
                 profile_name: "review",
-                harness: "cursor-cli",
+                harness: "codex-cli",
                 sandbox: "read-only"
             }),
             rubric: "Review the change."

@@ -17,11 +17,12 @@ import {
   readSupervisorTimeline,
   readTextFileIfPresent
 } from "../artifacts/reader.js";
-import { resolveExecutionRuntimeCompletionPacketPath } from "../artifacts/paths.js";
+import { resolveExecutionRuntimeCompletionPacketPath, resolveMilestoneStatePath } from "../artifacts/paths.js";
 import type { ArtifactDefinition } from "../graph/authored.js";
+import { helperTimeoutSeconds } from "../graph/profiles.js";
 import type { ContextPacket } from "../runtime/context/packet.js";
 import type { CompiledExecutableNode, CompiledGraph, ResolvedTool } from "../graph/compiled.js";
-import type { ReasoningEffort } from "../graph/schema.js";
+import type { HarnessName, ReasoningEffort } from "../graph/schema.js";
 import type { CredentialSpecMap } from "../auth/types.js";
 import {
   decideAfCommand,
@@ -31,6 +32,7 @@ import {
 import { prepareAgentTools } from "../runtime/tools/setup.js";
 import { recordInvocationInput, redactArgv } from "../runtime/tools/invocation_log.js";
 import { pendingOperationGuidance } from "../runtime/tools/operations.js";
+import { resolveCodexBinary } from "../runtime/harness/codex_cli.js";
 import { startSpawnBroker } from "../runtime/harness/spawn_broker.js";
 import { buildCodexPermissionArgs, codexNetworkAccessEnv } from "../runtime/harness/codex_permissions.js";
 import { buildHarnessSpawnEnv, formatToolContract, renderArtifactTable } from "../runtime/harness/types.js";
@@ -98,7 +100,7 @@ interface RuntimeMetadata {
   keychain_account?: string;
   declared_artifacts: Record<string, ArtifactDefinition>;
   tools: ResolvedTool[];
-  harness?: "codex-cli" | "cursor-cli";
+  harness?: HarnessName;
   model?: string;
   reasoning_effort?: string;
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
@@ -165,18 +167,6 @@ const helperRolePurpose: Record<HelperRole, HelperPurpose> = {
 
 function isHelperRole(value: string | undefined): value is HelperRole {
   return typeof value === "string" && helperRoles.includes(value as HelperRole);
-}
-
-function safeRuntimeStateSegment(value: string): string {
-  const sanitized = value
-    .replace(/[^A-Za-z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "") || "execution";
-  if (sanitized.length <= 120) {
-    return sanitized;
-  }
-  const hash = createHash("sha1").update(value).digest("hex").slice(0, 16);
-  const prefix = sanitized.slice(0, 96).replace(/_+$/g, "") || "execution";
-  return `${prefix}_${hash}`;
 }
 
 async function writeAfInvocationPair(options: {
@@ -306,7 +296,7 @@ function helpersDir(metadata: RuntimeMetadata): string {
 }
 
 function milestoneStatePath(metadata: RuntimeMetadata): string {
-  return join(metadataRuntimeDir(metadata), "milestones", `${safeRuntimeStateSegment(metadata.execution_id)}.json`);
+  return resolveMilestoneStatePath(metadataRuntimeDir(metadata), metadata.execution_id);
 }
 
 async function readMilestoneState(metadata: RuntimeMetadata): Promise<RuntimeMilestoneState> {
@@ -752,7 +742,7 @@ function commandHelp(commandPath: string): string | undefined {
       "  --tools <a,b>        Granted plugin tool names. Default: none",
       "  --artifact <name>    Required helper artifact name. Default: helper-report.md",
       "  --wait               Wait for helper completion. Default: false",
-      "  --timeout-sec <N>    Wait timeout when --wait is set. Default: node timeout",
+      "  --timeout-sec <N>    Wait timeout when --wait is set. Limited to the node timeout or 30 minutes, whichever is shorter.",
       "  --help               Show this help and exit. Default: false",
       "",
       "Output:",
@@ -1156,6 +1146,14 @@ async function commandOrient(metadata: RuntimeMetadata): Promise<AfResult> {
     "- Constraints:",
     ...(constraints.length > 0 ? constraints.map((item) => `  - ${item}`) : ["  - None authored."]),
     "",
+    ...(graph?.intent ? [
+      "## Approved Graph",
+      `- Goal: ${graph.intent.goal}`,
+      ...(graph.intent.acceptance_criteria ?? []).map(item => `- Required: ${item}`),
+      ...(graph.intent.constraints ?? []).map(item => `- Constraint: ${item}`),
+      "Use this to check how the node contributes. Stay within the node's scope and authority.",
+      ""
+    ] : []),
     ...renderOrientationContextSummary(manifest),
     ...(interrupted ? [`- ${interrupted.priority_reason} Read ${interrupted.pointer_path}.`] : []),
     "",
@@ -2082,7 +2080,8 @@ async function commandSpawn(
   }
 
   if (options.wait === true) {
-    return waitForHelper(metadata, helperId, artifactName, optionNumber(options, "timeout-sec", metadata.timeout_sec), "af spawn");
+    const waitLimit = Math.min(metadata.timeout_sec || helperTimeoutSeconds, helperTimeoutSeconds);
+    return waitForHelper(metadata, helperId, artifactName, Math.min(optionNumber(options, "timeout-sec", waitLimit), waitLimit), "af spawn");
   }
 
   return {
@@ -2173,6 +2172,7 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
   }
 
   const parentMetadata = await readJsonFile<RuntimeMetadata>(metadataPath);
+  const timeoutSec = Math.min(parentMetadata.timeout_sec || helperTimeoutSeconds, helperTimeoutSeconds);
   const session = await readHelperSessionForMetadata(parentMetadata, helperId);
   const outputDir = session.output_dir;
   const contextManifest = await readFile(parentMetadata.context_manifest_path, "utf8").catch(() => "");
@@ -2255,10 +2255,7 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
   await writeHelperSession(parentMetadata, updated);
 
   const logChunks: Buffer[] = [];
-  const harnessBin =
-    parentMetadata.harness === "cursor-cli"
-      ? (process.env.AGENTFLOW_CURSOR_CLI_BIN?.trim() || "agent")
-      : (process.env.AGENTFLOW_CODEX_CLI_BIN?.trim() || "codex");
+  const harnessBin = resolveCodexBinary();
   const helperArtifacts: Record<string, ArtifactDefinition> = {
     [artifactName]: {
       from: "output_dir",
@@ -2288,7 +2285,7 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
     ...(parentMetadata.model ? { model: parentMetadata.model } : {}),
     ...(parentMetadata.reasoning_effort ? { reasoning_effort: parentMetadata.reasoning_effort } : {}),
     sandbox: session.sandbox,
-    timeout_sec: parentMetadata.timeout_sec,
+    timeout_sec: timeoutSec,
     af_command_policy: "worker",
     context_packet_path: parentMetadata.context_packet_path,
     context_manifest_path: parentMetadata.context_manifest_path,
@@ -2338,54 +2335,40 @@ async function helperRun(options: Record<string, string | boolean | string[]>): 
     ...helperInvocation,
     executionId: helperId,
     sandbox: session.sandbox,
-    timeoutSec: parentMetadata.timeout_sec,
+    timeoutSec,
     toolEnv: helperToolSetup.env,
     signal: undefined
   });
 
-  const args =
-    parentMetadata.harness === "cursor-cli"
-      ? [
-          "-p",
-          "--output-format",
-          "json",
-          "--workspace",
-          parentMetadata.workspace_path,
-          "--sandbox",
-          session.sandbox === "danger-full-access" ? "disabled" : "enabled",
-          ...(session.sandbox !== "read-only" ? ["--force"] : []),
-          ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["--model", parentMetadata.model] : []),
-          prompt
-        ]
-      : [
-          "exec",
-          ...buildCodexPermissionArgs(session.sandbox, process.env[codexNetworkAccessEnv] !== "false", helperToolSetup.env.AGENTFLOW_AF_BROKER_DIR),
-          ...(session.sandbox === "workspace-write" ? [
-            "--add-dir", outputDir, "--add-dir", metadataRuntimeDir(parentMetadata)
-          ] : []),
-          ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["-m", parentMetadata.model] : []),
-          ...(parentMetadata.reasoning_effort ? ["-c", `model_reasoning_effort="${parentMetadata.reasoning_effort}"`] : []),
-          "-"
-        ];
+  const args = [
+    "exec",
+    ...buildCodexPermissionArgs(session.sandbox, process.env[codexNetworkAccessEnv] !== "false", helperToolSetup.env.AGENTFLOW_AF_BROKER_DIR),
+    ...(session.sandbox === "workspace-write" ? [
+      "--add-dir", outputDir, "--add-dir", metadataRuntimeDir(parentMetadata)
+    ] : []),
+    ...(parentMetadata.model && parentMetadata.model !== "auto" ? ["-m", parentMetadata.model] : []),
+    ...(parentMetadata.reasoning_effort ? ["-c", `model_reasoning_effort="${parentMetadata.reasoning_effort}"`] : []),
+    "-"
+  ];
 
   const exitCode = await new Promise<number>((resolveExit) => {
     const child = spawn(harnessBin, args, {
       cwd: parentMetadata.workspace_path,
       env: helperEnv,
-      stdio: parentMetadata.harness === "cursor-cli" ? ["ignore", "pipe", "pipe"] : ["pipe", "pipe", "pipe"]
+      timeout: timeoutSec * 1000,
+      killSignal: "SIGKILL",
+      stdio: "pipe"
     });
     child.stdout?.on("data", (chunk: Buffer) => logChunks.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => logChunks.push(chunk));
-    if (parentMetadata.harness !== "cursor-cli" && child.stdin) {
-      child.stdin.end(prompt);
-    }
+    child.stdin.end(prompt);
     child.on("error", (error) => {
       logChunks.push(Buffer.from(error.message));
       resolveExit(127);
     });
     child.on("close", (code) => resolveExit(typeof code === "number" ? code : 1));
   });
-  helperSpawnBroker.stop();
+  await helperSpawnBroker.stop();
 
   await writeFile(session.log_path, Buffer.concat(logChunks));
   const artifactPath = join(outputDir, artifactName);

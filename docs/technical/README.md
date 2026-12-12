@@ -12,7 +12,7 @@ flowchart LR
   run --> attempt["Node attempt"]
   attempt --> context["Pointer context brief"]
   attempt --> tools["Generated af and tool wrappers"]
-  context --> harness["Codex CLI or Cursor CLI"]
+  context --> harness["Codex CLI"]
   tools --> harness
   harness --> artifacts["Attempts, logs, artifacts"]
   artifacts --> supervisor["Supervisor decisions"]
@@ -28,8 +28,9 @@ flowchart LR
 5. `outcome-verification.md`: how every passing `agent` attempt is graded by a fresh-context verifier, what the verifier prompt and output schema look like, and how rejection routes through the supervisor.
 6. `prompt-surfaces.md`: canonical prompt renderer inventory, section model, authority boundaries, and prompt coverage.
 7. `prompt-cruft-rubric.md`: rejection rubric for prompt text that does not map to a real contract or eval.
-8. `harness-readiness-auth-ticket.md`: future work for a unified Cursor/Codex harness authentication readiness contract.
-9. `codex-permissions.md`: Codex file access, network access, and the network-off setting for a profile.
+8. `architecture.md` covers worker continuity, supervisor decisions and project acceptance.
+9. `codex-permissions.md` covers Codex file access, network policy, configuration and live validation.
+10. [Codex authentication readiness](harness-readiness-auth-ticket.md) describes future work on login checks.
 
 ## Medium-Level Model
 

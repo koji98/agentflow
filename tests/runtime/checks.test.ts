@@ -1,3 +1,6 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -307,27 +310,22 @@ describe("runtime checks", () => {
     }
   });
 
-  it("runs Cursor AI checks when the harness provides the strict read-only contract", async () => {
-    const harness = createHarness("cursor-cli", async () => {
+  it("uses the final Codex answer for a read-only AI check", async () => {
+    const harness = createHarness("codex-cli", async () => {
       return {
         status: "passed",
         exitCode: 0,
         transcript: {
           last_message: '{"passed":true,"score":1,"summary":"ok"}'
         },
-        outputJson: {
-          type: "result",
-          subtype: "success",
-          is_error: false,
-          result: '{"passed":true,"score":1,"summary":"ok"}'
-        }
+        stdout: "non-verdict output"
       };
     });
 
     const result = await runAiCheck({
       harness,
       run_id: "run-1",
-      execution_id: "exec-cursor-readonly",
+      execution_id: "exec-codex-readonly",
       repo_alias: "main",
       repo_path: process.cwd(),
       model: "gpt-5-judge",
@@ -572,6 +570,58 @@ describe("runtime checks", () => {
     expect(result.timed_out).toBe(true);
     expect(result.force_killed).toBe(true);
     expect(result.summary).toBe("Deterministic check timed out.");
+  });
+
+  it.skipIf(process.platform === "win32")("kills a descendant holding pipes open after its parent exits", async () => {
+    const started = Date.now();
+    const grandchild = "process.on('SIGTERM', () => {}); console.log('ready'); setTimeout(() => {}, 10000);";
+    const launcher = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: 'inherit' }).unref();`;
+    const result = await runDeterministicCheck({
+      command: process.execPath,
+      args: ["-e", launcher],
+      cwd: process.cwd(),
+      env: undefined,
+      timeout_sec: 1,
+      pass_if: undefined,
+      signal: undefined
+    });
+
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(result.stdout).toContain("ready");
+    expect(result).toMatchObject({ passed: false, timed_out: true, force_killed: true });
+  });
+
+  it.skipIf(process.platform === "win32")("stops a live process group when the runtime owner dies abruptly", async () => {
+    const root = await mkdtemp(join(tmpdir(), "agentflow-owner-loss-"));
+    const marker = join(root, "worker");
+    // A real subprocess outlives a killed owner unless the independent guard intervenes.
+    const program = `
+      const fs = require("node:fs");
+      process.on("SIGTERM", () => {});
+      fs.writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+      setTimeout(() => fs.appendFileSync(${JSON.stringify(marker)}, " survived"), 1800);
+      setTimeout(() => {}, 4000);
+    `;
+    const owner = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import {runLocalProcess} from "./src/runtime/checks/deterministic.ts";
+      await runLocalProcess({ command: process.execPath, args: ["-e", ${JSON.stringify(program)}], cwd: process.cwd(), timeout_sec: 30 });
+    `], { stdio: "ignore" });
+    try {
+      let pid = "";
+      for (let i = 0; i < 150 && !pid; i++) {
+        await delay(40);
+        pid = await readFile(marker, "utf8").catch(() => "");
+      }
+      expect(pid).toMatch(/^\d+$/u);
+      const exited = once(owner, "exit");
+      owner.kill("SIGKILL");
+      await exited;
+      await delay(2000);
+      expect(await readFile(marker, "utf8")).toBe(pid);
+    } finally {
+      if (owner.exitCode === null && !owner.signalCode) owner.kill("SIGKILL");
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("passes inline env through deterministic checks", async () => {

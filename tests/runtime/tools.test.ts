@@ -17,7 +17,7 @@ import { buildHarnessSpawnEnv, formatToolContract, renderHarnessPrompt } from ".
 import { withoutParentExecutionBindings } from "../../src/runtime/tools/environment.js";
 import type { AgentInvocation, HarnessAdapter } from "../../src/runtime/harness/types.js";
 import { collectMissingToolCredentialAuthorityRequests, prepareAgentTools } from "../../src/runtime/tools/setup.js";
-import { markInvocationRuntimeReady } from "../helpers/agentflow-runtime.js";
+import { markInvocationRuntimeReady, projectCoverage } from "../helpers/agentflow-runtime.js";
 import { createPassingDeliveryHarness } from "../helpers/delivery-curation.js";
 import { withNodeIntentDefaults } from "../helpers/graph.js";
 const execFileAsync = promisify(execFile);
@@ -34,7 +34,7 @@ async function writeExecutable(path: string, body: string): Promise<void> {
     await writeFile(path, body, "utf8");
     await chmod(path, 0o755);
 }
-function passingVerifierResponse(): Awaited<ReturnType<HarnessAdapter["run"]>> {
+function passingVerifierResponse(invocation: AgentInvocation): Awaited<ReturnType<HarnessAdapter["run"]>> {
     return {
         status: "passed",
         exitCode: 0,
@@ -44,6 +44,7 @@ function passingVerifierResponse(): Awaited<ReturnType<HarnessAdapter["run"]>> {
                 JSON.stringify({
                     passed: true,
                     summary: "Test verifier accepts all agent outputs.",
+                    ...projectCoverage(invocation),
                     findings: [],
                     blockers: []
                 }, null, 2),
@@ -1250,7 +1251,7 @@ describe("end-to-end runtime tool wiring", () => {
                     }
                     if (invocation.promptKind === "outcome_verification") {
                         verifierPrompt = renderHarnessPrompt(invocation);
-                        return passingVerifierResponse();
+                        return passingVerifierResponse(invocation);
                     }
                     observedInvocation = invocation;
                     // Simulate what a real harness child process would do: spawn a tool
@@ -1412,7 +1413,7 @@ describe("end-to-end runtime tool wiring", () => {
                         return createPassingDeliveryHarness().run(invocation);
                     }
                     if (invocation.promptKind === "outcome_verification") {
-                        return passingVerifierResponse();
+                        return passingVerifierResponse(invocation);
                     }
                     observedInvocation = invocation;
                     const harnessResult = {
@@ -1526,7 +1527,7 @@ describe("end-to-end runtime tool wiring", () => {
                 capabilities: getHarnessCapabilities("codex-cli")!,
                 async run(invocation) {
                     if (invocation.promptKind === "outcome_verification") {
-                        return passingVerifierResponse();
+                        return passingVerifierResponse(invocation);
                     }
                     if (invocation.promptKind === "delivery_curator") {
                         return deliveryHarness.run(invocation);

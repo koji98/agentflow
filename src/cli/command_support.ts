@@ -12,6 +12,11 @@ import {
   type GraphConfig
 } from "../graph/config.js";
 import type { GraphDiagnostic } from "../graph/schema.js";
+import { createCodexCliHarness, resolveCodexBinary } from "../runtime/harness/codex_cli.js";
+
+export function createCliHarnesses(environment: NodeJS.ProcessEnv = process.env) {
+  return { "codex-cli": createCodexCliHarness({ binary: resolveCodexBinary(environment) }) };
+}
 
 export const graphPathRuleText =
   "--graph resolves relative to the launch shell current working directory.";
@@ -96,6 +101,7 @@ export function createGraphCliInvocation(
   options: {
     graphPath: string;
     label?: string;
+    reuseConfig?: boolean;
   }
 ): string {
   const args = [
@@ -109,7 +115,10 @@ export function createGraphCliInvocation(
     args.push("--label", shellQuote(options.label));
   }
 
-  return args.join(" ");
+  const command = args.join(" ");
+  return options.reuseConfig
+    ? `Reuse the same --config-file and --config values with ${command}`
+    : command;
 }
 
 export function createResumeCliInvocation(runRoot: string): string {

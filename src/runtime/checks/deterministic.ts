@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
 import type { DeterministicPassIf } from "../../graph/authored.js";
-import { createProcessTerminationController } from "../process_control.js";
+import { createProcessTerminationController, useProcessGroup } from "../process_control.js";
 import { inheritedExecutablePath } from "../tools/environment.js";
 
 export interface LocalProcessInvocation {
@@ -305,28 +305,24 @@ export async function runLocalProcess(
   );
 
   return new Promise<LocalProcessResult>((resolve, reject) => {
+    if (invocation.signal?.aborted) {
+      resolve({ exit_code: 1, stdout: "", stderr: "", timed_out: false, canceled: true, force_killed: false });
+      return;
+    }
     const child = spawn(invocation.command, invocation.args, {
       cwd: invocation.cwd,
       env,
+      detached: useProcessGroup,
       stdio: ["ignore", "pipe", "pipe"]
     });
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let settled = false;
-    const termination = createProcessTerminationController(child);
-    const timeout =
-      invocation.timeout_sec > 0
-        ? setTimeout(() => {
-            termination.requestTimeout();
-          }, invocation.timeout_sec * 1000)
-        : undefined;
-
-    const onAbort = () => {
-      termination.requestCancel();
-    };
-
-    invocation.signal?.addEventListener("abort", onAbort, { once: true });
+    const termination = createProcessTerminationController(child, {
+      timeoutSec: invocation.timeout_sec,
+      signal: invocation.signal
+    });
 
     child.stdout.on("data", (chunk: Buffer) => {
       stdoutChunks.push(chunk);
@@ -337,12 +333,7 @@ export async function runLocalProcess(
       invocation.on_stderr_chunk?.(chunk.toString("utf8"));
     });
     child.on("error", (error) => {
-      if (timeout) {
-        clearTimeout(timeout);
-      }
-
       termination.dispose();
-      invocation.signal?.removeEventListener("abort", onAbort);
 
       if (!settled) {
         settled = true;
@@ -350,12 +341,7 @@ export async function runLocalProcess(
       }
     });
     child.on("close", (code) => {
-      if (timeout) {
-        clearTimeout(timeout);
-      }
-
       termination.dispose();
-      invocation.signal?.removeEventListener("abort", onAbort);
 
       if (!settled) {
         settled = true;

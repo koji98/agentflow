@@ -122,7 +122,29 @@ export interface SupervisorCausalTargetRecord {
     requires_investigation: boolean;
 }
 
+export interface ProjectDiagnosis {
+  action: "repair" | "stop";
+  diagnosis: string;
+  evidence: string[];
+  repair?: {
+    target_execution_id: string;
+    preserve: string;
+    next_step: string;
+    validation: string;
+  };
+}
+
+export interface SupervisorProjectContext {
+  path: string;
+  summary: string;
+  decision?: ProjectDiagnosis;
+  owner_evidence_digest?: string;
+  error?: string;
+}
+
 export interface SupervisorCaseFile {
+  graph_intent: import("../graph/compiled.js").CompiledGraph["intent"];
+  project?: SupervisorProjectContext;
   case_id: string;
   compiled_id: string;
   authored_id: string;
@@ -159,7 +181,7 @@ export interface SupervisorCaseFile {
   missing_evidence: SupervisorRequirementEvidence[];
   selected_delta?: SupervisorMaterialDelta;
   retry_blocked_reason?: string;
-  prior_interventions: SupervisorInterventionRecord[];
+  prior_interventions: Pick<SupervisorInterventionRecord, "intervention_id" | "target_execution_id" | "status" | "action">[];
   evidence: Record<string, unknown>;
   causal?: SupervisorCausalCaseFile;
   supervisor_profile?: {
@@ -445,6 +467,7 @@ export interface SupervisorMaterialDelta {
     | "target_reranked_with_evidence";
   summary: string;
   artifact_paths?: Record<string, string>;
+  evidence_digest?: string;
 }
 
 export interface SupervisorRuntimeOverlay {

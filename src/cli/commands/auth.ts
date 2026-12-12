@@ -54,7 +54,7 @@ export const authCommand = {
   optionNames: ["scope", "key", "value", "value-stdin", "secret", "index", "help"] as const,
   helpNotes: [
     "Secret fields are written to macOS Keychain; the local index stores only metadata.",
-    "Credential values are resolved by generated plugin-tool launchers, not exported into Codex or Cursor harness environments.",
+    "Generated plugin-tool launchers resolve credentials without exporting them into the Codex environment.",
     "Use non-secret fields only for public routing values such as hosts, org slugs, or deployment names."
   ] as const,
   async run(

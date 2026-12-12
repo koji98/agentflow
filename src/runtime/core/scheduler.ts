@@ -1,3 +1,4 @@
+import { sep } from "node:path";
 import type {
   CompiledEdge,
   CompiledExecutableNode,
@@ -5,8 +6,55 @@ import type {
   CompiledParallelScope,
   CompiledRepeatScope
 } from "../../graph/compiled.js";
+import { splitQualifiedPath } from "../context/common.js";
+import type { RuntimeSession } from "../session.js";
+import { workspaceRoots } from "../workspace/fingerprint.js";
+import type { WorkspaceSetup } from "../workspace/types.js";
+
+export function usesEphemeralInvestigationWorkspace(node: CompiledExecutableNode): boolean {
+  return node.managed_runtime?.kind === "pattern_deep_research"
+    && node.managed_runtime.config?.uses_ephemeral_investigation_workspace === true;
+}
+
+export type WorkspaceConflict = (first: string, second: string) => boolean;
+
+// An agent's evidence covers its whole checkout and referenced workspaces through
+// verification. Parallel commands may otherwise share a checkout by design.
+export async function createWorkspaceConflictCheck(
+  graph: CompiledGraph,
+  bindings: WorkspaceSetup["repo_workspaces"]
+): Promise<WorkspaceConflict> {
+  const roots = await workspaceRoots(Object.values(bindings));
+  const access = new Map(graph.nodes.map(node => {
+    const primary = roots.get(node.repo);
+    const reads = new Set<string>();
+    const reviewsWorkspace = node.kind === "agent" || (node.kind === "check" && node.check_kind === "ai");
+    if (primary && (reviewsWorkspace || Object.values(node.declared_artifacts).some(item => item.from === "workspace"))) {
+      reads.add(primary);
+    }
+    for (const item of node.context) {
+      if ("ref" in item || item.from === "plugin_file") continue;
+      const root = roots.get(splitQualifiedPath(item.path, node.repo).repo_alias);
+      if (root) reads.add(root);
+    }
+    // Local commands run outside the harness sandbox, even under a read-only profile.
+    const writes = node.kind === "exec" || (node.kind === "check" && node.check_kind === "deterministic") ||
+      (node.kind === "agent" && node.effective_policy.sandbox !== "read-only" && !usesEphemeralInvestigationWorkspace(node));
+    return [node.compiled_id, { reads: [...reads], write: writes ? primary : undefined }] as const;
+  }));
+
+  function changesInput(writer: string, reader: string): boolean {
+    const root = access.get(writer)!.write;
+    if (!root) return false;
+    return access.get(reader)!.reads.some(path =>
+      path === root || path.startsWith(root + sep) || root.startsWith(path + sep)
+    );
+  }
+  return (first, second) => changesInput(first, second) || changesInput(second, first);
+}
 
 export interface ReadyNode {
+  retry_at_ms?: number;
   compiled_id: string;
   deps_satisfied: string[];
   repeat_scope_id: string | undefined;
@@ -109,4 +157,28 @@ export function isRepeatBodyEntryNode(
   repeatScopeId: string
 ): boolean {
   return topology.repeat_scope_by_body_entry_node.get(compiledId) === repeatScopeId;
+}
+
+// Keep historical attempts for audit, but a repaired producer invalidates the
+// checks that accepted its old output. The normal scheduler orders their reruns.
+export function invalidateDownstreamChecks(
+  session: RuntimeSession,
+  topology: SchedulerTopology,
+  producerId: string
+): string[] {
+  const invalidated: string[] = [];
+  const scope = topology.nodes_by_id.get(producerId)?.repeat_scope_id;
+  const pending = [producerId];
+  for (const id of pending) {
+    for (const edge of getOutgoingEdges(topology, id)) {
+      const node = topology.nodes_by_id.get(edge.to);
+      if (edge.kind !== "flow" || edge.on !== "passed" || node?.kind !== "check" || node.is_cleanup ||
+          node.repeat_scope_id !== scope || session.node_statuses.get(edge.to) !== "passed") continue;
+      session.node_statuses.set(edge.to, "pending");
+      session.latest_execution_by_compiled_id.delete(edge.to);
+      invalidated.push(edge.to);
+      pending.push(edge.to);
+    }
+  }
+  return invalidated;
 }

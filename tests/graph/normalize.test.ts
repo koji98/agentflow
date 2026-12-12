@@ -127,21 +127,8 @@ describe("graph normalization", () => {
                     }
                 },
                 supervisor: {
-                    harness: "cursor-cli",
-                    sandbox: "read-only",
-                    harness_config: {
-                        cursor: {
-                            config: {
-                                editor: {
-                                    vimMode: true
-                                }
-                            },
-                            permissions: {
-                                allow: ["Shell(npm test)"],
-                                deny: ["WebFetch(*)"]
-                            }
-                        }
-                    }
+                    harness: "codex-cli",
+                    sandbox: "read-only"
                 }
             },
             supervision: {
@@ -175,19 +162,6 @@ describe("graph normalization", () => {
                 notify: []
             }
         });
-        expect(normalized.document?.profiles?.supervisor?.harness_config).toEqual({
-            cursor: {
-                config: {
-                    editor: {
-                        vimMode: true
-                    }
-                },
-                permissions: {
-                    allow: ["Shell(npm test)"],
-                    deny: ["WebFetch(*)"]
-                }
-            }
-        });
     });
     it("rejects unknown harness config fields", () => {
         const normalized = normalizeAuthoredGraphDocument({
@@ -207,14 +181,7 @@ describe("graph normalization", () => {
                             config: {},
                             mcp: {}
                         },
-                        cursor: {
-                            config: {},
-                            tool_permissions: {},
-                            permissions: {
-                                allow: [],
-                                maybe: []
-                            }
-                        }
+                        unsupported: {}
                     }
                 }
             },
@@ -235,12 +202,8 @@ describe("graph normalization", () => {
                 message: 'Unknown field "mcp" is not part of the graph contract.'
             },
             {
-                path: "$.profiles.default.harness_config.cursor.tool_permissions",
-                message: 'Unknown field "tool_permissions" is not part of the graph contract.'
-            },
-            {
-                path: "$.profiles.default.harness_config.cursor.permissions.maybe",
-                message: 'Unknown field "maybe" is not part of the graph contract.'
+                path: "$.profiles.default.harness_config.unsupported",
+                message: 'Unknown field "unsupported" is not part of the graph contract.'
             }
         ]));
     });
@@ -1231,7 +1194,7 @@ describe("graph normalization", () => {
             graph_id: "default-repos",
             profiles: {
                 default: {
-                    harness: "cursor-cli"
+                    harness: "codex-cli"
                 }
             },
             graph: {
@@ -1250,7 +1213,7 @@ describe("graph normalization", () => {
             repos: { main: { path: "." } },
             profiles: {
                 default: {
-                    harness: "cursor-cli"
+                    harness: "codex-cli"
                 }
             },
             graph: {
@@ -1272,7 +1235,7 @@ describe("graph normalization", () => {
             },
             profiles: {
                 default: {
-                    harness: "cursor-cli"
+                    harness: "codex-cli"
                 }
             },
             graph: {
@@ -1295,7 +1258,7 @@ describe("graph normalization", () => {
             repos: { main: { path: "." } },
             profiles: {
                 default: {
-                    harness: "cursor-cli"
+                    harness: "codex-cli"
                 }
             },
             graph: {
@@ -1318,7 +1281,7 @@ describe("graph normalization", () => {
             repos: { main: { path: "." } },
             profiles: {
                 review: {
-                    harness: "cursor-cli"
+                    harness: "codex-cli"
                 },
                 supervisor: {
                     harness: "codex-cli",
@@ -1354,7 +1317,7 @@ describe("graph normalization", () => {
             version: "1",
             graph_id: "ref-derivation",
             repos: { main: { path: "." } },
-            profiles: { default: { harness: "cursor-cli" } },
+            profiles: { default: { harness: "codex-cli" } },
             graph: {
                 type: "sequence",
                 id: "root",
@@ -1420,7 +1383,7 @@ describe("graph normalization", () => {
             version: "1",
             graph_id: "ref-missing-node",
             repos: { main: { path: "." } },
-            profiles: { default: { harness: "cursor-cli" } },
+            profiles: { default: { harness: "codex-cli" } },
             graph: {
                 type: "sequence",
                 id: "root",
@@ -1458,7 +1421,7 @@ describe("graph normalization", () => {
             version: "1",
             graph_id: "ref-collision",
             repos: { main: { path: "." } },
-            profiles: { default: { harness: "cursor-cli" } },
+            profiles: { default: { harness: "codex-cli" } },
             graph: {
                 type: "sequence",
                 id: "root",
@@ -1504,7 +1467,7 @@ describe("graph normalization", () => {
             version: "1",
             graph_id: "dot-in-artifact",
             repos: { main: { path: "." } },
-            profiles: { default: { harness: "cursor-cli" } },
+            profiles: { default: { harness: "codex-cli" } },
             graph: {
                 type: "sequence",
                 id: "root",
